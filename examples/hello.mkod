@@ -1,0 +1,8 @@
+// hello.mkod - the canonical MKOD 1.0 example program.
+
+import std.io
+
+fn main() -> i32:
+    let message = "Hello, MKOD!"
+    print_line(message)
+    return 0

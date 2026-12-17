@@ -1,0 +1,13 @@
+// math_demo.mkod - end-to-end fixture for std.math (f64, constants, extern C).
+import std.io
+import std.math
+
+fn main() -> i32:
+    let half = PI / 2.0
+    let magnitude = sqrt(half * half + half * half)
+    print_f64(magnitude)
+    print(abs(-7))
+    print(max(3, 9))
+    let text = "pi={PI}"
+    print_line(text)
+    return 0

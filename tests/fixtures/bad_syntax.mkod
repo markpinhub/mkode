@@ -1,0 +1,8 @@
+// bad_syntax.mkod - intentionally invalid fixture for the CLI test suite.
+// The statement below is not allowed at top level, so 'markk check' must
+// report MK2003 and exit with a non-zero status code.
+
+fn main() -> i32:
+    return 0
+
+x = 1

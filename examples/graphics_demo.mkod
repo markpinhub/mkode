@@ -1,0 +1,33 @@
+// graphics_demo.mkod - draws a small scene with the software canvas, writes it
+// to a PNG file and shows it in a window for 0.9 s.
+import std.io
+import std.fs as fs
+import std.path as path
+import std.graphics as gfx
+
+fn main() -> i32:
+    var canvas = gfx.Canvas.create(480, 320)
+    canvas.clear(gfx.rgb(30, 40, 60))
+    canvas.fill_circle(120, 380, 220, gfx.rgb(40, 90, 60))
+    canvas.fill_circle(380, 400, 260, gfx.rgb(30, 70, 50))
+    canvas.fill_circle(360, 90, 42, gfx.rgb(250, 200, 80))
+    canvas.fill_rect(150, 190, 140, 100, gfx.rgb(210, 210, 220))
+    canvas.triangle(135, 190, 305, 190, 220, 120, gfx.rgb(150, 60, 60))
+    canvas.fill_rect(205, 235, 30, 55, gfx.rgb(90, 60, 40))
+    canvas.text(150, 300, "MKOD 1.0 graphics", 18, gfx.rgb(235, 235, 240))
+    var index = 0
+    while index < 40:
+        let x = (index * 97) % 480
+        let y = (index * 61) % 120
+        canvas.set_pixel(x, y, gfx.white())
+        index += 1
+
+    let output = path.join(fs.temp_dir(), "mkod_graphics_demo.png")
+    if canvas.save_png(output):
+        let bytes = fs.size(output)
+        print_line("wrote {output} ({bytes} bytes)")
+
+    print_line(gfx.report())
+    canvas.present("MKOD graphics demo", 900)
+    canvas.close()
+    return 0
