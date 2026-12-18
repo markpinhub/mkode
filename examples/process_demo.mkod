@@ -1,9 +1,0 @@
-// process_demo.mkod - running a shell command and capturing its output.
-import std.io
-import std.process as process
-
-fn main() -> i32:
-    var output: str = ""
-    let code = process.run_capture("echo MKOD process demo", &output)
-    print_line("exit={code} output={output.trim()}")
-    return 0
