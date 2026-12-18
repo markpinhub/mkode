@@ -1,0 +1,123 @@
+// std/test.mkod - MKOD standard library: tiny assertion/test framework.
+//
+// Usage:
+//   import std.test as test
+//   fn main() -> i32:
+//       test.begin("arithmetic")
+//       test.assert_eq_i64(2 + 2, 4, "sum")
+//       return test.finish()       // 0 = PASS, 1 = FAIL
+//
+// `test.skip("reason")` prints a skip message and returns 77, which is the
+// MKOD test-suite convention for SKIP. Counters are module-level and accumulate
+// across `begin()` calls until `reset()` is used.
+
+import std.io
+
+var passed_assertions: i32 = 0
+var failed_assertions: i32 = 0
+var current_test_name: str = ""
+
+pub fn reset() -> void:
+    passed_assertions = 0
+    failed_assertions = 0
+    current_test_name = ""
+
+pub fn begin(name: str) -> void:
+    current_test_name = name
+    print_line("RUN  {name}")
+
+pub fn passed_count() -> i32:
+    return passed_assertions
+
+pub fn failed_count() -> i32:
+    return failed_assertions
+
+pub fn total_count() -> i32:
+    return passed_assertions + failed_assertions
+
+fn record_pass() -> void:
+    passed_assertions += 1
+
+fn record_fail(message: str) -> void:
+    failed_assertions += 1
+    if current_test_name.len() > 0:
+        print_line("FAIL [{current_test_name}] {message}")
+    else:
+        print_line("FAIL {message}")
+
+pub fn fail(message: str) -> void:
+    record_fail(message)
+
+// Alias of `assert_true`; `message` is shown only when the check fails.
+pub fn assert(condition: bool, message: str) -> void:
+    if condition:
+        record_pass()
+    else:
+        record_fail(message)
+
+pub fn assert_true(condition: bool, message: str) -> void:
+    if condition:
+        record_pass()
+    else:
+        record_fail(message)
+
+pub fn assert_false(condition: bool, message: str) -> void:
+    if !condition:
+        record_pass()
+    else:
+        record_fail(message)
+
+pub fn assert_eq_i64(actual: i64, expected: i64, message: str) -> void:
+    if actual == expected:
+        record_pass()
+    else:
+        record_fail("{message}: expected={expected} actual={actual}")
+
+pub fn assert_eq_i32(actual: i32, expected: i32, message: str) -> void:
+    if actual == expected:
+        record_pass()
+    else:
+        record_fail("{message}: expected={expected} actual={actual}")
+
+pub fn assert_eq_str(actual: str, expected: str, message: str) -> void:
+    if actual == expected:
+        record_pass()
+    else:
+        record_fail("{message}: expected=[{expected}] actual=[{actual}]")
+
+pub fn assert_eq_bool(actual: bool, expected: bool, message: str) -> void:
+    if actual == expected:
+        record_pass()
+    else:
+        record_fail("{message}: expected={expected} actual={actual}")
+
+fn fabs_local(value: f64) -> f64:
+    if value < 0.0:
+        return -value
+    return value
+
+// Compares with an absolute tolerance of 1e-9.
+pub fn assert_eq_f64(actual: f64, expected: f64, message: str) -> void:
+    assert_near_f64(actual, expected, 0.000000001, message)
+
+pub fn assert_near_f64(actual: f64, expected: f64, epsilon: f64, message: str) -> void:
+    if fabs_local(actual - expected) <= epsilon:
+        record_pass()
+    else:
+        record_fail("{message}: expected={expected} actual={actual}")
+
+// Prints a skip line and returns the SKIP exit code (77).
+pub fn skip(reason: str) -> i32:
+    print_line("SKIP {reason}")
+    return 77
+
+pub fn report() -> void:
+    let total = passed_assertions + failed_assertions
+    print_line("RESULT total={total} passed={passed_assertions} failed={failed_assertions}")
+
+// Prints the report and returns 0 when every assertion passed, 1 otherwise.
+pub fn finish() -> i32:
+    report()
+    if failed_assertions > 0:
+        return 1
+    return 0

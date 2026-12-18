@@ -1,0 +1,57 @@
+// strings_test.mkod - std.strings parsing, formatting and UTF-8 helpers.
+import std.io
+import std.strings
+
+fn main() -> i32:
+    var ok = true
+
+    ok = ok && trim_start("  \t abc  ") == "abc  "
+    ok = ok && trim_end("  abc  \n") == "  abc"
+    ok = ok && pad_left("42", 5) == "   42"
+    ok = ok && pad_right("42", 5) == "42   "
+    ok = ok && repeat("ab", 3) == "ababab"
+    ok = ok && repeat("x", 0) == ""
+    ok = ok && replace_all("a-b-c", "-", ":") == "a:b:c"
+    let lines = split_lines("one\r\ntwo\n")
+    ok = ok && lines.len() == 2 && lines[0] == "one" && lines[1] == "two"
+    ok = ok && to_upper("aBc") == "ABC"
+    ok = ok && to_lower("AbC") == "abc"
+    ok = ok && starts_with("mkod", "mk") && ends_with("mkod", "od")
+    ok = ok && contains("mkod", "ko") && !contains("mkod", "xx")
+
+    var number: i64 = 0
+    ok = ok && parse_i64("  -12345 ", &number) && number == -12345
+    ok = ok && !parse_i64("12x", &number)
+    ok = ok && !parse_i64("", &number)
+    ok = ok && !parse_i64("9223372036854775808", &number)
+    ok = ok && parse_i64("-9223372036854775808", &number)
+    ok = ok && number == -9223372036854775807 - 1
+
+    var ratio: f64 = 0.0
+    ok = ok && parse_f64(" 3.5 ", &ratio) && ratio > 3.49 && ratio < 3.51
+    ok = ok && !parse_f64("abc", &ratio)
+
+    var flag = false
+    ok = ok && parse_bool("YES", &flag) && flag
+    ok = ok && parse_bool("0", &flag) && !flag
+    ok = ok && !parse_bool("maybe", &flag)
+
+    ok = ok && format_f64(1.5, 3) == "1.500"
+    ok = ok && format_f64(-2.25, 1) == "-2.2" || format_f64(-2.25, 1) == "-2.3"
+    ok = ok && to_hex(255) == "ff"
+    ok = ok && to_hex(-15) == "-f"
+    ok = ok && to_bin(10) == "1010"
+    ok = ok && to_oct(8) == "10"
+    ok = ok && to_dec(-99) == "-99"
+
+    ok = ok && utf8_len("hello") == 5
+    ok = ok && utf8_len("Привет") == 6
+    ok = ok && is_valid_utf8("Привет")
+    ok = ok && !is_valid_utf8("\xFF")
+    let points = utf8_code_points("AЯ")
+    ok = ok && points.len() == 2 && points[0] == 65 && points[1] == 1071
+
+    print_line("strings_ok={ok}")
+    if !ok:
+        return 1
+    return 0

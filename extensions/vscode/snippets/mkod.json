@@ -1,0 +1,146 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:args}) -> ${3:i32}:",
+      "    ${0:return 0}"
+    ],
+    "description": "Function definition"
+  },
+  "Public function": {
+    "prefix": "pubfn",
+    "body": [
+      "pub fn ${1:name}(${2:args}) -> ${3:i32}:",
+      "    ${0:return 0}"
+    ],
+    "description": "Public function definition"
+  },
+  "Main function": {
+    "prefix": "main",
+    "body": [
+      "fn main() -> i32:",
+      "    ${0:return 0}"
+    ],
+    "description": "Program entry point"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name}:",
+      "    ${2:field}: ${3:i32}",
+      "",
+      "    pub fn ${4:method}(self) -> ${5:i32}:",
+      "        ${0:return 0}"
+    ],
+    "description": "Struct declaration"
+  },
+  "Class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name}:",
+      "    ${2:value}: ${3:i32}",
+      "",
+      "    fn ${4:bump}(self):",
+      "        ${0:self.value += 1}"
+    ],
+    "description": "Class declaration"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name}:",
+      "    ${2:First}",
+      "    ${3:Second} = ${0:5}"
+    ],
+    "description": "Enum declaration"
+  },
+  "Let binding": {
+    "prefix": "let",
+    "body": "let ${1:name} = ${0:value}",
+    "description": "Immutable binding"
+  },
+  "Var binding": {
+    "prefix": "var",
+    "body": "var ${1:name} = ${0:value}",
+    "description": "Mutable binding"
+  },
+  "Const": {
+    "prefix": "const",
+    "body": "const ${1:NAME}: ${2:i32} = ${0:value}",
+    "description": "Constant declaration"
+  },
+  "Import": {
+    "prefix": "import",
+    "body": "import ${1:std.io}${0}",
+    "description": "Import a module"
+  },
+  "If": {
+    "prefix": "if",
+    "body": [
+      "if ${1:condition}:",
+      "    ${0:return 0}"
+    ],
+    "description": "If statement"
+  },
+  "If / else": {
+    "prefix": "ife",
+    "body": [
+      "if ${1:condition}:",
+      "    ${2:return 0}",
+      "else:",
+      "    ${0:return 1}"
+    ],
+    "description": "If / else statement"
+  },
+  "While loop": {
+    "prefix": "while",
+    "body": [
+      "while ${1:condition}:",
+      "    ${0:break}"
+    ],
+    "description": "While loop"
+  },
+  "For range loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:i} in ${2:0}..${3:10}:",
+      "    print(${1:i})",
+      "    $0"
+    ],
+    "description": "For loop over an inclusive range"
+  },
+  "For each loop": {
+    "prefix": "foreach",
+    "body": [
+      "for ${1:item} in ${2:items}:",
+      "    print(${1:item})",
+      "    $0"
+    ],
+    "description": "For loop over a collection"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value}:",
+      "    case ${2:0}:",
+      "        ${3:return 0}",
+      "    default:",
+      "        ${0:return 1}"
+    ],
+    "description": "Match statement"
+  },
+  "Extern C": {
+    "prefix": "extern",
+    "body": [
+      "extern \"C\":",
+      "    include \"${1:stdio.h}\"",
+      "    fn ${2:puts}(text: ptr u8) -> ${3:i32}"
+    ],
+    "description": "Extern C block"
+  },
+  "Print line": {
+    "prefix": "println",
+    "body": "print_line(\"${0}\")",
+    "description": "Print a line to standard output"
+  }
+}

@@ -1,0 +1,152 @@
+// std/random.mkod - MKOD standard library: deterministic PRNG and secure
+// random bytes (BCryptGenRandom).
+//
+// The deterministic generator is xorshift64* (state must be non-zero). Use a
+// `Rng` value for independent streams, or the module-level helpers after
+// calling `seed()` for a shared stream:
+//
+//   random.seed(12345)
+//   let x = random.range(1, 6)          // 1..6 inclusive
+//   let value = random.next_f64()       // [0, 1)
+//
+// Secure random bytes come from Windows BCryptGenRandom and are independent of
+// the PRNG state.
+
+extern "C":
+    fn mk_random_secure(data: ptr, length: i64) -> i32
+
+const DEFAULT_SEED: u64 = 88172645463325252
+
+var shared_state: u64 = DEFAULT_SEED
+
+fn sanitize(seed_value: u64) -> u64:
+    if seed_value == 0:
+        return DEFAULT_SEED
+    return seed_value
+
+fn next_from(state: u64) -> u64:
+    var value = state
+    value = value ^ (value << 13)
+    value = value ^ (value >> 7)
+    value = value ^ (value << 17)
+    return value
+
+// Deterministic PRNG stream with explicit state.
+pub struct Rng:
+    state: u64
+
+    pub fn create(seed_value: i64) -> Rng:
+        return Rng{state = sanitize(seed_value as u64)}
+
+    pub fn next_u64(self) -> u64:
+        self.state = next_from(self.state)
+        return self.state
+
+    pub fn next_i64(self) -> i64:
+        return self.next_u64() as i64
+
+    // Uniform integer in the inclusive range [low, high]. Returns low when the
+    // range is empty.
+    pub fn range(self, low: i64, high: i64) -> i64:
+        if high <= low:
+            return low
+        let span = (high - low) as u64 + 1
+        let value = self.next_u64() % span
+        return low + (value as i64)
+
+    // Uniform f64 in [0, 1).
+    pub fn next_f64(self) -> f64:
+        let mantissa = self.next_u64() >> 11
+        return (mantissa as f64) / 9007199254740992.0
+
+// Seeds the shared module-level generator.
+pub fn seed(value: i64) -> void:
+    shared_state = sanitize(value as u64)
+
+pub fn next_u64() -> u64:
+    shared_state = next_from(shared_state)
+    return shared_state
+
+pub fn next_i64() -> i64:
+    return next_u64() as i64
+
+pub fn range(low: i64, high: i64) -> i64:
+    if high <= low:
+        return low
+    let span = (high - low) as u64 + 1
+    return low + ((next_u64() % span) as i64)
+
+pub fn next_f64() -> f64:
+    let mantissa = next_u64() >> 11
+    return (mantissa as f64) / 9007199254740992.0
+
+// Fills a byte array with cryptographically secure random bytes. Returns false
+// when BCryptGenRandom fails (or the array is empty).
+pub fn secure_bytes(count: i32) -> [u8]:
+    var bytes: [u8]
+    if count <= 0:
+        return bytes
+    var index = 0
+    while index < count:
+        bytes.push(0)
+        index += 1
+    if mk_random_secure(&bytes[0], count) != 1:
+        bytes.clear()
+    return bytes
+
+// Returns `count` bytes of secure random data as a lowercase hex string.
+pub fn secure_hex(count: i32) -> str:
+    let bytes = secure_bytes(count)
+    let digits = "0123456789abcdef"
+    var out: str = ""
+    for value in bytes:
+        let high = (value as i32) / 16
+        let low = (value as i32) % 16
+        out += digits.substr(high, 1)
+        out += digits.substr(low, 1)
+    return out
+
+pub fn secure_i64() -> i64:
+    let bytes = secure_bytes(8)
+    if bytes.len() != 8:
+        return 0
+    var value: u64 = 0
+    var index = 0
+    while index < 8:
+        value = (value << 8) | (bytes[index] as u64)
+        index += 1
+    return value as i64
+
+// Shuffles a copy of an i32 array using Fisher-Yates and the shared generator.
+pub fn shuffle_i32(values: [i32]) -> [i32]:
+    var out = values.copy()
+    var index = out.len() - 1
+    while index > 0:
+        let swap_index = range(0, index as i64) as i32
+        let saved = out[index]
+        out[index] = out[swap_index]
+        out[swap_index] = saved
+        index -= 1
+    return out
+
+pub fn shuffle_i64(values: [i64]) -> [i64]:
+    var out = values.copy()
+    var index = out.len() - 1
+    while index > 0:
+        let swap_index = range(0, index as i64) as i32
+        let saved = out[index]
+        out[index] = out[swap_index]
+        out[swap_index] = saved
+        index -= 1
+    return out
+
+pub fn shuffle_str(values: [str]) -> [str]:
+    var out = values.copy()
+    var index = out.len() - 1
+    while index > 0:
+        let swap_index = range(0, index as i64) as i32
+        let saved = out[index]
+        out[index] = out[swap_index]
+        out[swap_index] = saved
+        index -= 1
+    return out

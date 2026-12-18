@@ -1,0 +1,13 @@
+// native/extern_dll.mkod - 1.0.1 extern "dll": import form in both backends.
+import std.io
+
+extern "kernel32.dll":
+    fn GetCurrentProcessId() -> u32
+
+fn main() -> i32:
+    let pid = GetCurrentProcessId()
+    if pid > 0:
+        print_line("extern-dll-ok")
+    else:
+        print_line("extern-dll-bad")
+    return 0

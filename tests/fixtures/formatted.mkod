@@ -1,0 +1,5 @@
+import std.io
+
+fn main() -> i32:
+    print_line("formatted")
+    return 0

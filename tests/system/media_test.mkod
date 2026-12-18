@@ -1,0 +1,97 @@
+// media_test.mkod - WAV header parsing, asynchronous playback and system sounds.
+//
+// The test synthesises a 100 ms silent 8 kHz mono 8-bit WAV file byte by byte,
+// checks that `wav_duration_ms` parses the RIFF chunks and returns 100, starts
+// asynchronous playback, stops it, and triggers a system sound. The samples are
+// silence, so the check is inaudible.
+//
+// Expected output:
+//   wav_size_ok=true
+//   duration_ok=true
+//   play_ok=true
+//   beep_ok=true
+
+import std.io
+import std.fs as fs
+import std.path as path
+import std.media as media
+
+fn main() -> i32:
+    var failures = 0
+
+    // RIFF/WAVE, PCM, mono, 8000 Hz, 8 bit, 800 samples = 100 ms.
+    var wav: [u8]
+    wav.push(82 as u8)
+    wav.push(73 as u8)
+    wav.push(70 as u8)
+    wav.push(70 as u8)
+    wav.push(68 as u8)
+    wav.push(3 as u8)
+    wav.push(0 as u8)
+    wav.push(0 as u8)
+    wav.push(87 as u8)
+    wav.push(65 as u8)
+    wav.push(86 as u8)
+    wav.push(69 as u8)
+    wav.push(102 as u8)
+    wav.push(109 as u8)
+    wav.push(116 as u8)
+    wav.push(32 as u8)
+    wav.push(16 as u8)
+    wav.push(0 as u8)
+    wav.push(0 as u8)
+    wav.push(0 as u8)
+    wav.push(1 as u8)
+    wav.push(0 as u8)
+    wav.push(1 as u8)
+    wav.push(0 as u8)
+    wav.push(64 as u8)
+    wav.push(31 as u8)
+    wav.push(0 as u8)
+    wav.push(0 as u8)
+    wav.push(64 as u8)
+    wav.push(31 as u8)
+    wav.push(0 as u8)
+    wav.push(0 as u8)
+    wav.push(1 as u8)
+    wav.push(0 as u8)
+    wav.push(8 as u8)
+    wav.push(0 as u8)
+    wav.push(100 as u8)
+    wav.push(97 as u8)
+    wav.push(116 as u8)
+    wav.push(97 as u8)
+    wav.push(32 as u8)
+    wav.push(3 as u8)
+    wav.push(0 as u8)
+    wav.push(0 as u8)
+    var sample = 0
+    while sample < 800:
+        wav.push(128 as u8)
+        sample += 1
+
+    let wav_path = path.join(fs.temp_dir(), "mkod_media_test.wav")
+    let wav_size_ok = fs.write_bytes(wav_path, wav) && fs.size(wav_path) == 844
+    print_line("wav_size_ok={wav_size_ok}")
+    if !wav_size_ok:
+        failures += 1
+
+    let duration = media.wav_duration_ms(wav_path)
+    let duration_ok = duration == 100
+    print_line("duration_ok={duration_ok}")
+    if !duration_ok:
+        failures += 1
+
+    var play_ok = media.play(wav_path)
+    media.stop()
+    print_line("play_ok={play_ok}")
+    if !play_ok:
+        failures += 1
+
+    let beep_ok = media.beep_info()
+    print_line("beep_ok={beep_ok}")
+    if !beep_ok:
+        failures += 1
+
+    fs.remove(wav_path)
+    return failures

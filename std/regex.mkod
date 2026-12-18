@@ -1,0 +1,72 @@
+// std/regex.mkod - MKOD standard library: regular expressions (ECMAScript
+// syntax) backed by the C++ standard library in the MKOD runtime.
+//
+// Functions compile the pattern on each call; patterns are ordinary strings
+// such as "[0-9]+", "\\w+@\\w+\\.\\w+" or "(cat|dog)s?".
+
+extern "C":
+    fn mk_regex_valid(pattern: ptr u8) -> i32
+    fn mk_regex_matches(pattern: ptr u8, text: ptr u8) -> i32
+    fn mk_regex_contains(pattern: ptr u8, text: ptr u8) -> i32
+    fn mk_regex_find(pattern: ptr u8, text: ptr u8) -> i32
+    fn mk_regex_find_from(pattern: ptr u8, text: ptr u8, start: i32) -> i32
+    fn mk_regex_find_all(pattern: ptr u8, text: ptr u8, out: ptr) -> i32
+    fn mk_regex_split(pattern: ptr u8, text: ptr u8, out: ptr) -> i32
+    fn mk_regex_replace(pattern: ptr u8, text: ptr u8, replacement: ptr u8, all: i32, out: ptr) -> i32
+
+// True when the pattern compiles.
+pub fn valid(pattern: str) -> bool:
+    return mk_regex_valid(pattern) == 1
+
+// True when the whole text matches the pattern.
+pub fn matches(pattern: str, text: str) -> bool:
+    return mk_regex_matches(pattern, text) == 1
+
+// True when the pattern matches anywhere in the text.
+pub fn contains(pattern: str, text: str) -> bool:
+    return mk_regex_contains(pattern, text) == 1
+
+// Index of the first match, or -1.
+pub fn find(pattern: str, text: str) -> i32:
+    return mk_regex_find(pattern, text)
+
+// Index of the first match starting at or after `from`, or -1.
+pub fn find_from(pattern: str, text: str, start: i32) -> i32:
+    return mk_regex_find_from(pattern, text, start)
+
+// All non-overlapping whole matches.
+pub fn find_all(pattern: str, text: str) -> [str]:
+    var out: [str]
+    mk_regex_find_all(pattern, text, &out)
+    return out
+
+// Splits text at every match of the pattern.
+pub fn split(pattern: str, text: str) -> [str]:
+    var out: [str]
+    mk_regex_split(pattern, text, &out)
+    return out
+
+// Replaces the first match; supports $1/$2 group references.
+pub fn replace(pattern: str, text: str, replacement: str) -> str:
+    var out: str = ""
+    mk_regex_replace(pattern, text, replacement, 0, &out)
+    return out
+
+// Replaces every match; supports $1/$2 group references.
+pub fn replace_all(pattern: str, text: str, replacement: str) -> str:
+    var out: str = ""
+    mk_regex_replace(pattern, text, replacement, 1, &out)
+    return out
+
+// Escapes regex metacharacters so `text` matches literally.
+pub fn quote(text: str) -> str:
+    let specials = "\\^$*+?()[]{{}}|."
+    var out: str = ""
+    var i = 0
+    while i < text.len():
+        let ch = text.substr(i, 1)
+        if specials.find(ch) >= 0:
+            out += "\\"
+        out += ch
+        i += 1
+    return out
