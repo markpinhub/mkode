@@ -1,0 +1,58 @@
+// random_test.mkod - std.random deterministic PRNG and secure bytes.
+import std.io
+import std.random
+
+fn main() -> i32:
+    var ok = true
+
+    random.seed(12345)
+    let first = random.next_i64()
+    random.seed(12345)
+    let second = random.next_i64()
+    ok = ok && first == second
+
+    random.seed(1)
+    var inside = true
+    var index = 0
+    while index < 1000:
+        let value = random.range(1, 6)
+        if value < 1 || value > 6:
+            inside = false
+        index += 1
+    ok = ok && inside
+
+    let real = random.next_f64()
+    ok = ok && real >= 0.0 && real < 1.0
+
+    var generator = random.Rng.create(777)
+    let a = generator.next_i64()
+    var second_generator = random.Rng.create(777)
+    let b = second_generator.next_i64()
+    ok = ok && a == b
+    let r = generator.range(-5, 5)
+    ok = ok && r >= -5 && r <= 5
+
+    let bytes = random.secure_bytes(16)
+    ok = ok && bytes.len() == 16
+    let hex = random.secure_hex(8)
+    ok = ok && hex.len() == 16
+    let secure = random.secure_i64()
+    ok = ok && secure != 0
+
+    random.seed(42)
+    let values = [1, 2, 3, 4, 5, 6]
+    let shuffled = random.shuffle_i32(values)
+    var resorted = shuffled.copy()
+    resorted.sort()
+    var same = resorted.len() == values.len()
+    var position = 0
+    while position < values.len():
+        if resorted[position] != values[position]:
+            same = false
+        position += 1
+    ok = ok && same
+
+    print_line("random_ok={ok} hex={hex}")
+    if !ok:
+        return 1
+    return 0

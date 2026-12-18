@@ -1,0 +1,12 @@
+// bench_print.mkod - 100k print_line calls of a constant string.
+import std.io
+import std.time
+
+fn main() -> i32:
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let start = time.ticks_us()
+    for i in 0..99999:
+        print_line(line)
+    let elapsed = time.ticks_us() - start
+    print_line("print_us={elapsed}")
+    return 0

@@ -1,0 +1,82 @@
+// std/compress.mkod - MKOD standard library: MSZIP compression, Base64 and hex.
+//
+// MSZIP (Windows Compression API) is real LZ77 + Huffman compression, so repeated
+// data shrinks considerably. `pack` returns Base64 text, which is safe to store in
+// JSON, INI files, logs or headers; `pack_bytes` keeps the raw compressed bytes
+// for files. Base64/hex let binary data cross text-only boundaries byte-exactly.
+
+extern "C":
+    link "Cabinet"
+    fn mk_zip_pack(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_zip_unpack(text: ptr u8, out: ptr) -> i32
+    fn mk_zip_pack_bytes(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_zip_unpack_bytes(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_b64_encode(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_b64_decode(text: ptr u8, out: ptr) -> i32
+    fn mk_hex_encode(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_hex_decode(text: ptr u8, out: ptr) -> i32
+
+// Compresses a string and returns Base64 text.
+pub fn pack(text: str) -> str:
+    var packed: str = ""
+    if mk_zip_pack(text, text.len(), &packed) != 1:
+        return ""
+    return packed
+
+// Reverses `pack`. Returns "" when the payload is not valid.
+pub fn unpack(text: str) -> str:
+    var plain: str = ""
+    if mk_zip_unpack(text, &plain) != 1:
+        return ""
+    return plain
+
+// Compresses raw bytes ([u8]) and returns the raw compressed bytes as a str.
+pub fn pack_bytes(data: [u8]) -> str:
+    if data.len() == 0:
+        return ""
+    let base: ptr u8 = (&data[0]) as ptr u8
+    var packed: str = ""
+    if mk_zip_pack_bytes(base, data.len(), &packed) != 1:
+        return ""
+    return packed
+
+// Reverses `pack_bytes`, returning the original bytes as a str.
+pub fn unpack_bytes(data: str) -> str:
+    var plain: str = ""
+    if mk_zip_unpack_bytes(data, data.len(), &plain) != 1:
+        return ""
+    return plain
+
+pub fn encode_base64(text: str) -> str:
+    var encoded: str = ""
+    if mk_b64_encode(text, text.len(), &encoded) != 1:
+        return ""
+    return encoded
+
+pub fn decode_base64(text: str) -> str:
+    var decoded: str = ""
+    if mk_b64_decode(text, &decoded) != 1:
+        return ""
+    return decoded
+
+pub fn encode_hex(text: str) -> str:
+    var encoded: str = ""
+    if mk_hex_encode(text, text.len(), &encoded) != 1:
+        return ""
+    return encoded
+
+pub fn decode_hex(text: str) -> str:
+    var decoded: str = ""
+    if mk_hex_decode(text, &decoded) != 1:
+        return ""
+    return decoded
+
+// Base64 for a byte array, e.g. before putting binary data into JSON.
+pub fn base64_of_bytes(data: [u8]) -> str:
+    if data.len() == 0:
+        return ""
+    let base: ptr u8 = (&data[0]) as ptr u8
+    var encoded: str = ""
+    if mk_b64_encode(base, data.len(), &encoded) != 1:
+        return ""
+    return encoded

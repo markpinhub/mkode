@@ -1,0 +1,38 @@
+// std/io.mkod - MKOD standard library: console input and output.
+//
+// Output goes through the MKOD runtime (mk_rt_print_* / mk_rt_write) so UTF-8
+// text is rendered correctly in cmd.exe, Windows PowerShell, Windows Terminal
+// and the Visual Studio Code terminal, and stays valid UTF-8 when redirected.
+
+extern "C":
+    fn mk_rt_print_i32(value: i32) -> void
+    fn mk_rt_print_i64(value: i64) -> void
+    fn mk_rt_print_f32(value: f32) -> void
+    fn mk_rt_print_f64(value: f64) -> void
+    fn mk_rt_print_line(text: ptr u8) -> void
+    fn mk_rt_write(text: ptr u8) -> void
+
+// Prints an integer followed by a newline.
+pub fn print(value: i32) -> void:
+    mk_rt_print_i32(value)
+
+// Prints a 64-bit integer followed by a newline.
+pub fn print_i64(value: i64) -> void:
+    mk_rt_print_i64(value)
+
+// Prints a 32-bit float followed by a newline.
+pub fn print_f32(value: f32) -> void:
+    mk_rt_print_f32(value)
+
+// Prints a 64-bit float followed by a newline.
+pub fn print_f64(value: f64) -> void:
+    mk_rt_print_f64(value)
+
+// Prints a newline-terminated byte string.
+pub fn print_line(text: ptr u8) -> void:
+    mk_rt_print_line(text)
+
+// Prints a single byte string without a trailing newline.
+pub fn write(text: ptr u8) -> void:
+    mk_rt_write(text)
+
