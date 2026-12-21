@@ -1,0 +1,121 @@
+// regex_test.mkod - std.regex own engine tests (MKOD 1.0.2).
+//
+// Covers the documented syntax: literals, classes and ranges, \d \w \s and
+// their negations, \b / \B, ^ $, capturing and non-capturing groups,
+// alternation, greedy and lazy quantifiers * + ? {m,n}, backreferences, the
+// compiled `Regex` type with error text/position, and the step limit.
+import std.io
+import std.regex
+
+fn main() -> i32:
+    var ok = true
+
+    // --- literals, classes, ranges, shorthands -------------------------------
+    ok = ok && regex.matches("abc", "abc") && !regex.matches("abc", "abd")
+    ok = ok && regex.matches("[a-z]+", "hello") && !regex.matches("[a-z]+", "Hello")
+    ok = ok && regex.matches("[^0-9]+", "abc") && !regex.matches("[^0-9]+", "a1c")
+    ok = ok && regex.matches("[A-Za-z0-9_]+", "Ab_9")
+    ok = ok && regex.matches("\\d+", "12345") && !regex.matches("\\d+", "12a45")
+    ok = ok && regex.matches("\\D+", "abc") && !regex.matches("\\D+", "ab1")
+    ok = ok && regex.matches("\\w+", "ab_1") && !regex.matches("\\w+", "a-b")
+    ok = ok && regex.matches("\\W+", "- ") && !regex.matches("\\W+", "-a")
+    ok = ok && regex.matches("\\s+", " \t") && !regex.matches("\\s+", " x")
+    ok = ok && regex.matches("\\S+", "xyz") && !regex.matches("\\S+", "x y")
+    ok = ok && regex.matches("[a-cx-z]+", "abxz") && !regex.matches("[a-cx-z]+", "abd")
+    ok = ok && regex.matches("a.c", "abc") && !regex.matches("a.c", "ac")
+    ok = ok && regex.matches("a\\.c", "a.c") && !regex.matches("a\\.c", "abc")
+    ok = ok && regex.matches("\\[\\]", "[]")
+
+    // --- anchors --------------------------------------------------------------
+    ok = ok && regex.matches("^abc$", "abc")
+    ok = ok && regex.contains("^abc", "abcdef") && !regex.contains("^abc", "xabc")
+    ok = ok && regex.contains("def$", "abcdef") && !regex.contains("def$", "defx")
+
+    // --- word boundaries ------------------------------------------------------
+    ok = ok && regex.contains("\\bcat\\b", "the cat sat")
+    ok = ok && !regex.contains("\\bcat\\b", "concatenate")
+    ok = ok && regex.contains("\\Bcat", "concatenate")
+    ok = ok && !regex.contains("\\Bcat", "the cat")
+
+    // --- alternation and groups ------------------------------------------------
+    ok = ok && regex.matches("cat|dog", "cat") && regex.matches("cat|dog", "dog")
+    ok = ok && !regex.matches("cat|dog", "cow")
+    ok = ok && regex.matches("(ab)+", "ababab") && !regex.matches("(ab)+", "aba")
+    ok = ok && regex.matches("(?:ab)+", "abab")
+    ok = ok && regex.matches("(a|b)*c", "abbac")
+
+    // --- quantifiers: greedy, lazy, exact counts -------------------------------
+    ok = ok && regex.matches("a*", "") && regex.matches("a*", "aaaa")
+    ok = ok && regex.matches("a+", "a") && !regex.matches("a+", "")
+    ok = ok && regex.matches("a?b", "b") && regex.matches("a?b", "ab")
+    ok = ok && regex.matches("a{{3}}", "aaa") && !regex.matches("a{{3}}", "aa")
+    ok = ok && regex.matches("a{{2,4}}", "aa") && regex.matches("a{{2,4}}", "aaaa")
+    ok = ok && !regex.matches("a{{2,4}}", "a") && !regex.matches("a{{2,4}}", "aaaaa")
+    ok = ok && regex.matches("a{{2,}}", "aaaaaa")
+    // greedy: <.*> on "<a><b>" covers the whole text; lazy stops at the first >
+    let greedy = regex.find_all("<.*>", "<a><b>")
+    ok = ok && greedy.len() == 1 && greedy[0] == "<a><b>"
+    let lazy = regex.find_all("<.*?>", "<a><b>")
+    ok = ok && lazy.len() == 2 && lazy[0] == "<a>" && lazy[1] == "<b>"
+    let lazy_n = regex.find_all("a{{1,2}}?", "aaa")
+    ok = ok && lazy_n.len() == 3
+
+    // --- backreferences -------------------------------------------------------
+    ok = ok && regex.matches("(ab)\\1", "abab") && !regex.matches("(ab)\\1", "abac")
+    ok = ok && regex.matches("([a-z])\\1", "aa") && !regex.matches("([a-z])\\1", "ab")
+    let quoted = regex.find_all("(['\"])(.*?)\\1", "'a' \"b\"")
+
+    // --- existing API ---------------------------------------------------------
+    ok = ok && regex.valid("[a-z]+") && !regex.valid("([")
+    ok = ok && !regex.valid("a{{3,2}}") && !regex.valid("a**") && !regex.valid("[z-a]")
+    ok = ok && regex.contains("[0-9]+", "id=42") && regex.find("[0-9]+", "id=42") == 3
+    ok = ok && regex.find("[0-9]+", "no digits") == -1
+    ok = ok && regex.find_from("[0-9]+", "1 22 333", 2) == 2
+    let all = regex.find_all("[0-9]+", "1 22 333")
+    ok = ok && all.len() == 3 && all[0] == "1" && all[1] == "22" && all[2] == "333"
+    let parts = regex.split("[,;]", "a,b;c")
+    ok = ok && parts.len() == 3 && parts[0] == "a" && parts[1] == "b" && parts[2] == "c"
+    ok = ok && regex.replace("[0-9]+", "a1b2", "#") == "a#b2"
+    ok = ok && regex.replace_all("[0-9]+", "a1b2", "#") == "a#b#"
+    ok = ok && regex.replace("(\\w+)@(\\w+)", "user@host", "$2/$1") == "host/user"
+    ok = ok && regex.replace_all("(\\w+)@(\\w+)", "a@b c@d", "$2:$1") == "b:a d:c"
+    ok = ok && regex.quote("a.b") == "a\\.b"
+
+    // --- compiled Regex type: error text and position -------------------------
+    let good = regex.Regex.create("[a-z]+")
+    ok = ok && good.valid() && good.error() == "" && good.error_pos() == -1
+    ok = ok && good.group_count() == 0
+    ok = ok && good.find_at("12abc34", 0) == 2
+    ok = ok && good.find_at("12abc34", 3) == 3
+    ok = ok && good.matches("abc") && !good.matches("abc1")
+    good.free()
+
+    let bad = regex.Regex.create("([a-z]")
+    ok = ok && !bad.valid()
+    ok = ok && bad.error() != "" && bad.error().find("')'") >= 0
+    ok = ok && bad.error_pos() >= 0
+    ok = ok && bad.find_at("abc", 0) == -1
+    bad.free()
+
+    let groups_re = regex.Regex.create("(\\d+)-(\\d+)")
+    ok = ok && groups_re.valid() && groups_re.group_count() == 2
+    let g = groups_re.groups("x 12-345 y", 0)
+    ok = ok && g.len() == 3 && g[0] == "12-345" && g[1] == "12" && g[2] == "345"
+    groups_re.free()
+
+    // --- step limit -----------------------------------------------------------
+    // A pattern that needs exponential backtracking without the limit.
+    ok = ok && regex.step_limit() > 0
+    regex.set_step_limit(2000)
+    ok = ok && regex.step_limit() == 2000
+    ok = ok && !regex.matches("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+    regex.set_step_limit(0)
+    ok = ok && regex.step_limit() == 1000000
+    regex.reset_step_limit()
+
+    print_line("regex_ok={ok}")
+    if ok:
+        return 0
+    return 1
+
+    ok = ok && quoted.len() == 2 && quoted[0] == "'a'" && quoted[1] == "\"b\""

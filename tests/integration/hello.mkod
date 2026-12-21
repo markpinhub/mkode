@@ -1,0 +1,32 @@
+// hello.mkod - integration fixture for the MarkK 1.0 front-end.
+// Exercises imports, constants, structs, functions, loops, ranges and match.
+
+import std.io
+
+const GREETING: str = "Hello, MKOD!"
+
+struct Point:
+    x: i32
+    y: i32
+
+fn distance_sq(a: Point, b: Point) -> i32:
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    return dx * dx + dy * dy
+
+fn main() -> i32:
+    let origin = Point{x = 0, y = 0}
+    var total = 0
+    let message = "total = {total}"
+    for i in 1..5:
+        total += i
+    while total > 100:
+        total -= 1
+    match total:
+        case 0:
+            return 0
+        case 1..10:
+            return distance_sq(origin, origin)
+        default:
+            total = 0
+    return total

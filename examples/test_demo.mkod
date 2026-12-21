@@ -1,0 +1,13 @@
+// test_demo.mkod - assertions and a report with std.test.
+import std.test as test
+
+fn add(a: i32, b: i32) -> i32:
+    return a + b
+
+fn main() -> i32:
+    test.begin("test_demo")
+    test.assert_eq_i64(add(2, 2) as i64, 4, "add")
+    test.assert_eq_str("mkod".upper(), "MKOD", "upper")
+    test.assert_eq_bool(true, true, "bool")
+    test.assert_eq_f64(1.5 + 0.5, 2.0, "float")
+    return test.finish()

@@ -1,0 +1,6 @@
+// bench_start.mkod - minimal hello world used for process start-up timing.
+import std.io
+
+fn main() -> i32:
+    print_line("Hello, MKOD!")
+    return 0

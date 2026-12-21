@@ -1,0 +1,101 @@
+// websocket_demo.mkod - std.websocket client and the 1.0.2 text tools:
+// own regex engine, DEFLATE/zlib/gzip, and a WebSocket echo round trip against
+// a tiny server running on a worker thread in the same program.
+// Run: markk run examples/websocket_demo.mkod
+import std.io
+import std.net as net
+import std.websocket as ws
+import std.thread as thread
+import std.encoding as encoding
+import std.compress as compress
+import std.crypto as crypto
+import std.regex as regex
+
+struct EchoJob:
+    listener: net.TcpListener
+
+fn send_frame(sock: net.TcpStream, opcode: i32, payload: str) -> bool:
+    var header = ""
+    header += encoding.hex_byte(128 + opcode)
+    header += encoding.hex_byte(payload.len())
+    return sock.send_bytes(encoding.bytes_of_hex(header + encoding.hex_encode(payload)))
+
+fn read_frame(sock: net.TcpStream) -> str:
+    let head = encoding.bytes_of_hex(encoding.hex_encode(sock.recv(2, 5000)))
+    if head.len() < 2:
+        return ""
+    let op = (head[0] as i32) & 15
+    let length = (head[1] as i32) & 127
+    let mask = encoding.bytes_of_hex(encoding.hex_encode(sock.recv(4, 5000)))
+    var payload = ""
+    while payload.len() < length:
+        let chunk = sock.recv(length - payload.len(), 5000)
+        if chunk.len() == 0:
+            break
+        payload += chunk
+    let bytes = encoding.bytes_of_hex(encoding.hex_encode(payload))
+    var unmasked = ""
+    var i = 0
+    while i < bytes.len():
+        unmasked += encoding.hex_byte((bytes[i] as i32) ^ (mask[i % 4] as i32))
+        i += 1
+    if op == 1:
+        send_frame(sock, 1, "echo:" + encoding.hex_decode(unmasked))
+    return encoding.hex_decode(unmasked)
+
+fn serve(job_ptr: ptr) -> i32:
+    let job = job_ptr as ptr EchoJob
+    let client = job.listener.accept(15000)
+    if !client.valid():
+        return 0
+    var request = ""
+    while !request.contains("\r\n\r\n"):
+        let chunk = client.recv(4096, 5000)
+        if chunk.len() == 0:
+            return 0
+        request += chunk
+    var key = ""
+    for line in request.split("\r\n"):
+        if line.lower().starts_with("sec-websocket-key:"):
+            key = line.substr(18, line.len() - 18).trim()
+    let accept = compress.encode_base64(encoding.hex_decode(
+        crypto.sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+    client.send_bytes(encoding.bytes_of_hex(encoding.hex_encode(response)))
+    read_frame(client)
+    client.close()
+    return 1
+
+fn main() -> i32:
+    // own regex engine
+    let found = regex.find_all("\\d+", "MKOD 1.0.2")
+    print_line("regex_numbers={found.join(\".\")}")
+
+    // own DEFLATE / gzip round trip
+    let text = "hello websocket".repeat(20)
+    let restored = compress.gzip_decompress(compress.gzip_compress(text), 65536)
+    print_line("gzip_round_trip={restored == text}")
+
+    // WebSocket echo
+    let listener = net.TcpListener.bind("127.0.0.1", 0)
+    if !listener.valid():
+        print_line("websocket_ok=false")
+        return 1
+    var job: EchoJob
+    job.listener = listener
+    let worker = thread.Thread.spawn(serve, &job)
+    var socket = ws.connect("ws://127.0.0.1:{listener.port()}/echo")
+    var ok = socket.valid()
+    if ok:
+        ok = socket.send_text("hello")
+        let reply = socket.recv_text(5000)
+        print_line("websocket_reply={reply}")
+        ok = ok && reply == "echo:hello"
+        socket.close(1000, "bye")
+        socket.free()
+    worker.join()
+    listener.close()
+    print_line("websocket_ok={ok}")
+    if ok:
+        return 0
+    return 1

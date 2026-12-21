@@ -1,0 +1,240 @@
+// std/http.mkod - MKOD standard library: HTTP/1.1 server and HTTP(S) client.
+//
+// The server speaks real HTTP/1.1 on top of Winsock (the runtime parses the
+// request line, headers and the Content-Length body). The client uses WinHTTP,
+// i.e. the operating system TLS stack, so HTTPS works without any hand written
+// cryptography.
+
+import std.fs
+import std.path
+
+extern "C":
+    link "winhttp"
+    link "ws2_32"
+    fn mk_http_server_new(address: ptr u8, port: i32) -> ptr
+    fn mk_http_server_port(server: ptr) -> i32
+    fn mk_http_server_free(server: ptr) -> void
+    fn mk_http_accept(server: ptr, timeout_ms: i32) -> ptr
+    fn mk_req_method(request: ptr, out: ptr) -> void
+    fn mk_req_path(request: ptr, out: ptr) -> void
+    fn mk_req_query(request: ptr, out: ptr) -> void
+    fn mk_req_body(request: ptr, out: ptr) -> void
+    fn mk_req_header_count(request: ptr) -> i32
+    fn mk_req_header_at(request: ptr, index: i32, out_name: ptr, out_value: ptr) -> i32
+    fn mk_req_header(request: ptr, name: ptr u8, out: ptr) -> i32
+    fn mk_resp_send(request: ptr, status: i32, content_type: ptr u8, body: ptr u8,
+                    body_length: i32) -> i32
+    fn mk_req_free(request: ptr) -> void
+    fn mk_http_client_request(method: ptr u8, url: ptr u8, headers: ptr u8, body: ptr u8,
+                              body_length: i32, timeout_ms: i32, out_status: ptr i32,
+                              out_headers: ptr, out_body: ptr, out_error: ptr) -> i32
+    fn mk_url_encode(text: ptr u8, out: ptr) -> void
+    fn mk_url_decode(text: ptr u8, out: ptr) -> void
+    fn mk_url_parse(url: ptr u8, out_scheme: ptr, out_host: ptr, out_port: ptr i32,
+                    out_path: ptr, out_query: ptr) -> void
+    fn mk_query_parse(query: ptr u8, out_keys: ptr, out_values: ptr) -> i32
+    fn mk_http_mime_type(path: ptr u8, out: ptr) -> void
+
+pub struct HttpRequest:
+    handle: ptr
+
+    pub fn method(self) -> str:
+        var text: str = ""
+        mk_req_method(self.handle, &text)
+        return text
+
+    pub fn path(self) -> str:
+        var text: str = ""
+        mk_req_path(self.handle, &text)
+        return text
+
+    pub fn query(self) -> str:
+        var text: str = ""
+        mk_req_query(self.handle, &text)
+        return text
+
+    pub fn body(self) -> str:
+        var text: str = ""
+        mk_req_body(self.handle, &text)
+        return text
+
+    pub fn header(self, name: str) -> str:
+        var text: str = ""
+        mk_req_header(self.handle, name, &text)
+        return text
+
+    pub fn header_count(self) -> i32:
+        return mk_req_header_count(self.handle)
+
+    pub fn header_name(self, index: i32) -> str:
+        var name: str = ""
+        var value: str = ""
+        mk_req_header_at(self.handle, index, &name, &value)
+        return name
+
+    pub fn header_value(self, index: i32) -> str:
+        var name: str = ""
+        var value: str = ""
+        mk_req_header_at(self.handle, index, &name, &value)
+        return value
+
+    // Sends a complete HTTP response and closes the connection.
+    pub fn respond(self, status: i32, content_type: str, body: str) -> bool:
+        return mk_resp_send(self.handle, status, content_type, body, -1) == 1
+
+    pub fn respond_text(self, status: i32, body: str) -> bool:
+        return mk_resp_send(self.handle, status, "text/plain; charset=utf-8", body, -1) == 1
+
+    pub fn respond_json(self, status: i32, body: str) -> bool:
+        return mk_resp_send(self.handle, status, "application/json; charset=utf-8", body, -1) == 1
+
+    pub fn respond_html(self, status: i32, body: str) -> bool:
+        return mk_resp_send(self.handle, status, "text/html; charset=utf-8", body, -1) == 1
+
+    pub fn free(self) -> void:
+        mk_req_free(self.handle)
+
+pub struct HttpServer:
+    handle: ptr
+
+    // Binds to `address` ("" = 127.0.0.1) and listens on `port` (0 = any free port).
+    pub fn create(address: str, port: i32) -> HttpServer:
+        return HttpServer{handle = mk_http_server_new(address, port)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    pub fn port(self) -> i32:
+        return mk_http_server_port(self.handle)
+
+    // Waits for the next request; returns a request with a null handle on timeout.
+    pub fn accept(self, timeout_ms: i32) -> HttpRequest:
+        return HttpRequest{handle = mk_http_accept(self.handle, timeout_ms)}
+
+    pub fn close(self) -> void:
+        mk_http_server_free(self.handle)
+
+pub struct HttpResponse:
+    status: i32
+    body: str
+    headers: [str]
+    error: str
+
+    pub fn ok(self) -> bool:
+        return self.status >= 200 && self.status < 300
+
+    pub fn header(self, name: str) -> str:
+        let needle = name.lower() + ":"
+        for line in self.headers:
+            if line.lower().starts_with(needle):
+                return line.substr(needle.len(), line.len() - needle.len()).trim()
+        return ""
+
+    pub fn text(self) -> str:
+        return self.body
+
+// Performs a request through WinHTTP. `headers` is a CRLF separated header block.
+pub fn request(method: str, url: str, headers: str, body: str, timeout_ms: i32) -> HttpResponse:
+    var status: i32 = 0
+    var response_headers: [str]
+    var response_body: str = ""
+    var response_error: str = ""
+    mk_http_client_request(method, url, headers, body, -1, timeout_ms, &status, &response_headers,
+                           &response_body, &response_error)
+    var response: HttpResponse
+    response.status = status
+    response.body = response_body
+    response.headers = response_headers
+    response.error = response_error
+    return response
+
+pub fn get(url: str) -> HttpResponse:
+    return request("GET", url, "", "", 30000)
+
+pub fn post(url: str, content_type: str, body: str) -> HttpResponse:
+    return request("POST", url, "Content-Type: " + content_type, body, 30000)
+
+pub fn post_json(url: str, body: str) -> HttpResponse:
+    return post(url, "application/json", body)
+
+pub fn put_json(url: str, body: str) -> HttpResponse:
+    return request("PUT", url, "Content-Type: application/json", body, 30000)
+
+pub fn del(url: str) -> HttpResponse:
+    return request("DELETE", url, "", "", 30000)
+
+// Serves `request_path` from `root`, returning false when the file is missing.
+pub fn serve_file(req: HttpRequest, root: str, request_path: str) -> bool:
+    var relative = request_path
+    while relative.starts_with("/"):
+        relative = relative.substr(1, relative.len() - 1)
+    if relative.len() == 0:
+        relative = "index.html"
+    let target = path.join(root, relative)
+    if !fs.is_file(target):
+        req.respond_text(404, "not found")
+        return false
+    let content = fs.read_text(target)
+    let content_type = mime_type(target)
+    req.respond(200, content_type, content)
+    return true
+
+pub fn mime_type(file_path: str) -> str:
+    var text: str = ""
+    mk_http_mime_type(file_path, &text)
+    return text
+
+pub fn url_encode(text: str) -> str:
+    var out: str = ""
+    mk_url_encode(text, &out)
+    return out
+
+pub fn url_decode(text: str) -> str:
+    var out: str = ""
+    mk_url_decode(text, &out)
+    return out
+
+pub struct Url:
+    scheme: str
+    host: str
+    port: i32
+    path: str
+    query: str
+
+// Splits a URL into its parts.
+pub fn parse_url(url: str) -> Url:
+    var scheme: str = ""
+    var host: str = ""
+    var port: i32 = 0
+    var path_text: str = ""
+    var query_text: str = ""
+    mk_url_parse(url, &scheme, &host, &port, &path_text, &query_text)
+    var url_value: Url
+    url_value.scheme = scheme
+    url_value.host = host
+    url_value.port = port
+    url_value.path = path_text
+    url_value.query = query_text
+    return url_value
+
+pub struct Query:
+    keys: [str]
+    values: [str]
+
+    // Structure-of-arrays parser for "a=1&b=2" query strings.
+    pub fn parse(text: str) -> Query:
+        var keys: [str]
+        var values: [str]
+        mk_query_parse(text, &keys, &values)
+        return Query{keys = keys, values = values}
+
+    pub fn get(self, name: str) -> str:
+        var index = 0
+        while index < self.keys.len():
+            if self.keys[index] == name:
+                return self.values[index]
+            index += 1
+        return ""
+
+    pub fn count(self) -> i32:
+        return self.keys.len()

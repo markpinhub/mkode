@@ -1,0 +1,20 @@
+// fibonacci.mkod - iterative Fibonacci in MKOD 1.0.
+
+import std.io
+
+// Returns the n-th Fibonacci number (F(0) = 0, F(1) = 1).
+fn fib(n: i32) -> i32:
+    var a = 0
+    var b = 1
+    var i = 0
+    while i < n:
+        let next = a + b
+        a = b
+        b = next
+        i += 1
+    return a
+
+fn main() -> i32:
+    for i in 0..10:
+        print(fib(i))
+    return 0
