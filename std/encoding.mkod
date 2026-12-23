@@ -1,0 +1,119 @@
+// std/encoding.mkod - MKOD standard library: Base64, Base64URL, hex and
+// UTF-8/UTF-16/Windows-1251 text conversion.
+
+import std.compress as compress
+
+extern "C":
+    fn mk_enc_utf8_to_utf16(text: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_enc_utf16_to_utf8(data: ptr, out: ptr) -> i32
+    fn mk_enc_cp1251_to_utf8(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_enc_utf8_to_cp1251(text: ptr u8, length: i64, out: ptr) -> i32
+
+pub fn base64_encode(text: str) -> str:
+    return compress.encode_base64(text)
+
+pub fn base64_decode(text: str) -> str:
+    return compress.decode_base64(text)
+
+// URL-safe Base64 without padding ('+' -> '-', '/' -> '_').
+pub fn base64url_encode(text: str) -> str:
+    let encoded = compress.encode_base64(text)
+    return encoded.replace("+", "-").replace("/", "_").replace("=", "")
+
+// Decodes unpadded URL-safe Base64 (accepts optional padding).
+pub fn base64url_decode(text: str) -> str:
+    var padded = text.replace("-", "+").replace("_", "/")
+    let remainder = padded.len() % 4
+    if remainder == 2:
+        padded += "=="
+    elif remainder == 3:
+        padded += "="
+    return compress.decode_base64(padded)
+
+pub fn hex_encode(text: str) -> str:
+    return compress.encode_hex(text)
+
+pub fn hex_decode(text: str) -> str:
+    return compress.decode_hex(text)
+
+// Encodes one byte 0..255 as two lowercase hex digits.
+pub fn hex_byte(value: i32) -> str:
+    let byte = ((value % 256) + 256) % 256
+    let digits = "0123456789abcdef"
+    return digits.substr((byte >> 4) & 15, 1) + digits.substr(byte & 15, 1)
+
+// Encodes bytes as lowercase hex.
+pub fn hex_of_bytes(data: [u8]) -> str:
+    var out: str = ""
+    for value in data:
+        out += hex_byte(value as i32)
+    return out
+
+// Decodes hex into bytes; returns an empty array on malformed input.
+pub fn bytes_of_hex(text: str) -> [u8]:
+    var out: [u8]
+    if text.len() % 2 != 0:
+        return out
+    let digits = "0123456789abcdef"
+    var i = 0
+    while i < text.len():
+        let pair = text.substr(i, 2).lower()
+        let hi = digits.find(pair.substr(0, 1))
+        let lo = digits.find(pair.substr(1, 1))
+        if hi < 0 || lo < 0:
+            out.clear()
+            return out
+        out.push((hi * 16 + lo) as u8)
+        i += 2
+    return out
+
+// Converts UTF-8 text to UTF-16 code units (including surrogate pairs).
+pub fn utf8_to_utf16(text: str) -> [u16]:
+    var out: [u16]
+    if text.len() == 0:
+        return out
+    mk_enc_utf8_to_utf16(text, text.len() as i64, &out)
+    return out
+
+// Converts UTF-16 code units back to UTF-8.
+pub fn utf16_to_utf8(data: [u16]) -> str:
+    var out: str = ""
+    if data.len() == 0:
+        return out
+    mk_enc_utf16_to_utf8((&data) as ptr, &out)
+    return out
+
+// Converts Windows-1251 bytes to UTF-8 text.
+pub fn cp1251_to_utf8(data: str) -> str:
+    var out: str = ""
+    if data.len() == 0:
+        return out
+    if mk_enc_cp1251_to_utf8(data, data.len() as i64, &out) != 1:
+        return ""
+    return out
+
+// Converts UTF-8 text to Windows-1251 bytes.
+pub fn utf8_to_cp1251(text: str) -> str:
+    var out: str = ""
+    if text.len() == 0:
+        return out
+    if mk_enc_utf8_to_cp1251(text, text.len() as i64, &out) != 1:
+        return ""
+    return out
+
+// Convenience alias for `hex_encode`.
+pub fn to_hex(text: str) -> str:
+    return hex_encode(text)
+
+// Convenience alias for `hex_decode`.
+pub fn from_hex(text: str) -> str:
+    return hex_decode(text)
+
+// True when every byte of `text` is ASCII (< 128).
+pub fn is_ascii(text: str) -> bool:
+    var i = 0
+    while i < text.len():
+        if ((text.char_at(i) as i32) & 255) >= 128:
+            return false
+        i += 1
+    return true

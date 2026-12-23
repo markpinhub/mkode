@@ -1,0 +1,137 @@
+// std/ini.mkod - MKOD standard library: INI configuration files.
+//
+// Parses the classic `[section]` / `key = value` format with `;` and `#`
+// comments, preserves insertion order and writes a canonical form back out:
+//
+//   [server]
+//   port = 8080
+//
+// Sections are plain strings; the "global" section (keys before any header) has
+// the name "". Parsing is pure MKOD - no runtime support needed.
+
+import std.fs
+
+pub struct Ini:
+    sections: [str]
+    keys: [str]
+    values: [str]
+
+    pub fn parse(text: str) -> Ini:
+        var sections: [str]
+        var keys: [str]
+        var values: [str]
+        var ini = Ini{sections = sections, keys = keys, values = values}
+        var section: str = ""
+        for raw in text.lines():
+            let entry = raw.trim()
+            if entry.len() == 0:
+                continue
+            if entry.starts_with(";") || entry.starts_with("#"):
+                continue
+            if entry.starts_with("[") && entry.ends_with("]"):
+                if entry.len() >= 2:
+                    section = entry.substr(1, entry.len() - 2).trim()
+                continue
+            let split = entry.find("=")
+            if split <= 0:
+                continue
+            let key = entry.substr(0, split).trim()
+            let value = entry.substr(split + 1, entry.len() - split - 1).trim()
+            if key.len() == 0:
+                continue
+            ini.store(section, key, value)
+        return ini
+
+    pub fn empty() -> Ini:
+        var sections: [str]
+        var keys: [str]
+        var values: [str]
+        return Ini{sections = sections, keys = keys, values = values}
+
+    fn store(self, section: str, key: str, value: str) -> void:
+        let index = self.find(section, key)
+        if index < 0:
+            self.sections.push(section)
+            self.keys.push(key)
+            self.values.push(value)
+        else:
+            self.values[index] = value
+
+    fn find(self, section: str, key: str) -> i32:
+        var index = 0
+        while index < self.keys.len():
+            if self.keys[index] == key && self.sections[index] == section:
+                return index
+            index += 1
+        return -1
+
+    // Value for the key, or "" when it is missing.
+    pub fn get(self, section: str, key: str) -> str:
+        let index = self.find(section, key)
+        if index < 0:
+            return ""
+        return self.values[index]
+
+    pub fn get_or(self, section: str, key: str, fallback: str) -> str:
+        let index = self.find(section, key)
+        if index < 0:
+            return fallback
+        return self.values[index]
+
+    // Integer value, or `fallback` when the key is missing or not numeric.
+    pub fn get_i32(self, section: str, key: str, fallback: i32) -> i32:
+        let text = self.get(section, key)
+        if !text.is_int():
+            return fallback
+        return text.to_i32()
+
+    pub fn has(self, section: str, key: str) -> bool:
+        return self.find(section, key) >= 0
+
+    pub fn set(self, section: str, key: str, value: str) -> void:
+        self.store(section, key, value)
+
+    pub fn remove(self, section: str, key: str) -> bool:
+        let index = self.find(section, key)
+        if index < 0:
+            return false
+        self.sections.remove_at(index)
+        self.keys.remove_at(index)
+        self.values.remove_at(index)
+        return true
+
+    pub fn count(self) -> i32:
+        return self.keys.len()
+
+    // Renders the canonical INI text, grouped by section in insertion order.
+    pub fn to_text(self) -> str:
+        var text: str = ""
+        var emitted: [str]
+        var index = 0
+        while index < self.keys.len():
+            let section = self.sections[index]
+            if !emitted.contains(section):
+                if text.len() > 0:
+                    text += "\n"
+                text += "["
+                text += section
+                text += "]\n"
+                emitted.push(section)
+                var inner = 0
+                while inner < self.keys.len():
+                    if self.sections[inner] == section:
+                        text += self.keys[inner]
+                        text += " = "
+                        text += self.values[inner]
+                        text += "\n"
+                    inner += 1
+            index += 1
+        return text
+
+    pub fn save(self, path: str) -> bool:
+        return fs.write_text(path, self.to_text())
+
+    pub fn load(path: str) -> Ini:
+        if !fs.exists(path):
+            return Ini.empty()
+        return Ini.parse(fs.read_text(path))

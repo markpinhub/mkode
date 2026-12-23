@@ -1,0 +1,18 @@
+// bench_array_sum.mkod - summing an array in a tight loop (MKOD 1.0.2 speed comparison).
+import std.io
+import std.time
+
+fn main() -> i32:
+    var values: [i32]
+    for i in 0..9999:
+        values.push(i % 100)
+    let start = time.ticks_us()
+    var total = 0
+    var round = 0
+    while round < 200:
+        for i in 0..9999:
+            total += values[i]
+        round += 1
+    let elapsed = time.ticks_us() - start
+    print_line("array_sum_us={elapsed} total={total}")
+    return 0

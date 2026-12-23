@@ -1,0 +1,46 @@
+// warn_clean.mkod - negative fixture for the MK7002..MK7004 warnings.
+// None of the patterns below may produce a warning: the compiler must exit 0
+// with an empty diagnostic stream, both in plain mode and with
+// --warnings-as-errors.
+
+import std.io
+import std.collections as coll
+import std.path as _path
+
+struct Box:
+    value: i32
+
+fn read_box(b: Box) -> i32:
+    return b.value
+
+// MK7004: an endless loop that contains a break does not make the code after
+// it unreachable, and `while true` without a trailing return is not a jump.
+fn count_to_three() -> i32:
+    var guard = 0
+    while true:
+        guard += 1
+        if guard > 3:
+            break
+    return guard
+
+// MK7004: every branch of an if/else chain returns, so nothing is unreachable.
+fn pick(size: i32) -> i32:
+    if size > 0:
+        return read_box(Box{value = 1})
+    else:
+        return 0
+
+fn main() -> i32:
+    // MK7002: `label` is read only inside a string interpolation.
+    let label = "answer"
+    print_line("label = {label}")
+    // MK7002: intentionally unused binding silenced with a leading underscore.
+    let _scratch = 41
+    // MK7003: the import is used for its type only (coll.StrMap).
+    let m = coll.StrMap.create()
+    m.put("k", "v")
+    // MK7003: the unused std.path import is silenced by an underscore alias.
+    print_line("size = {m.count()}")
+    let result = pick(m.count()) + count_to_three()
+    print_line("result = {result}")
+    return 0

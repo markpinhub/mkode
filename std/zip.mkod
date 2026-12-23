@@ -1,0 +1,252 @@
+// std/zip.mkod - MKOD standard library: ZIP archive creation and extraction.
+//
+// Archives are standard ZIP files, readable by Windows Explorer, 7-Zip and other
+// tools. Paths use forward slashes inside the archive. Extraction rejects
+// absolute paths, drive letters, '..' traversal, reserved Windows device names
+// and characters that are invalid in file names.
+//
+// MKOD 1.0.2: entries stored with method 0 (stored) and method 8 (DEFLATE) are
+// both read transparently; `add_text_deflated` / `add_bytes_deflated` write
+// compressed entries. Reads and extraction are guarded against zip bombs by a
+// maximum entry size and a maximum uncompressed/compressed ratio (`set_limits`).
+//
+// MKOD 1.0.3 completes the format:
+//   - compression levels 0-9 (`add_text_level`, `add_bytes_level`, `add_file`);
+//   - Zip64: > 65535 entries and sizes/offsets above 4 GiB are read and written;
+//   - data descriptors, UTF-8 names (bit 11) and a fallback code page for old
+//     archives (`set_code_page`), DOS time/date stamps (`entry_time`);
+//   - CRC-32 verification of every read entry, duplicate names (the last one
+//     wins on read, `name_count` reports how many entries share a name), archive
+//     comments (`set_comment`, `archive_comment`);
+//   - clear errors for encrypted entries and unknown compression methods;
+//   - zip-bomb limits on entry size, ratio, total extracted size and entry
+//     count (`set_limits`, `set_limits_ex`), and `last_error()`.
+
+extern "C":
+    fn mk_zip_writer_open(path: ptr u8) -> ptr
+    fn mk_zip_writer_add(handle: ptr, name: ptr u8, data: ptr u8, length: i64) -> i32
+    fn mk_zip_writer_add_deflated(handle: ptr, name: ptr u8, data: ptr u8, length: i64) -> i32
+    fn mk_zip_writer_add_ex(handle: ptr, name: ptr u8, data: ptr u8, length: i64, level: i32) -> i32
+    fn mk_zip_writer_add_file(handle: ptr, name: ptr u8, disk_path: ptr u8, level: i32) -> i32
+    fn mk_zip_writer_set_comment(handle: ptr, comment: ptr u8) -> i32
+    fn mk_zip_writer_finish(handle: ptr) -> i32
+    fn mk_zip_writer_free(handle: ptr) -> void
+    fn mk_zip_list(path: ptr u8, names: ptr) -> i32
+    fn mk_zip_has(path: ptr u8, name: ptr u8) -> i32
+    fn mk_zip_name_count(path: ptr u8, name: ptr u8) -> i32
+    fn mk_zip_read_text(path: ptr u8, name: ptr u8, out: ptr) -> i32
+    fn mk_zip_read_bytes(path: ptr u8, name: ptr u8, out: ptr) -> i32
+    fn mk_zip_extract_file(path: ptr u8, name: ptr u8, out_path: ptr u8) -> i32
+    fn mk_zip_extract_all(path: ptr u8, dest_dir: ptr u8) -> i32
+    fn mk_zip_set_limits(max_entry_size: i64, max_ratio: i64) -> i32
+    fn mk_zip_set_limits_ex(max_total_size: i64, max_entries: i64) -> i32
+    fn mk_zip_set_code_page(code_page: i32) -> i32
+    fn mk_zip_entry_method(path: ptr u8, name: ptr u8) -> i32
+    fn mk_zip_entry_size(path: ptr u8, name: ptr u8) -> i64
+    fn mk_zip_entry_compressed_size(path: ptr u8, name: ptr u8) -> i64
+    fn mk_zip_entry_crc(path: ptr u8, name: ptr u8) -> i64
+    fn mk_zip_entry_time(path: ptr u8, name: ptr u8, out: ptr) -> i32
+    fn mk_zip_archive_comment(path: ptr u8, out: ptr) -> i32
+    fn mk_zip_is_zip64(path: ptr u8) -> i32
+    fn mk_rt_get_last_message(out: ptr) -> void
+
+// Incremental archive writer.
+pub struct ZipWriter:
+    handle: ptr
+
+    pub fn create(path: str) -> ZipWriter:
+        return ZipWriter{handle = mk_zip_writer_open(path)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    pub fn add_text(self, name: str, text: str) -> bool:
+        if self.handle == null || text.len() == 0:
+            if self.handle == null:
+                return false
+            return mk_zip_writer_add(self.handle, name, "", 0) == 1
+        return mk_zip_writer_add(self.handle, name, text, text.len() as i64) == 1
+
+    pub fn add_bytes(self, name: str, data: [u8]) -> bool:
+        if self.handle == null:
+            return false
+        if data.len() == 0:
+            return mk_zip_writer_add(self.handle, name, "", 0) == 1
+        let base: ptr u8 = (&data[0]) as ptr u8
+        return mk_zip_writer_add(self.handle, name, base, data.len() as i64) == 1
+
+    // Adds a text entry compressed with DEFLATE (method 8). Falls back to stored
+    // when compression does not shrink the payload.
+    pub fn add_text_deflated(self, name: str, text: str) -> bool:
+        if self.handle == null:
+            return false
+        if text.len() == 0:
+            return mk_zip_writer_add(self.handle, name, "", 0) == 1
+        return mk_zip_writer_add_deflated(self.handle, name, text, text.len() as i64) == 1
+
+    // Adds a binary entry compressed with DEFLATE (method 8).
+    pub fn add_bytes_deflated(self, name: str, data: [u8]) -> bool:
+        if self.handle == null:
+            return false
+        if data.len() == 0:
+            return mk_zip_writer_add(self.handle, name, "", 0) == 1
+        let base: ptr u8 = (&data[0]) as ptr u8
+        return mk_zip_writer_add_deflated(self.handle, name, base, data.len() as i64) == 1
+
+    // Adds a text entry with an explicit DEFLATE level 0-9 (0 stores the data,
+    // 6 is the default, 9 gives the best ratio).
+    pub fn add_text_level(self, name: str, text: str, level: i32) -> bool:
+        if self.handle == null:
+            return false
+        return mk_zip_writer_add_ex(self.handle, name, text, text.len() as i64, level) == 1
+
+    // Adds a binary entry with an explicit DEFLATE level 0-9.
+    pub fn add_bytes_level(self, name: str, data: [u8], level: i32) -> bool:
+        if self.handle == null:
+            return false
+        if data.len() == 0:
+            return mk_zip_writer_add_ex(self.handle, name, "", 0, level) == 1
+        let base: ptr u8 = (&data[0]) as ptr u8
+        return mk_zip_writer_add_ex(self.handle, name, base, data.len() as i64, level) == 1
+
+    // Adds a file from disk. Level 0 (stored) streams the file in 64 KiB chunks
+    // and never holds it in memory; levels 1-9 read it, compress it and fall
+    // back to stored when compression does not help.
+    pub fn add_file(self, name: str, disk_path: str, level: i32) -> bool:
+        if self.handle == null:
+            return false
+        return mk_zip_writer_add_file(self.handle, name, disk_path, level) == 1
+
+    // Sets the archive comment (up to 65535 bytes).
+    pub fn set_comment(self, comment: str) -> bool:
+        if self.handle == null:
+            return false
+        return mk_zip_writer_set_comment(self.handle, comment) == 1
+
+    // Writes the archive to disk and releases the writer. The handle becomes
+    // invalid afterwards; do not call finish/free twice.
+    pub fn finish(self) -> bool:
+        if self.handle == null:
+            return false
+        let ok = mk_zip_writer_finish(self.handle) == 1
+        self.handle = null
+        return ok
+
+    pub fn free(self) -> void:
+        if self.handle != null:
+            mk_zip_writer_free(self.handle)
+            self.handle = null
+
+// Convenience: create an archive from parallel name/data arrays.
+pub fn create_texts(path: str, names: [str], texts: [str]) -> bool:
+    var writer = ZipWriter.create(path)
+    if !writer.valid():
+        return false
+    var count = names.len()
+    if texts.len() < count:
+        count = texts.len()
+    var i = 0
+    while i < count:
+        if !writer.add_text(names[i], texts[i]):
+            writer.free()
+            return false
+        i += 1
+    return writer.finish()
+
+// Lists entry names; returns an empty array when the archive cannot be read.
+pub fn list(path: str) -> [str]:
+    var names: [str]
+    mk_zip_list(path, &names)
+    return names
+
+pub fn entry_count(path: str) -> i32:
+    return list(path).len()
+
+pub fn contains(path: str, name: str) -> bool:
+    return mk_zip_has(path, name) == 1
+
+// Reads a text entry ("" when missing, corrupt or rejected by the bomb limits).
+pub fn read_text(path: str, name: str) -> str:
+    var text: str = ""
+    if mk_zip_read_text(path, name, &text) != 1:
+        return ""
+    return text
+
+// Reads a binary entry; empty array when missing.
+pub fn read_bytes(path: str, name: str) -> [u8]:
+    var data: [u8]
+    mk_zip_read_bytes(path, name, &data)
+    return data
+
+// Extracts one entry to `out_path`.
+pub fn extract_file(path: str, name: str, out_path: str) -> bool:
+    return mk_zip_extract_file(path, name, out_path) == 1
+
+// Extracts every entry (stored or deflated) below `dest_dir`.
+pub fn extract_all(path: str, dest_dir: str) -> bool:
+    return mk_zip_extract_all(path, dest_dir) == 1
+
+// Compression method of an entry: 0 stored, 8 deflate, -1 when missing.
+pub fn entry_method(path: str, name: str) -> i32:
+    return mk_zip_entry_method(path, name)
+
+// Uncompressed size of an entry, or -1 when missing.
+pub fn entry_size(path: str, name: str) -> i64:
+    return mk_zip_entry_size(path, name)
+
+// Compressed (stored) size of an entry, or -1 when missing.
+pub fn entry_compressed_size(path: str, name: str) -> i64:
+    return mk_zip_entry_compressed_size(path, name)
+
+// CRC-32 recorded for an entry, or -1 when missing.
+pub fn entry_crc(path: str, name: str) -> i64:
+    return mk_zip_entry_crc(path, name)
+
+// Modification time recorded for an entry as "YYYY-MM-DD HH:MM:SS" (DOS time,
+// two-second resolution), or "" when the entry is missing.
+pub fn entry_time(path: str, name: str) -> str:
+    var text: str = ""
+    if mk_zip_entry_time(path, name, &text) != 1:
+        return ""
+    return text
+
+// Number of entries that share this name (ZIP allows duplicates; reads return
+// the last one).
+pub fn name_count(path: str, name: str) -> i32:
+    return mk_zip_name_count(path, name)
+
+// Archive comment stored in the end-of-central-directory record.
+pub fn archive_comment(path: str) -> str:
+    var text: str = ""
+    if mk_zip_archive_comment(path, &text) != 1:
+        return ""
+    return text
+
+// True when the archive uses Zip64 structures.
+pub fn is_zip64(path: str) -> bool:
+    return mk_zip_is_zip64(path) == 1
+
+// Fallback code page for entry names written without the UTF-8 flag (bit 11).
+// The default is 437 (the historical ZIP default); 1251 selects Windows-1251.
+pub fn set_code_page(code_page: i32) -> bool:
+    return mk_zip_set_code_page(code_page) == 1
+
+// Zip-bomb protection. Values <= 0 keep the current limit. Defaults: 64 MiB per
+// entry and a 200:1 uncompressed/compressed ratio.
+pub fn set_limits(max_entry_size: i64, max_ratio: i64) -> bool:
+    return mk_zip_set_limits(max_entry_size, max_ratio) == 1
+
+// Additional zip-bomb limits for `extract_all`: total extracted bytes and the
+// number of entries. Defaults: 1 GiB total and 100000 entries.
+pub fn set_limits_ex(max_total_size: i64, max_entries: i64) -> bool:
+    return mk_zip_set_limits_ex(max_total_size, max_entries) == 1
+
+// Restores the default limits (64 MiB per entry, 200:1 ratio).
+pub fn reset_limits() -> bool:
+    return mk_zip_set_limits(67108864, 200) == 1
+
+// Explanation of the last failure ("" when nothing failed).
+pub fn last_error() -> str:
+    var text: str = ""
+    mk_rt_get_last_message(&text)
+    return text
