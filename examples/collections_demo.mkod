@@ -1,0 +1,21 @@
+// collections_demo.mkod - typed maps, sets, stacks, queues and sorting.
+import std.io
+import std.collections
+
+fn main() -> i32:
+    var counts = collections.StrI64Map.create()
+    counts.put("apples", 3)
+    counts.put("pears", 5)
+    counts.put("apples", 4)
+    print_line("apples={counts.get(\"apples\")} pears={counts.get(\"pears\")} count={counts.count()}")
+
+    var stack = collections.I64Stack.create()
+    stack.push(10)
+    stack.push(20)
+    print_line("stack_top={stack.peek()} popped={stack.pop()}")
+
+    let raw = [5, 1, 4, 2, 2]
+    let sorted = collections.sort_i32(raw)
+    let unique = collections.unique_i32(sorted)
+    print_line("sorted_first={sorted[0]} sum={collections.sum_i32(raw)} unique={unique.len()} max={collections.max_i32(raw)}")
+    return 0

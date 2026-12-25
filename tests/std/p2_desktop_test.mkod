@@ -1,0 +1,71 @@
+// p2_desktop_test.mkod - MKOD 1.0.4 desktop extras: console window title,
+// browser URL validation, notification validation and screen capture.
+//
+// The interactive side effects (a balloon, a browser window) are never
+// triggered here: the rejection paths are asserted instead. The screen capture
+// runs for real when the session has an interactive desktop and is reported as
+// skipped when there is none.
+//
+// Expected output ends with p2_desktop_ok=true.
+import std.io
+import std.term as term
+import std.system as system
+import std.browser as browser
+import std.graphics as graphics
+import std.fs as fs
+import std.path as path
+
+fn main() -> i32:
+    var ok = true
+
+    // --- console window title ---------------------------------------------
+    ok = ok && !term.set_window_title("")
+    let original = term.window_title()
+    if original.len() > 0:
+        // A real console: set a UTF-8 title, read it back and restore.
+        ok = ok && term.set_window_title("MKOD 1.0.4 тест")
+        ok = ok && term.window_title() == "MKOD 1.0.4 тест"
+        term.set_window_title(original)
+    else:
+        io.print_line("title=no-console")
+
+    // --- browser URL validation -------------------------------------------
+    ok = ok && browser.is_web_url("https://example.com/page")
+    ok = ok && browser.is_web_url("  HTTP://example.com  ")
+    ok = ok && browser.is_web_url("mailto:user@example.com")
+    ok = ok && browser.is_web_url("file:///C:/temp/index.html")
+    ok = ok && !browser.is_web_url("")
+    ok = ok && !browser.is_web_url("example.com")
+    ok = ok && !browser.is_web_url("javascript:alert(1)")
+    ok = ok && !browser.is_web_url("data:text/html,<b>x</b>")
+    ok = ok && !browser.is_web_url("cmd:/c calc")
+    // open_url() rejects all of them without launching anything.
+    ok = ok && !browser.open_url("")
+    ok = ok && !browser.open_url("javascript:alert(1)")
+    ok = ok && !browser.open_url("not a url")
+    ok = ok && !browser.open_url("cmd:/c calc")
+
+    // --- notification validation ------------------------------------------
+    ok = ok && !system.notify("", "text")
+    ok = ok && !system.notify("", "")
+
+    // --- screen capture ---------------------------------------------------
+    var shot = graphics.capture_screen()
+    if shot.valid():
+        ok = ok && shot.width() == system.screen_width()
+        ok = ok && shot.height() == system.screen_height()
+        ok = ok && shot.pixel(0, 0) != 0
+        let file = path.join(fs.temp_dir(), "mkod_capture_test.png")
+        ok = ok && shot.save_png(file)
+        ok = ok && fs.size(file) > 0
+        fs.remove(file)
+        shot.close()
+        io.print_line("capture=captured")
+    else:
+        io.print_line("capture=skipped")
+
+    if ok:
+        io.print_line("p2_desktop_ok=true")
+    else:
+        io.print_line("p2_desktop_ok=false")
+    return 0

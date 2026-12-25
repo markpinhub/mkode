@@ -1,0 +1,39 @@
+// term_progress_test.mkod - std.term progress bar (MKOD 1.0.4).
+//
+// term.progress_bar() is pure MKOD (no runtime call), term.progress() writes
+// the same bar in place with '\r' and ends the line at 100%.
+//
+// Expected output ends with term_progress_ok=true.
+import std.io
+import std.term as term
+
+fn main() -> i32:
+    var ok = true
+
+    ok = ok && term.progress_bar(0, 10, 10) == "[----------] 0%"
+    ok = ok && term.progress_bar(4, 10, 10) == "[####------] 40%"
+    ok = ok && term.progress_bar(10, 10, 10) == "[##########] 100%"
+    // done is clamped to 0..total.
+    ok = ok && term.progress_bar(12, 10, 10) == "[##########] 100%"
+    ok = ok && term.progress_bar(-3, 10, 10) == "[----------] 0%"
+    // Integer division: 1/3 of 8 cells is 2 cells and 33%.
+    ok = ok && term.progress_bar(1, 3, 8) == "[##------] 33%"
+    // A non-positive total renders a full bar.
+    ok = ok && term.progress_bar(0, 0, 10) == "[##########] 100%"
+    ok = ok && term.progress_bar(5, -1, 6) == "[######] 100%"
+    // A width below 4 is raised to 4.
+    ok = ok && term.progress_bar(1, 4, 0) == "[#---] 25%"
+    ok = ok && term.progress_bar(1, 4, 2) == "[#---] 25%"
+    ok = ok && term.progress_bar(4, 4, 1) == "[####] 100%"
+
+    // progress() writes in place and ends the line once total is reached.
+    term.progress(0, 4, 8)
+    term.progress(2, 4, 8)
+    term.progress(4, 4, 8)
+    term.println("done")
+
+    if ok:
+        io.print_line("term_progress_ok=true")
+    else:
+        io.print_line("term_progress_ok=false")
+    return 0

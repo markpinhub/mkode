@@ -1,0 +1,344 @@
+// std/regex.mkod - MKOD standard library: regular expressions.
+//
+// MKOD uses its own engine (runtime/src/rt_regex.cpp) instead of std::regex.
+// Supported syntax:
+//   literals, . (any byte, or any code point with the 'u' flag)
+//   classes and ranges ([a-z], [^0-9]), POSIX classes ([[:alpha:]], [[:^digit:]])
+//   \d \w \s and their negations \D \W \S, \b and \B anchors
+//   ^ and $ (start/end of text; with 'm' also at line breaks), \A, \z, \Z
+//   escapes \n \r \t \f \v \0 \xHH \uHHHH \u{...}, \Q...\E quoting
+//   properties \p{L} \p{Lu} \p{Nd} \p{P} \p{Alnum} \p{Space} \p{Word} \p{Ascii}
+//              and scripts \p{Latin} \p{Cyrillic} \p{Greek} \p{Hebrew} \p{Arabic}
+//              \p{Han} \p{Hiragana} \p{Katakana} \p{Hangul} \p{Thai} ...,
+//              negated with \P{...} or \p{^...}
+//   capturing (...) and non-capturing (?:...) groups, named groups (?<name>...)
+//   and (?P<name>...), alternation |
+//   greedy and lazy quantifiers * + ? {m,n}
+//   backreferences \1..\99 and \k<name>
+//   lookahead (?=...) (?!...), lookbehind (?<=...) (?<!...)
+//   inline flags (?imsxu) and scoped flags (?imsxu:...) where
+//     i = ignore case, m = multiline ^/$, s = dot matches newline,
+//     x = extended (ignore whitespace and # comments), u = UTF-8 code points
+//
+// The matcher runs on an explicit stack with a step limit (1 000 000 steps by
+// default), so a pathological pattern cannot overflow the stack or hang.
+//
+// Functions compile the pattern on each call; patterns are ordinary strings
+// such as "[0-9]+", "\\w+@\\w+\\.\\w+" or "(cat|dog)s?". `Regex` compiles once
+// and exposes the error text and position of an invalid pattern.
+
+extern "C":
+    fn mk_regex_valid(pattern: ptr u8) -> i32
+    fn mk_regex_matches(pattern: ptr u8, text: ptr u8) -> i32
+    fn mk_regex_contains(pattern: ptr u8, text: ptr u8) -> i32
+    fn mk_regex_find(pattern: ptr u8, text: ptr u8) -> i32
+    fn mk_regex_find_from(pattern: ptr u8, text: ptr u8, start: i32) -> i32
+    fn mk_regex_find_all(pattern: ptr u8, text: ptr u8, out: ptr) -> i32
+    fn mk_regex_split(pattern: ptr u8, text: ptr u8, out: ptr) -> i32
+    fn mk_regex_replace(pattern: ptr u8, text: ptr u8, replacement: ptr u8, all: i32, out: ptr) -> i32
+    fn mk_regex_compile(pattern: ptr u8) -> ptr
+    fn mk_regex_compile_ex(pattern: ptr u8, flags: ptr u8) -> ptr
+    fn mk_regex_free(handle: ptr) -> void
+    fn mk_regex_ok(handle: ptr) -> i32
+    fn mk_regex_error_text(handle: ptr, out: ptr) -> i32
+    fn mk_regex_error_pos(handle: ptr) -> i32
+    fn mk_regex_group_count(handle: ptr) -> i32
+    fn mk_regex_find_at(handle: ptr, text: ptr u8, start: i32, out: ptr) -> i32
+    fn mk_regex_match_full(handle: ptr, text: ptr u8) -> i32
+    fn mk_regex_groups(handle: ptr, text: ptr u8, start: i32, out: ptr) -> i32
+    fn mk_regex_hfind_all(handle: ptr, text: ptr u8, out: ptr) -> i32
+    fn mk_regex_hsplit(handle: ptr, text: ptr u8, out: ptr) -> i32
+    fn mk_regex_hreplace(handle: ptr, text: ptr u8, replacement: ptr u8, all: i32, out: ptr) -> i32
+    fn mk_regex_has_flag(handle: ptr, flag: ptr u8) -> i32
+    fn mk_regex_flags(handle: ptr, out: ptr) -> i32
+    fn mk_regex_group_index(handle: ptr, name: ptr u8) -> i32
+    fn mk_regex_group_name(handle: ptr, group: i32, out: ptr) -> i32
+    fn mk_regex_group_names(handle: ptr, out: ptr) -> i32
+    fn mk_regex_group_by_name(handle: ptr, text: ptr u8, start: i32, name: ptr u8, out: ptr) -> i32
+    fn mk_regex_step_limit(steps: i64) -> void
+    fn mk_regex_reset_step_limit() -> void
+    fn mk_regex_get_step_limit() -> i64
+
+// True when the pattern compiles.
+pub fn valid(pattern: str) -> bool:
+    return mk_regex_valid(pattern) == 1
+
+// True when the whole text matches the pattern.
+pub fn matches(pattern: str, text: str) -> bool:
+    return mk_regex_matches(pattern, text) == 1
+
+// True when the pattern matches anywhere in the text.
+pub fn contains(pattern: str, text: str) -> bool:
+    return mk_regex_contains(pattern, text) == 1
+
+// Index of the first match, or -1.
+pub fn find(pattern: str, text: str) -> i32:
+    return mk_regex_find(pattern, text)
+
+// Index of the first match starting at or after `from`, or -1.
+pub fn find_from(pattern: str, text: str, start: i32) -> i32:
+    return mk_regex_find_from(pattern, text, start)
+
+// All non-overlapping whole matches.
+pub fn find_all(pattern: str, text: str) -> [str]:
+    var out: [str]
+    mk_regex_find_all(pattern, text, &out)
+    return out
+
+// Splits text at every match of the pattern.
+pub fn split(pattern: str, text: str) -> [str]:
+    var out: [str]
+    mk_regex_split(pattern, text, &out)
+    return out
+
+// Replaces the first match; supports $1/$2 group references.
+pub fn replace(pattern: str, text: str, replacement: str) -> str:
+    var out: str = ""
+    mk_regex_replace(pattern, text, replacement, 0, &out)
+    return out
+
+// Replaces every match; supports $1/$2 group references.
+pub fn replace_all(pattern: str, text: str, replacement: str) -> str:
+    var out: str = ""
+    mk_regex_replace(pattern, text, replacement, 1, &out)
+    return out
+
+// Escapes regex metacharacters so `text` matches literally.
+pub fn quote(text: str) -> str:
+    let specials = "\\^$*+?()[]{{}}|."
+    var out: str = ""
+    var i = 0
+    while i < text.len():
+        let ch = text.substr(i, 1)
+        if specials.find(ch) >= 0:
+            out += "\\"
+        out += ch
+        i += 1
+    return out
+
+// --- compiled patterns and limits (MKOD 1.0.2) -------------------------------
+
+// A compiled regular expression. `create` and `create_ex` never panic: check
+// `valid()` and read `error()` / `error_pos()` when the pattern is invalid.
+// Free it with `free()` when done.
+pub struct Regex:
+    handle: ptr
+    pattern: str
+    flags: str
+
+    // Compiles `pattern` with `flags`: i = ignore case, m = multiline ^/$,
+    // s = dot matches newline, x = extended (ignore whitespace and # comments),
+    // u = UTF-8 code points ('\p{...}', '.' and classes). 'g' is accepted and
+    // ignored, so JavaScript-style flags such as "gi" work. Unknown flags make
+    // the pattern invalid and show up in `error()`.
+    pub fn create_ex(pattern: str, flags: str) -> Regex:
+        return Regex{handle = mk_regex_compile_ex(pattern, flags), pattern = pattern, flags = flags}
+
+    pub fn create(pattern: str) -> Regex:
+        return Regex.create_ex(pattern, "")
+
+    // True when the pattern compiled.
+    pub fn valid(self) -> bool:
+        return self.handle != null && mk_regex_ok(self.handle) == 1
+
+    // Error text of an invalid pattern ("" when valid).
+    pub fn error(self) -> str:
+        if self.handle == null || mk_regex_ok(self.handle) == 1:
+            return ""
+        var text: str = ""
+        mk_regex_error_text(self.handle, &text)
+        return text
+
+    // Byte offset in the pattern where the error was detected, or -1.
+    pub fn error_pos(self) -> i32:
+        if self.handle == null:
+            return -1
+        return mk_regex_error_pos(self.handle)
+
+    // Number of capturing groups (not counting the whole match).
+    pub fn group_count(self) -> i32:
+        if self.handle == null:
+            return 0
+        return mk_regex_group_count(self.handle)
+
+    // Effective flags as a string in the order "imsxu" ("" when none).
+    pub fn flag_string(self) -> str:
+        if self.handle == null:
+            return ""
+        var out: str = ""
+        mk_regex_flags(self.handle, &out)
+        return out
+
+    // True when flag `flag` (first character, e.g. "i") is active.
+    pub fn has_flag(self, flag: str) -> bool:
+        if self.handle == null:
+            return false
+        return mk_regex_has_flag(self.handle, flag) == 1
+
+    // 1-based number of the named group, or -1 when the name is unknown.
+    pub fn group_index(self, name: str) -> i32:
+        if self.handle == null:
+            return -1
+        return mk_regex_group_index(self.handle, name)
+
+    // Name of group `group` ("" when the group is unnamed or out of range).
+    pub fn group_name(self, group: i32) -> str:
+        if self.handle == null:
+            return ""
+        var out: str = ""
+        mk_regex_group_name(self.handle, group, &out)
+        return out
+
+    // Names of the capturing groups; entry i belongs to group i+1 ("" when
+    // that group is unnamed).
+    pub fn group_names(self) -> [str]:
+        var out: [str]
+        if !self.valid():
+            return out
+        mk_regex_group_names(self.handle, &out)
+        return out
+
+    // Text captured by the named group for the first match in `text`
+    // ("" when there is no match or the group did not take part).
+    pub fn group(self, text: str, name: str) -> str:
+        return self.group_at(text, 0, name)
+
+    // Like `group`, but the search starts at byte offset `start`.
+    pub fn group_at(self, text: str, start: i32, name: str) -> str:
+        if !self.valid():
+            return ""
+        var out: str = ""
+        mk_regex_group_by_name(self.handle, text, start, name, &out)
+        return out
+
+    // Leftmost match at or after `start`; returns its index or -1.
+    pub fn find_at(self, text: str, start: i32) -> i32:
+        if !self.valid():
+            return -1
+        var dummy: str = ""
+        return mk_regex_find_at(self.handle, text, start, &dummy)
+
+    // Captured groups of the leftmost match at or after `start`.
+    // Index 0 is the whole match, 1..group_count() the capturing groups;
+    // unmatched groups are "".
+    pub fn groups(self, text: str, start: i32) -> [str]:
+        var out: [str]
+        if !self.valid():
+            return out
+        mk_regex_groups(self.handle, text, start, &out)
+        return out
+
+    // All non-overlapping whole matches.
+    pub fn find_all(self, text: str) -> [str]:
+        var out: [str]
+        if !self.valid():
+            return out
+        mk_regex_hfind_all(self.handle, text, &out)
+        return out
+
+    // Splits `text` at every match.
+    pub fn split(self, text: str) -> [str]:
+        var out: [str]
+        if !self.valid():
+            return out
+        mk_regex_hsplit(self.handle, text, &out)
+        return out
+
+    // Replaces the first match; supports $1, $&, ${name} and $<name>.
+    pub fn replace(self, text: str, replacement: str) -> str:
+        var out: str = ""
+        if !self.valid():
+            return text
+        mk_regex_hreplace(self.handle, text, replacement, 0, &out)
+        return out
+
+    // Replaces every match; supports $1, $&, ${name} and $<name>.
+    pub fn replace_all(self, text: str, replacement: str) -> str:
+        var out: str = ""
+        if !self.valid():
+            return text
+        mk_regex_hreplace(self.handle, text, replacement, 1, &out)
+        return out
+
+    // True when the whole text matches.
+    pub fn matches(self, text: str) -> bool:
+        if !self.valid():
+            return false
+        return mk_regex_match_full(self.handle, text) == 1
+
+    pub fn free(self) -> void:
+        if self.handle != null:
+            mk_regex_free(self.handle)
+            self.handle = null
+
+// Step limit of the backtracking matcher (default 1 000 000). When a match
+// exceeds it, the match fails instead of hanging. Values <= 0 restore the
+// default.
+pub fn set_step_limit(steps: i64) -> void:
+    mk_regex_step_limit(steps)
+
+pub fn reset_step_limit() -> void:
+    mk_regex_reset_step_limit()
+
+pub fn step_limit() -> i64:
+    return mk_regex_get_step_limit()
+
+// --- one-shot helpers with flags (MKOD 1.0.3) ---------------------------------
+// Each helper compiles the pattern with `flags` and runs one operation. Use
+// `Regex.create_ex` to compile once and reuse; every helper frees its handle.
+
+pub fn matches_ex(pattern: str, text: str, flags: str) -> bool:
+    let re = Regex.create_ex(pattern, flags)
+    if !re.valid():
+        re.free()
+        return false
+    let ok = re.matches(text)
+    re.free()
+    return ok
+
+pub fn contains_ex(pattern: str, text: str, flags: str) -> bool:
+    let re = Regex.create_ex(pattern, flags)
+    if !re.valid():
+        re.free()
+        return false
+    let ok = re.find_at(text, 0) >= 0
+    re.free()
+    return ok
+
+pub fn find_all_ex(pattern: str, text: str, flags: str) -> [str]:
+    var empty: [str]
+    let re = Regex.create_ex(pattern, flags)
+    if !re.valid():
+        re.free()
+        return empty
+    let out = re.find_all(text)
+    re.free()
+    return out
+
+pub fn split_ex(pattern: str, text: str, flags: str) -> [str]:
+    var empty: [str]
+    let re = Regex.create_ex(pattern, flags)
+    if !re.valid():
+        re.free()
+        return empty
+    let out = re.split(text)
+    re.free()
+    return out
+
+pub fn replace_ex(pattern: str, text: str, replacement: str, flags: str) -> str:
+    let re = Regex.create_ex(pattern, flags)
+    if !re.valid():
+        re.free()
+        return text
+    let out = re.replace(text, replacement)
+    re.free()
+    return out
+
+pub fn replace_all_ex(pattern: str, text: str, replacement: str, flags: str) -> str:
+    let re = Regex.create_ex(pattern, flags)
+    if !re.valid():
+        re.free()
+        return text
+    let out = re.replace_all(text, replacement)
+    re.free()
+    return out

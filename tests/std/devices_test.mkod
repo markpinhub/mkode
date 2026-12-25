@@ -1,0 +1,76 @@
+// devices_test.mkod - std.devices XInput gamepad surface (MKOD 1.0.4).
+//
+// An automated run may have no controller attached, so the test asserts the
+// dynamic loading, the rejection paths (index out of range, disconnected
+// device) and the pure helpers. When a pad IS connected its state line is
+// printed for the log; the report is printed either way.
+//
+// Expected output ends with devices_ok=true.
+import std.io
+import std.devices as devices
+
+fn main() -> i32:
+    var ok = true
+
+    // XInput is a Windows component (xinput1_4.dll since Windows 8).
+    ok = ok && devices.xinput_available()
+    ok = ok && devices.MAX_GAMEPADS == 4
+    ok = ok && devices.BUTTON_A == 4096 && devices.BUTTON_Y == 32768
+    ok = ok && devices.BUTTON_DPAD_UP == 1 && devices.BUTTON_START == 16
+
+    // Indexes outside 0-3 are rejected without touching the driver.
+    ok = ok && !devices.gamepad_connected(-1)
+    ok = ok && !devices.gamepad_connected(4)
+    ok = ok && !devices.gamepad_connected(99)
+    let none = devices.gamepad_state(99)
+    ok = ok && !none.connected
+    let minus = devices.gamepad_state(-1)
+    ok = ok && minus.buttons == 0
+    ok = ok && !devices.gamepad_vibrate(99, 1000, 1000)
+    ok = ok && !devices.gamepad_vibrate(-1, 0, 0)
+    ok = ok && devices.gamepad_battery(99) == -1
+    ok = ok && devices.gamepad_battery(-1) == -1
+    ok = ok && devices.gamepad_info(99) == ""
+    ok = ok && devices.gamepad_info(-1) == ""
+
+    // gamepad_count() agrees with the per-index checks.
+    var expected = 0
+    var index = 0
+    while index < devices.MAX_GAMEPADS:
+        if devices.gamepad_connected(index):
+            expected += 1
+        index += 1
+    ok = ok && devices.gamepad_count() == expected
+
+    // A disconnected device reports an empty state.
+    let pad = devices.gamepad_state(0)
+    if pad.connected:
+        ok = ok && pad.buttons >= 0
+        ok = ok && pad.left_trigger >= 0 && pad.left_trigger <= devices.TRIGGER_MAX
+        print_line("pad=" + devices.gamepad_info(0))
+    else:
+        ok = ok && pad.buttons == 0 && pad.left_trigger == 0 && pad.packet == 0
+        ok = ok && !pad.pressed(devices.BUTTON_A)
+        ok = ok && !pad.stick_moved(devices.STICK_DEADZONE)
+        ok = ok && !pad.trigger_pressed(devices.TRIGGER_DEADZONE)
+
+    // Pure deadzone helper.
+    ok = ok && devices.apply_deadzone(0, 7849) == 0
+    ok = ok && devices.apply_deadzone(7849, 7849) == 0
+    ok = ok && devices.apply_deadzone(-7849, 7849) == 0
+    ok = ok && devices.apply_deadzone(7850, 7849) == 7850
+    ok = ok && devices.apply_deadzone(-32768, 7849) == -32768
+    ok = ok && devices.apply_deadzone(100, 0) == 100
+    ok = ok && devices.apply_deadzone(100, -5) == 100
+
+    // The report always starts with the module name and mentions xinput.
+    let text = devices.devices_report()
+    ok = ok && text.starts_with("devices: xinput=")
+    ok = ok && text.find("gamepads=") > 0
+
+    print_line(text)
+    if ok:
+        print_line("devices_ok=true")
+    else:
+        print_line("devices_ok=false")
+    return 0

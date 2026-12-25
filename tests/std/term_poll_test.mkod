@@ -1,0 +1,59 @@
+// term_poll_test.mkod - MKOD 1.0.4 std.term.is_key_down / mouse_x / mouse_y /
+// mouse_button_down (polled keyboard and mouse state).
+//
+// A real key press or mouse click cannot be produced from an automated run, so
+// the deterministic checks are: unpollable codes are never "down", ASCII
+// letters are case-insensitive (65 = 'A' and 97 = 'a' are the same key), the
+// negative KEY_* codes poll the same virtual key as their VK number, the cursor
+// position is inside the screen (or -1 without a desktop) and only the button
+// numbers 0/1/2 are accepted. The "somebody holds a key/button right now" paths
+// are exercised by calling the functions but not asserted.
+//
+// Expected output ends with term_poll_ok=true.
+import std.io as io
+import std.system as system
+import std.term as term
+
+fn main() -> i32:
+    var ok = true
+    // Button numbers are stable.
+    ok = ok && term.MOUSE_LEFT == 0 && term.MOUSE_RIGHT == 1 && term.MOUSE_MIDDLE == 2
+    // Codes that cannot be polled are never "down".
+    ok = ok && !term.is_key_down(term.KEY_NONE)
+    ok = ok && !term.is_key_down(-27)
+    ok = ok && !term.is_key_down(-9999)
+    ok = ok && !term.is_key_down(100000)
+    // The same physical key: 'A' (65) and 'a' (97) poll the same virtual key.
+    ok = ok && term.is_key_down(65) == term.is_key_down(97)
+    // A negative KEY_* code and the matching virtual-key number agree.
+    ok = ok && term.is_key_down(term.KEY_UP) == term.is_key_down(38)
+    ok = ok && term.is_key_down(term.KEY_ENTER) == term.is_key_down(13)
+    ok = ok && term.is_key_down(term.KEY_F12) == term.is_key_down(123)
+    // Mouse buttons other than 0/1/2 are rejected.
+    ok = ok && !term.mouse_button_down(-1)
+    ok = ok && !term.mouse_button_down(3)
+    ok = ok && !term.mouse_button_down(99)
+    // The three real buttons are polled (the state itself depends on the user).
+    var anyButton = term.mouse_button_down(term.MOUSE_LEFT)
+    anyButton = anyButton || term.mouse_button_down(term.MOUSE_RIGHT)
+    anyButton = anyButton || term.mouse_button_down(term.MOUSE_MIDDLE)
+    // Cursor position: inside the screen, or -1 when there is no desktop.
+    var mx: i32 = term.mouse_x()
+    var my: i32 = term.mouse_y()
+    var desktop = mx >= 0
+    ok = ok && mx >= -1 && my >= -1
+    if mx >= 0:
+        ok = ok && mx < system.screen_width()
+    if my >= 0:
+        ok = ok && my < system.screen_height()
+    // Polling is non-blocking: two calls in a row return immediately.
+    ok = ok && term.is_key_down(65) == term.is_key_down(65)
+    if desktop:
+        io.print_line("term_poll: desktop=yes")
+    else:
+        io.print_line("term_poll: desktop=no")
+    if ok:
+        io.print_line("term_poll_ok=true")
+    else:
+        io.print_line("term_poll_ok=false")
+    return 0

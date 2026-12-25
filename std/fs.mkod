@@ -1,0 +1,188 @@
+// std/fs.mkod - MKOD standard library: files and directories.
+//
+// The heavy lifting (UTF-8 <-> UTF-16 conversion, error codes, recursive
+// deletion) lives in the MKOD runtime library; this module is the typed MKOD
+// surface that programs use.
+
+extern "C":
+    fn mk_fs_exists(path: ptr u8) -> i32
+    fn mk_fs_is_file(path: ptr u8) -> i32
+    fn mk_fs_is_dir(path: ptr u8) -> i32
+    fn mk_fs_size(path: ptr u8) -> i64
+    fn mk_fs_mtime_ms(path: ptr u8) -> i64
+    fn mk_fs_read(path: ptr u8, out: ptr) -> i32
+    fn mk_fs_read_bytes(path: ptr u8, out: ptr) -> i32
+    fn mk_fs_write(path: ptr u8, data: ptr u8, length: i64) -> i32
+    fn mk_fs_append(path: ptr u8, data: ptr u8, length: i64) -> i32
+    fn mk_fs_write_bytes(path: ptr u8, bytes: ptr) -> i32
+    fn mk_fs_remove(path: ptr u8) -> i32
+    fn mk_fs_rename(source: ptr u8, target: ptr u8) -> i32
+    fn mk_fs_copy(source: ptr u8, target: ptr u8, overwrite: i32) -> i32
+    fn mk_fs_mkdir(path: ptr u8) -> i32
+    fn mk_fs_rmdir(path: ptr u8) -> i32
+    fn mk_fs_list(dir: ptr u8, names: ptr) -> i32
+    fn mk_fs_list_recursive(dir: ptr u8, pattern: ptr u8, names: ptr) -> i32
+    fn mk_fs_cwd(out: ptr) -> void
+    fn mk_fs_set_cwd(path: ptr u8) -> i32
+    fn mk_fs_temp_dir(out: ptr) -> void
+    fn mk_fs_exe_path(out: ptr) -> void
+    fn mk_fs_full_path(path: ptr u8, out: ptr) -> void
+    fn mk_fs_copy_tree(from_path: ptr u8, to_path: ptr u8) -> i32
+    fn mk_fs_temp_file(prefix: ptr u8, out: ptr) -> i32
+    fn mk_fs_temp_folder(prefix: ptr u8, out: ptr) -> i32
+    fn mk_fs_read_text_limited(path: ptr u8, max_bytes: i64, out: ptr) -> i32
+    fn mk_fs_read_bytes_limited(path: ptr u8, max_bytes: i64, out: ptr) -> i32
+    fn mk_fs_walk(dir: ptr u8, dirs_only: i32, files_only: i32, names: ptr) -> i32
+
+pub fn exists(path: str) -> bool:
+    return mk_fs_exists(path) == 1
+
+pub fn is_file(path: str) -> bool:
+    return mk_fs_is_file(path) == 1
+
+pub fn is_dir(path: str) -> bool:
+    return mk_fs_is_dir(path) == 1
+
+// Size of a file in bytes, or -1 when it cannot be read.
+pub fn size(path: str) -> i64:
+    return mk_fs_size(path)
+
+// Last write time as milliseconds since the Unix epoch, or -1.
+pub fn mtime_ms(path: str) -> i64:
+    return mk_fs_mtime_ms(path)
+
+// Reads a whole file as UTF-8 text. Panics when the file is missing.
+pub fn read_text(path: str) -> str:
+    var text: str = ""
+    if mk_fs_read(path, &text) != 1:
+        return ""
+    return text
+
+pub fn try_read_text(path: str, out: ptr str) -> bool:
+    return mk_fs_read(path, out) == 1
+
+pub fn read_bytes(path: str) -> [u8]:
+    var bytes: [u8]
+    mk_fs_read_bytes(path, &bytes)
+    return bytes
+
+pub fn write_text(path: str, text: str) -> bool:
+    return mk_fs_write(path, text, -1) == 1
+
+pub fn append_text(path: str, text: str) -> bool:
+    return mk_fs_append(path, text, -1) == 1
+
+pub fn write_bytes(path: str, data: [u8]) -> bool:
+    var copy = data.copy()
+    return mk_fs_write_bytes(path, &copy) == 1
+
+pub fn remove(path: str) -> bool:
+    return mk_fs_remove(path) == 1
+
+pub fn rename(from_path: str, to_path: str) -> bool:
+    return mk_fs_rename(from_path, to_path) == 1
+
+// Copies a file; an existing target is left untouched.
+pub fn copy(from_path: str, to_path: str) -> bool:
+    return mk_fs_copy(from_path, to_path, 0) == 1
+
+// Copies a file, replacing an existing target.
+pub fn copy_over(from_path: str, to_path: str) -> bool:
+    return mk_fs_copy(from_path, to_path, 1) == 1
+
+// Creates a directory and any missing parents.
+pub fn mkdir(path: str) -> bool:
+    return mk_fs_mkdir(path) == 1
+
+// Removes a directory tree.
+pub fn remove_tree(path: str) -> bool:
+    return mk_fs_rmdir(path) == 1
+
+pub fn list(dir: str) -> [str]:
+    var names: [str]
+    mk_fs_list(dir, &names)
+    return names
+
+pub fn find(dir: str, pattern: str) -> [str]:
+    var names: [str]
+    mk_fs_list_recursive(dir, pattern, &names)
+    return names
+
+// Copies a file or a whole directory tree; existing files are replaced.
+pub fn copy_tree(from_path: str, to_path: str) -> bool:
+    return mk_fs_copy_tree(from_path, to_path) == 1
+
+// Creates a new unique empty file in the temp directory and returns its path
+// ("" on failure). `prefix` may be "".
+pub fn temp_file(prefix: str) -> str:
+    var path: str = ""
+    if mk_fs_temp_file(prefix, &path) != 1:
+        return ""
+    return path
+
+// Creates a new unique directory in the temp directory and returns its path
+// ("" on failure). `prefix` may be "".
+pub fn temp_folder(prefix: str) -> str:
+    var path: str = ""
+    if mk_fs_temp_folder(prefix, &path) != 1:
+        return ""
+    return path
+
+// Reads a text file only when it is at most `max_bytes` long (0 = no limit).
+// Returns "" and sets last_error() when the limit is exceeded.
+pub fn read_text_limited(path: str, max_bytes: i64) -> str:
+    var text: str = ""
+    if mk_fs_read_text_limited(path, max_bytes, &text) != 1:
+        return ""
+    return text
+
+pub fn try_read_text_limited(path: str, max_bytes: i64, out: ptr str) -> bool:
+    return mk_fs_read_text_limited(path, max_bytes, out) == 1
+
+// Reads a binary file only when it is at most `max_bytes` long (0 = no limit).
+pub fn read_bytes_limited(path: str, max_bytes: i64) -> [u8]:
+    var bytes: [u8]
+    mk_fs_read_bytes_limited(path, max_bytes, &bytes)
+    return bytes
+
+// Recursively walks `dir` and returns paths relative to it.
+//   walk(dir)              files and directories
+//   walk_dirs(dir)         directories only
+//   walk_files(dir)        files only
+pub fn walk(dir: str) -> [str]:
+    var names: [str]
+    mk_fs_walk(dir, 0, 0, &names)
+    return names
+
+pub fn walk_dirs(dir: str) -> [str]:
+    var names: [str]
+    mk_fs_walk(dir, 1, 0, &names)
+    return names
+
+pub fn walk_files(dir: str) -> [str]:
+    var names: [str]
+    mk_fs_walk(dir, 0, 1, &names)
+    return names
+
+pub fn cwd() -> str:
+    var path: str = ""
+    mk_fs_cwd(&path)
+    return path
+
+pub fn set_cwd(path: str) -> bool:
+    return mk_fs_set_cwd(path) == 1
+
+pub fn temp_dir() -> str:
+    var path: str = ""
+    mk_fs_temp_dir(&path)
+    return path
+
+pub fn exe_path() -> str:
+    var path: str = ""
+    mk_fs_exe_path(&path)
+    return path
+
+pub fn absolute(path: str) -> str:
+    var full: str = ""
+    mk_fs_full_path(path, &full)
+    return full

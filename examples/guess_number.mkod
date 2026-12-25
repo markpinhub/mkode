@@ -1,0 +1,41 @@
+// guess_number.mkod - "guess the number" game (MKOD 1.0.4 console input).
+//
+// Demonstrates std.io.input / try_read_i32 / ask_yes_no:
+//   mkod run examples\guess_number.mkod
+// The program also works with redirected input:
+//   echo 50| mkod run examples\guess_number.mkod
+// (end of input ends the game instead of hanging).
+import std.io
+import std.random
+
+fn play() -> bool:
+    let secret = random.range(1, 101) as i32
+    var tries = 0
+    while tries < 7:
+        let line = io.input("Your guess (1..100): ")
+        if io.input_closed() && line.len() == 0:
+            print_line("End of input - bye.")
+            return false
+        var guess: i32 = 0
+        if !io.try_read_i32(&guess):
+            print_line("  that is not a number, try again")
+            continue
+        tries += 1
+        if guess < secret:
+            print_line("  more")
+        elif guess > secret:
+            print_line("  less")
+        else:
+            print_line("  correct! {guess} in {tries} tries")
+            return true
+    print_line("Out of tries, the number was {secret}.")
+    return true
+
+fn main() -> i32:
+    random.seed(2026)
+    print_line("Guess the number from 1 to 100, seven tries.")
+    while play():
+        if !io.ask_yes_no("Play again? [y/n] "):
+            break
+    print_line("Thanks for playing.")
+    return 0

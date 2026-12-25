@@ -1,0 +1,217 @@
+# release_gate.ps1 - MKOD release gate: checks one version end to end.
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release_gate.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release_gate.ps1 -Tests
+#
+# What it does (every step is reported, exit code 1 when one fails):
+#   1. version consistency: CMakeLists.txt project VERSION, MKOD_VERSION in
+#      compiler/driver/main.cpp, VERSION.txt header, the VS Code package.json
+#      version and extension.vsixmanifest Version, the installer constants;
+#   2. repository/artifact layout: scripts\check_repo_layout.ps1 -Root, plus
+#      -Payload dist\mkod-<version> and -Zip dist\MKOD_<version>_Release.zip when
+#      they exist;
+#   3. artifacts: dist\mkod-<version> payload files, the VSIX inside it,
+#      dist\MKOD_<version>_Release.zip and dist\MKOD-<version>-Setup.exe;
+#      SHA-256 of every artifact is printed;
+#   4. the payload compiler reports the expected version and builds + runs
+#      examples\hello.mkod with the native backend;
+#   5. -Tests also runs the full ctest suite in build\.
+#
+# The script has no Visual Studio dependency and works with Windows PowerShell 5.1.
+
+[CmdletBinding()]
+param(
+    [string]$Root,
+    [string]$Version,
+    [string]$BuildDir,
+    [switch]$Tests,
+    [switch]$SkipRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+$Root = (Resolve-Path -LiteralPath $Root).Path
+if (-not $BuildDir) { $BuildDir = Join-Path $Root 'build' }
+
+$script:passed = 0
+$script:failed = New-Object System.Collections.Generic.List[string]
+
+function Pass([string]$message) {
+    $script:passed++
+    Write-Host ("  ok   " + $message)
+}
+
+function Fail([string]$message) {
+    $script:failed.Add($message)
+    Write-Host ("  FAIL " + $message)
+}
+
+function Check([string]$name, [bool]$condition, [string]$detail) {
+    if ($condition) { Pass ($name + $(if ($detail) { " (" + $detail + ")" } else { '' })) }
+    else { Fail ($name + $(if ($detail) { " (" + $detail + ")" } else { '' })) }
+}
+
+function Read-Text([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return '' }
+    return [IO.File]::ReadAllText($path)
+}
+
+function Hash-Of([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return '' }
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+}
+
+# ---------------------------------------------------------------------------
+# 1. Version consistency
+# ---------------------------------------------------------------------------
+Write-Host 'release gate: version consistency'
+$cmake = Read-Text (Join-Path $Root 'CMakeLists.txt')
+if (-not $Version) {
+    $m = [regex]::Match($cmake, 'project\(MKOD\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)')
+    if ($m.Success) { $Version = $m.Groups[1].Value }
+}
+if (-not $Version) { throw 'cannot determine the version (CMakeLists.txt project(MKOD VERSION ...))' }
+Write-Host ("  version under test: " + $Version)
+
+Check 'CMakeLists.txt project VERSION' ($cmake -match ('project\(MKOD\s+VERSION\s+' + [regex]::Escape($Version) + '\b')) $Version
+$mainCpp = Read-Text (Join-Path $Root 'compiler\driver\main.cpp')
+Check 'MKOD_VERSION in compiler\driver\main.cpp' ($mainCpp -match ('#define MKOD_VERSION "' + [regex]::Escape($Version) + '"')) $Version
+$versionTxt = Read-Text (Join-Path $Root 'VERSION.txt')
+Check 'VERSION.txt header' ($versionTxt.StartsWith('MKOD ' + $Version + ' - release build')) ('MKOD ' + $Version)
+$packageJson = Read-Text (Join-Path $Root 'extensions\vscode\package.json')
+Check 'extensions\vscode\package.json version' ($packageJson -match ('"version"\s*:\s*"' + [regex]::Escape($Version) + '"')) $Version
+$manifest = Read-Text (Join-Path $Root 'extensions\vscode\extension.vsixmanifest')
+Check 'extension.vsixmanifest Version' ($manifest -match ('Version="' + [regex]::Escape($Version) + '"')) $Version
+$installerCpp = Read-Text (Join-Path $Root 'installer\main.cpp')
+Check 'installer kVersion' ($installerCpp -match ('kVersion\[\]\s*=\s*L"' + [regex]::Escape($Version) + '"')) $Version
+Check 'installer kInstallerVersion' ($installerCpp -match ('kInstallerVersion\[\]\s*=\s*L"' + [regex]::Escape($Version) + '"')) $Version
+$extScript = Read-Text (Join-Path $Root 'extensions\build_extensions.ps1')
+Check 'extensions\build_extensions.ps1 VSIX name' ($extScript -match ('mkod-' + [regex]::Escape($Version) + '\.vsix')) ('mkod-' + $Version + '.vsix')
+$changelog = Read-Text (Join-Path $Root 'CHANGELOG.md')
+Check 'CHANGELOG.md has this version' ($changelog -match ('(?m)^## ' + [regex]::Escape($Version) + ' \(')) ('## ' + $Version)
+
+# ---------------------------------------------------------------------------
+# 2. Layout checks
+# ---------------------------------------------------------------------------
+Write-Host 'release gate: layout'
+$layoutScript = Join-Path $PSScriptRoot 'check_repo_layout.ps1'
+$distDir = Join-Path $Root ('dist\mkod-' + $Version)
+$zipPath = Join-Path $Root ('dist\MKOD_' + $Version + '_Release.zip')
+$setupPath = Join-Path $Root ('dist\MKOD-' + $Version + '-Setup.exe')
+
+& powershell -NoProfile -ExecutionPolicy Bypass -File $layoutScript -Root $Root
+Check 'source tree layout (check_repo_layout.ps1 -Root)' ($LASTEXITCODE -eq 0)
+if (Test-Path -LiteralPath $distDir) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $layoutScript -Payload $distDir
+    Check ('payload layout (dist\mkod-' + $Version + ')') ($LASTEXITCODE -eq 0)
+} else {
+    Fail ('payload folder missing: dist\mkod-' + $Version)
+}
+if (Test-Path -LiteralPath $zipPath) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $layoutScript -Zip $zipPath
+    Check ('archive layout (dist\MKOD_' + $Version + '_Release.zip)') ($LASTEXITCODE -eq 0)
+} else {
+    Fail ('source archive missing: dist\MKOD_' + $Version + '_Release.zip')
+}
+
+# ---------------------------------------------------------------------------
+# 3. Artifacts
+# ---------------------------------------------------------------------------
+Write-Host 'release gate: artifacts'
+$requiredPayload = @(
+    'markk.exe', 'mkod.cmd', 'markk.cmd', 'mkod_rt.dll', 'bin\mkod.exe', 'bin\markk.exe',
+    'README.md', 'PROMPT_FOR_AI_MODELS.MD', 'CHANGELOG.md', 'LICENSE', 'VERSION.txt',
+    'runtime\lib\mkod_rtlib.lib', 'runtime\lib\mkod_rt.lib', 'runtime\include\mkod\runtime.hpp',
+    'std\devices.mkod', 'std\io.mkod', 'std\term.mkod',
+    ('extensions\vscode\mkod-' + $Version + '.vsix')
+)
+foreach ($item in $requiredPayload) {
+    Check ('payload file ' + $item) (Test-Path -LiteralPath (Join-Path $distDir $item))
+}
+$stdCount = 0
+if (Test-Path -LiteralPath (Join-Path $distDir 'std')) {
+    $stdCount = @(Get-ChildItem -LiteralPath (Join-Path $distDir 'std') -Filter '*.mkod' -File).Count
+}
+Check 'payload std module count' ($stdCount -ge 44) ('' + $stdCount + ' modules')
+Check 'installer exists' (Test-Path -LiteralPath $setupPath) ('dist\MKOD-' + $Version + '-Setup.exe')
+Check 'source archive exists' (Test-Path -LiteralPath $zipPath) ('dist\MKOD_' + $Version + '_Release.zip')
+
+$artifacts = @(
+    $setupPath,
+    $zipPath,
+    (Join-Path $distDir 'markk.exe'),
+    (Join-Path $distDir 'mkod_rt.dll'),
+    (Join-Path $distDir ('extensions\vscode\mkod-' + $Version + '.vsix'))
+)
+foreach ($artifact in $artifacts) {
+    $hash = Hash-Of $artifact
+    if ($hash) {
+        Write-Host ("  SHA-256 " + $hash + "  " + $artifact.Substring($Root.Length + 1))
+    } else {
+        Fail ('missing artifact: ' + $artifact)
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# 4. Smoke run with the payload compiler
+# ---------------------------------------------------------------------------
+if (-not $SkipRun) {
+    Write-Host 'release gate: payload compiler'
+    $payloadMarkk = Join-Path $distDir 'markk.exe'
+    if (Test-Path -LiteralPath $payloadMarkk) {
+        $out = & $payloadMarkk --version 2>&1 | Out-String
+        Check 'payload markk --version' ($out -match ('MarkK ' + [regex]::Escape($Version))) (($out -split "`r?`n")[0].Trim())
+        $work = Join-Path $env:TEMP ('mkod-release-gate-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force -Path $work | Out-Null
+        try {
+            $exe = Join-Path $work 'hello.exe'
+            $build = & $payloadMarkk build (Join-Path $Root 'examples\hello.mkod') -o $exe --backend=native --cache-dir (Join-Path $work 'cache') 2>&1 | Out-String
+            Check 'payload markk builds examples\hello.mkod' (($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $exe)) $build.Trim()
+            if (Test-Path -LiteralPath $exe) {
+                $run = & $exe 2>&1 | Out-String
+                Check 'generated hello.exe prints the greeting' ($run -match 'Hello, MKOD!') $run.Trim()
+            }
+        } finally {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Fail 'payload markk.exe missing, cannot run the smoke test'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 5. Optional full test suite
+# ---------------------------------------------------------------------------
+if ($Tests) {
+    Write-Host 'release gate: ctest'
+    $ctest = Get-Command ctest.exe -ErrorAction SilentlyContinue
+    if (-not $ctest) {
+        $found = Get-ChildItem -Path (Join-Path $env:ProgramFiles 'Microsoft Visual Studio') -Recurse `
+            -Filter 'ctest.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { $ctest = $found }
+    }
+    if (-not $ctest) {
+        Fail 'ctest.exe not found, -Tests skipped'
+    } else {
+        $ctestPath = if ($ctest.PSObject.Properties.Name -contains 'Source') { $ctest.Source } else { $ctest.FullName }
+        & $ctestPath --test-dir $BuildDir --output-on-failure
+        Check 'ctest suite' ($LASTEXITCODE -eq 0)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+Write-Host ''
+Write-Host ("release gate summary: " + $script:passed + " passed, " + $script:failed.Count + " failed")
+if ($script:failed.Count -gt 0) {
+    foreach ($item in $script:failed) { Write-Host ("  FAILED: " + $item) }
+    exit 1
+}
+Write-Host ("release gate PASS for MKOD " + $Version)
+exit 0
+

@@ -1,0 +1,133 @@
+// std/csv.mkod - MKOD standard library: RFC 4180-style CSV parsing and writing.
+//
+// `parse`/`format` use ','; the `_delim` variants accept any delimiter char.
+// Quoted fields support embedded delimiters, quotes (""), CR and LF.
+
+fn char_text(ch: char) -> str:
+    return "{ch}"
+
+fn is_row_end(ch: i32) -> bool:
+    return ch == 10 || ch == 13
+
+fn parse_impl(text: str, delimiter: char) -> [[str]]:
+    var rows: [[str]]
+    if text.len() == 0:
+        return rows
+    var row: [str]
+    var field: str = ""
+    var in_quotes = false
+    let sep = delimiter as i32
+    var i = 0
+    let size = text.len()
+    while i < size:
+        let c = (text.char_at(i) as i32) & 255
+        if in_quotes:
+            if c == 34:
+                if i + 1 < size && ((text.char_at(i + 1) as i32) & 255) == 34:
+                    field += "\""
+                    i += 2
+                else:
+                    in_quotes = false
+                    i += 1
+            else:
+                field += text.substr(i, 1)
+                i += 1
+        else:
+            if c == 34:
+                in_quotes = true
+                i += 1
+            elif c == sep:
+                row.push(field)
+                field = ""
+                i += 1
+            elif is_row_end(c):
+                if row.len() > 0 || field.len() > 0:
+                    row.push(field)
+                    field = ""
+                    rows.push(row)
+                    row.clear()
+                if c == 13 && i + 1 < size && ((text.char_at(i + 1) as i32) & 255) == 10:
+                    i += 2
+                else:
+                    i += 1
+            else:
+                field += text.substr(i, 1)
+                i += 1
+    if field.len() > 0 || row.len() > 0:
+        row.push(field)
+        rows.push(row)
+    return rows
+
+// Parses comma-separated text into rows of fields.
+pub fn parse(text: str) -> [[str]]:
+    return parse_impl(text, ',')
+
+// Parses text separated by an arbitrary delimiter character.
+pub fn parse_delim(text: str, delimiter: char) -> [[str]]:
+    return parse_impl(text, delimiter)
+
+// Parses a single CSV record (no quoting across lines).
+pub fn parse_line(line: str) -> [str]:
+    let rows = parse(line)
+    if rows.len() == 0:
+        var empty: [str]
+        return empty
+    return rows[0]
+
+fn needs_quotes(field: str, delimiter: char) -> bool:
+    if field.find(char_text(delimiter)) >= 0:
+        return true
+    if field.find("\"") >= 0 || field.find("\n") >= 0 || field.find("\r") >= 0:
+        return true
+    return false
+
+// Escapes one CSV field according to the delimiter.
+pub fn escape_field(field: str, delimiter: char) -> str:
+    if !needs_quotes(field, delimiter):
+        return field
+    return "\"" + field.replace("\"", "\"\"") + "\""
+
+fn format_impl(rows: [[str]], delimiter: char) -> str:
+    var out: str = ""
+    let sep = char_text(delimiter)
+    var r = 0
+    while r < rows.len():
+        let row = rows[r]
+        var c = 0
+        while c < row.len():
+            if c > 0:
+                out += sep
+            out += escape_field(row[c], delimiter)
+            c += 1
+        if r + 1 < rows.len():
+            out += "\n"
+        r += 1
+    return out
+
+// Formats rows with ',' and LF record separators.
+pub fn format(rows: [[str]]) -> str:
+    return format_impl(rows, ',')
+
+// Formats rows with an arbitrary delimiter.
+pub fn format_delim(rows: [[str]], delimiter: char) -> str:
+    return format_impl(rows, delimiter)
+
+// Number of records in CSV text (empty text has zero records).
+pub fn count_rows(text: str) -> i32:
+    return parse(text).len()
+
+// Number of columns in the first record (0 on empty input).
+pub fn column_count(text: str) -> i32:
+    let rows = parse(text)
+    if rows.len() == 0:
+        return 0
+    return rows[0].len()
+
+// Reads one cell, returning `fallback` when the row or column is out of range.
+pub fn cell(rows: [[str]], row: i32, column: i32, fallback: str) -> str:
+    if row < 0 || row >= rows.len():
+        return fallback
+    let record = rows[row]
+    if column < 0 || column >= record.len():
+        return fallback
+    return record[column]

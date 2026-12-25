@@ -1,0 +1,56 @@
+﻿// import_all_test.mkod - imports every std module in a single program.
+//
+// MKOD 1.0.4: after `import`, every pub declaration of the module is visible
+// without a prefix. This test proves that all shipped std modules can be
+// imported together (no duplicate visible names between modules). Imports
+// are aliased with a leading underscore so they do not trigger MK7003.
+//
+// Expected output ends with all_import_ok=true.
+import std.args as _args
+import std.browser as _browser
+import std.clipboard as _clipboard
+import std.collections as _collections
+import std.compress as _compress
+import std.core as _core
+import std.crypto as _crypto
+import std.csv as _csv
+import std.datetime as _datetime
+import std.db as _db
+import std.devices as _devices
+import std.dialog as _dialog
+import std.encoding as _encoding
+import std.env as _env
+import std.fs as _fs
+import std.graphics as _graphics
+import std.gui as _gui
+import std.hash as _hash
+import std.http as _http
+import std.ini as _ini
+import std.io as _io
+import std.json as _json
+import std.log as _log
+import std.math as _math
+import std.media as _media
+import std.net as _net
+import std.path as _path
+import std.process as _process
+import std.random as _random
+import std.regex as _regex
+import std.registry as _registry
+import std.sb as _sb
+import std.strings as _strings
+import std.sync as _sync
+import std.system as _system
+import std.term as _term
+import std.test as _test
+import std.thread as _thread
+import std.time as _time
+import std.url as _url
+import std.uuid as _uuid
+import std.websocket as _websocket
+import std.xml as _xml
+import std.zip as _zip
+
+fn main() -> i32:
+    io.print_line("all_import_ok=true")
+    return 0

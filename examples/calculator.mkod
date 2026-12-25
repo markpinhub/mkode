@@ -1,0 +1,79 @@
+// calculator.mkod - line-oriented four-function calculator (MKOD 1.0.4).
+//
+// Reads "left op right" lines (for example "2 + 2", "7 / 2", "3.5 * 4") until
+// end of input and prints the result of each line. Demonstrates std.io.input
+// and str.to_f64 with redirected input:
+//   mkod run examples\calculator.mkod
+//   mkod run examples\calculator.mkod < problems.txt
+import std.io
+
+// True when `text` contains only spaces and tabs (an empty input line).
+fn blank(text: str) -> bool:
+    var i = 0
+    while i < text.len():
+        let code = text.char_at(i) as i32
+        if code != 32 && code != 9:
+            return false
+        i += 1
+    return true
+
+// Splits "left op right" at the first of + - * /; writes the operand texts.
+fn split_expression(text: str, left: ptr str, op: ptr str, right: ptr str) -> bool:
+    var index = 0
+    var found = -1
+    while index < text.len():
+        let ch = text.char_at(index) as i32
+        if ch == 43 || ch == 45 || ch == 42 || ch == 47:
+            found = index
+            break
+        index += 1
+    if found < 0:
+        return false
+    *left = text.substr(0, found).trim()
+    *op = text.substr(found, 1)
+    *right = text.substr(found + 1, text.len() - found - 1).trim()
+    return true
+
+// Parses a number from `text`; false when it is not a number.
+fn number_of(text: str, out: ptr f64) -> bool:
+    if text.len() == 0 || !text.is_float():
+        return false
+    *out = text.to_f64()
+    return true
+
+fn main() -> i32:
+    print_line("MKOD calculator - type 'left op right' (for example 2 + 2), empty line quits.")
+    while true:
+        let line = io.input("calc> ")
+        if io.input_closed():
+            break
+        if blank(line):
+            break
+        var left: str = ""
+        var op: str = ""
+        var right: str = ""
+        if !split_expression(line, &left, &op, &right):
+            print_line("  expected: number operator number")
+            continue
+        var a: f64 = 0.0
+        var b: f64 = 0.0
+        if !number_of(left, &a):
+            print_line("  bad left operand: {left}")
+            continue
+        if !number_of(right, &b):
+            print_line("  bad right operand: {right}")
+            continue
+        if op == "+":
+            print_line("  {a} + {b} = {a + b}")
+        elif op == "-":
+            print_line("  {a} - {b} = {a - b}")
+        elif op == "*":
+            print_line("  {a} * {b} = {a * b}")
+        elif op == "/":
+            if b == 0.0:
+                print_line("  division by zero")
+            else:
+                print_line("  {a} / {b} = {a / b}")
+    print_line("bye")
+    return 0
+

@@ -1,0 +1,119 @@
+// std/io.mkod - MKOD standard library: console input and output.
+//
+// Output goes through the MKOD runtime (mk_rt_print_* / mk_rt_write) so UTF-8
+// text is rendered correctly in cmd.exe, Windows PowerShell, Windows Terminal
+// and the Visual Studio Code terminal, and stays valid UTF-8 when redirected.
+
+extern "C":
+    fn mk_rt_print_i32(value: i32) -> void
+    fn mk_rt_print_i64(value: i64) -> void
+    fn mk_rt_print_f32(value: f32) -> void
+    fn mk_rt_print_f64(value: f64) -> void
+    fn mk_rt_print_line(text: ptr u8) -> void
+    fn mk_rt_write(text: ptr u8) -> void
+    // Console/keyboard input (MKOD 1.0.4). Lines come from ReadConsoleW on a
+    // real console (UTF-8 result, Cyrillic and other Unicode text work) and
+    // from the byte stream when stdin is redirected; the output buffer is
+    // always flushed before a read.
+    fn mk_io_read_line(out_text: ptr) -> i32
+    fn mk_io_closed() -> i32
+    fn mk_io_try_read_i32(out_value: ptr i32) -> i32
+    fn mk_io_try_read_i64(out_value: ptr i64) -> i32
+    fn mk_io_try_read_f64(out_value: ptr f64) -> i32
+    fn mk_io_read_password(prompt: ptr u8, out_text: ptr) -> i32
+    fn mk_io_flush() -> i32
+
+// Prints an integer followed by a newline.
+pub fn print(value: i32) -> void:
+    mk_rt_print_i32(value)
+
+// Prints a 64-bit integer followed by a newline.
+pub fn print_i64(value: i64) -> void:
+    mk_rt_print_i64(value)
+
+// Prints a 32-bit float followed by a newline.
+pub fn print_f32(value: f32) -> void:
+    mk_rt_print_f32(value)
+
+// Prints a 64-bit float followed by a newline.
+pub fn print_f64(value: f64) -> void:
+    mk_rt_print_f64(value)
+
+// Prints a newline-terminated byte string.
+pub fn print_line(text: ptr u8) -> void:
+    mk_rt_print_line(text)
+
+// Prints a single byte string without a trailing newline.
+pub fn write(text: ptr u8) -> void:
+    mk_rt_write(text)
+
+// ---------------------------------------------------------------------------
+// Console / keyboard input (MKOD 1.0.4)
+//
+// Output printed with print/write is flushed before every read, so a prompt
+// written with `io.write("Name: ")` is visible before the program waits. On a
+// real console the text is read with ReadConsoleW, so Cyrillic and any other
+// Unicode text typed in the console arrives as UTF-8. When stdin is redirected
+// (a file, a pipe, `mkod run prog.mkod < input.txt`) the same functions read
+// the byte stream; bytes that are not valid UTF-8 are converted from the ANSI
+// code page (so a Windows-1251 text file works too). End of input never
+// blocks: `read_line()` returns "" and `input_closed()` becomes true.
+// ---------------------------------------------------------------------------
+
+// Flushes buffered standard output (print/write) so a prompt is visible.
+// Called automatically at the start of every input function.
+pub fn flush() -> void:
+    mk_io_flush()
+
+// Reads one line without the line ending. Returns "" at end of input; use
+// `input_closed()` to tell an empty line from the end of the stream.
+pub fn read_line() -> str:
+    var text: str = ""
+    mk_io_read_line(&text)
+    return text
+
+// Writes `prompt` (no newline), flushes it and reads one line.
+pub fn input(prompt: str) -> str:
+    write(prompt)
+    return read_line()
+
+// True once the end of input was reached (no more lines/keys available).
+pub fn input_closed() -> bool:
+    return mk_io_closed() == 1
+
+// Reads a line and parses it as a signed 32-bit decimal integer. Returns true
+// and writes `out` on success; false (leaving `out` untouched) at end of input
+// or when the line is not a valid i32.
+pub fn try_read_i32(out: ptr i32) -> bool:
+    return mk_io_try_read_i32(out) == 1
+
+// Reads a line and parses it as a signed 64-bit decimal integer.
+pub fn try_read_i64(out: ptr i64) -> bool:
+    return mk_io_try_read_i64(out) == 1
+
+// Reads a line and parses it as a floating-point number (decimal point '.').
+pub fn try_read_f64(out: ptr f64) -> bool:
+    return mk_io_try_read_f64(out) == 1
+
+// Writes `prompt` and reads a line without echoing the typed characters
+// (password entry). On a real console only the echo flag is cleared and the
+// previous console mode is always restored afterwards, in every path. With
+// redirected input this reads a line like `read_line()`. Returns "" at end of
+// input.
+pub fn read_password(prompt: str) -> str:
+    var text: str = ""
+    mk_io_read_password(prompt, &text)
+    return text
+
+// Writes `prompt` and asks a yes/no question. True when the answer starts with
+// "y"/"yes"/"1"/"true" or the Russian "д"/"да" (case-insensitive, surrounding
+// spaces ignored); false for anything else and at end of input.
+pub fn ask_yes_no(prompt: str) -> bool:
+    let answer = input(prompt).trim().lower()
+    if answer == "y" || answer == "yes" || answer == "1" || answer == "true":
+        return true
+    if answer == "д" || answer == "да":
+        return true
+    return false
+
+

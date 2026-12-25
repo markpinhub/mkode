@@ -1,0 +1,87 @@
+// websocket_headers_test.mkod - std.websocket connect_ex extra headers
+// (MKOD 1.0.4).
+//
+// A raw RFC 6455 server on a worker thread (std.net sockets, no std.websocket
+// server) reads the HTTP upgrade request, records whether the caller's extra
+// header block arrived, answers 101 and closes. wss:// sends the same header
+// string through WinHttpSendRequest; see the notes in std/websocket.mkod.
+//
+// Expected output ends with ws_headers_ok=true.
+import std.io
+import std.net as net
+import std.websocket as ws
+import std.thread as thread
+import std.encoding as encoding
+import std.compress as compress
+import std.crypto as crypto
+
+struct ServerJob:
+    listener: net.TcpListener
+    sawToken: bool
+    sawClient: bool
+    answered: bool
+
+fn serve_ws(job_ptr: ptr) -> i32:
+    let job = job_ptr as ptr ServerJob
+    let client = job.listener.accept(15000)
+    if !client.valid():
+        return 0
+    var request = ""
+    while !request.contains("\r\n\r\n"):
+        let chunk = client.recv(4096, 5000)
+        if chunk.len() == 0:
+            return 0
+        request += chunk
+    var key = ""
+    for line in request.split("\r\n"):
+        let lower = line.lower()
+        if lower.starts_with("sec-websocket-key:"):
+            key = line.substr(18, line.len() - 18).trim()
+        if lower.starts_with("x-mkod-token:"):
+            job.sawToken = lower.contains("secret-42")
+        if lower.starts_with("x-mkod-client:"):
+            job.sawClient = lower.contains("headers-test")
+    let accept = compress.encode_base64(encoding.hex_decode(
+        crypto.sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+    client.send_bytes(encoding.bytes_of_hex(encoding.hex_encode(response)))
+    job.answered = true
+    // Drain the client's text frame and close frame, then hang up.
+    client.recv(4096, 5000)
+    client.close()
+    return 1
+
+fn main() -> i32:
+    var ok = true
+    let listener = net.TcpListener.bind("127.0.0.1", 0)
+    if !listener.valid():
+        print_line("ws_headers_ok=false")
+        return 1
+    let port = listener.port()
+    var job: ServerJob
+    job.listener = listener
+    job.sawToken = false
+    job.sawClient = false
+    job.answered = false
+    let worker = thread.Thread.spawn(serve_ws, &job)
+
+    // No trailing CRLF: the runtime has to terminate the block itself.
+    let socket = ws.connect_ex("ws://127.0.0.1:{port}/headers",
+                               "X-MKOD-Token: secret-42\r\nX-MKOD-Client: headers-test")
+    ok = ok && socket.valid()
+    if socket.valid():
+        ok = ok && socket.is_open()
+        socket.close(1000, "bye")
+        socket.free()
+    let served = worker.join()
+    ok = ok && served == 1
+    ok = ok && job.answered
+    ok = ok && job.sawToken
+    ok = ok && job.sawClient
+    listener.close()
+
+    print_line("saw_token={job.sawToken} saw_client={job.sawClient}")
+    print_line("ws_headers_ok={ok}")
+    if ok:
+        return 0
+    return 1

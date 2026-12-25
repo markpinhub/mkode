@@ -1,0 +1,239 @@
+// std/compress.mkod - MKOD standard library: compression, Base64 and hex.
+//
+// MSZIP (Windows Compression API) is real LZ77 + Huffman compression, so repeated
+// data shrinks considerably. `pack` returns Base64 text, which is safe to store in
+// JSON, INI files, logs or headers; `pack_bytes` keeps the raw compressed bytes
+// for files. Base64/hex let binary data cross text-only boundaries byte-exactly.
+//
+// MKOD 1.0.2 adds the runtime's own DEFLATE (RFC 1951), zlib (RFC 1950) and gzip
+// (RFC 1952) implementation: `deflate_raw`/`inflate_raw`, `zlib_compress`/
+// `zlib_decompress`, `gzip_compress`/`gzip_decompress`. The decoders take an
+// explicit `max_output` byte limit so hostile input cannot exhaust memory.
+//
+// MKOD 1.0.3 completes the codec:
+//   - compression levels 0-9 (`deflate_level`, `zlib_compress_level`,
+//     `gzip_compress_level`): 0 = stored, 6 = default, 9 = best ratio; the
+//     encoder uses LZ77 with lazy matching and dynamic Huffman codes;
+//   - a configurable decompression-ratio guard (`set_max_ratio`, `max_ratio`)
+//     in addition to the per-call `max_output` limit;
+//   - `*_limited` decoders that take both limits explicitly;
+//   - gzip headers with the original file name and modification time
+//     (`gzip_compress_ex`);
+//   - file helpers (`compress_file`, `decompress_file`) for raw/zlib/gzip;
+//   - `last_error()` returns the runtime's explanation of the last failure.
+
+extern "C":
+    link "Cabinet"
+    fn mk_zip_pack(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_zip_unpack(text: ptr u8, out: ptr) -> i32
+    fn mk_zip_pack_bytes(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_zip_unpack_bytes(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_b64_encode(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_b64_decode(text: ptr u8, out: ptr) -> i32
+    fn mk_hex_encode(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_hex_decode(text: ptr u8, out: ptr) -> i32
+    fn mk_deflate_raw(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_deflate_raw_level(data: ptr u8, length: i64, level: i32, out: ptr) -> i32
+    fn mk_inflate_raw(data: ptr u8, length: i64, max_output: i64, out: ptr) -> i32
+    fn mk_inflate_raw_limited(data: ptr u8, length: i64, max_output: i64, max_ratio: i64, out: ptr) -> i32
+    fn mk_zlib_compress(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_zlib_compress_level(data: ptr u8, length: i64, level: i32, out: ptr) -> i32
+    fn mk_zlib_decompress(data: ptr u8, length: i64, max_output: i64, out: ptr) -> i32
+    fn mk_zlib_decompress_limited(data: ptr u8, length: i64, max_output: i64, max_ratio: i64, out: ptr) -> i32
+    fn mk_gzip_compress(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_gzip_compress_ex(data: ptr u8, length: i64, name: ptr u8, mtime: i64, level: i32, out: ptr) -> i32
+    fn mk_gzip_decompress(data: ptr u8, length: i64, max_output: i64, out: ptr) -> i32
+    fn mk_gzip_decompress_limited(data: ptr u8, length: i64, max_output: i64, max_ratio: i64, out: ptr) -> i32
+    fn mk_compress_set_max_ratio(ratio: i64) -> void
+    fn mk_compress_get_max_ratio() -> i64
+    fn mk_compress_file(input_path: ptr u8, output_path: ptr u8, kind: i32, level: i32) -> i32
+    fn mk_decompress_file(input_path: ptr u8, output_path: ptr u8, kind: i32, max_output: i64) -> i32
+    fn mk_rt_get_last_message(out: ptr) -> void
+
+// Compresses a string and returns Base64 text.
+pub fn pack(text: str) -> str:
+    var packed: str = ""
+    if mk_zip_pack(text, text.len(), &packed) != 1:
+        return ""
+    return packed
+
+// Reverses `pack`. Returns "" when the payload is not valid.
+pub fn unpack(text: str) -> str:
+    var plain: str = ""
+    if mk_zip_unpack(text, &plain) != 1:
+        return ""
+    return plain
+
+// Compresses raw bytes ([u8]) and returns the raw compressed bytes as a str.
+pub fn pack_bytes(data: [u8]) -> str:
+    if data.len() == 0:
+        return ""
+    let base: ptr u8 = (&data[0]) as ptr u8
+    var packed: str = ""
+    if mk_zip_pack_bytes(base, data.len(), &packed) != 1:
+        return ""
+    return packed
+
+// Reverses `pack_bytes`, returning the original bytes as a str.
+pub fn unpack_bytes(data: str) -> str:
+    var plain: str = ""
+    if mk_zip_unpack_bytes(data, data.len(), &plain) != 1:
+        return ""
+    return plain
+
+pub fn encode_base64(text: str) -> str:
+    var encoded: str = ""
+    if mk_b64_encode(text, text.len(), &encoded) != 1:
+        return ""
+    return encoded
+
+pub fn decode_base64(text: str) -> str:
+    var decoded: str = ""
+    if mk_b64_decode(text, &decoded) != 1:
+        return ""
+    return decoded
+
+pub fn encode_hex(text: str) -> str:
+    var encoded: str = ""
+    if mk_hex_encode(text, text.len(), &encoded) != 1:
+        return ""
+    return encoded
+
+pub fn decode_hex(text: str) -> str:
+    var decoded: str = ""
+    if mk_hex_decode(text, &decoded) != 1:
+        return ""
+    return decoded
+
+// Base64 for a byte array, e.g. before putting binary data into JSON.
+pub fn base64_of_bytes(data: [u8]) -> str:
+    if data.len() == 0:
+        return ""
+    let base: ptr u8 = (&data[0]) as ptr u8
+    var encoded: str = ""
+    if mk_b64_encode(base, data.len(), &encoded) != 1:
+        return ""
+    return encoded
+
+// --- raw DEFLATE, zlib and gzip (MKOD 1.0.2) --------------------------------
+// Payloads are carried in `str` (byte-exact, may contain NULs). Decoders return
+// "" when the data is invalid or when the result would exceed `max_output`.
+
+// Raw DEFLATE (RFC 1951) without any header or checksum.
+pub fn deflate_raw(text: str) -> str:
+    var packed: str = ""
+    if mk_deflate_raw(text, text.len(), &packed) != 1:
+        return ""
+    return packed
+
+pub fn inflate_raw(data: str, max_output: i64) -> str:
+    var plain: str = ""
+    if mk_inflate_raw(data, data.len(), max_output, &plain) != 1:
+        return ""
+    return plain
+
+// zlib stream (RFC 1950): 2-byte header, DEFLATE payload, Adler-32 trailer.
+pub fn zlib_compress(text: str) -> str:
+    var packed: str = ""
+    if mk_zlib_compress(text, text.len(), &packed) != 1:
+        return ""
+    return packed
+
+pub fn zlib_decompress(data: str, max_output: i64) -> str:
+    var plain: str = ""
+    if mk_zlib_decompress(data, data.len(), max_output, &plain) != 1:
+        return ""
+    return plain
+
+// gzip stream (RFC 1952): header, DEFLATE payload, CRC-32 and size trailer.
+pub fn gzip_compress(text: str) -> str:
+    var packed: str = ""
+    if mk_gzip_compress(text, text.len(), &packed) != 1:
+        return ""
+    return packed
+
+pub fn gzip_decompress(data: str, max_output: i64) -> str:
+    var plain: str = ""
+    if mk_gzip_decompress(data, data.len(), max_output, &plain) != 1:
+        return ""
+    return plain
+
+// Convenience wrappers with a 64 MiB output limit.
+pub fn inflate_raw_default(data: str) -> str:
+    return inflate_raw(data, 67108864)
+
+pub fn zlib_decompress_default(data: str) -> str:
+    return zlib_decompress(data, 67108864)
+
+pub fn gzip_decompress_default(data: str) -> str:
+    return gzip_decompress(data, 67108864)
+
+// --- compression levels, limits and files (MKOD 1.0.3) ----------------------
+// Levels 0-9: 0 stores the data uncompressed, 1 is fastest, 6 is the default
+// and 9 gives the best ratio. Out-of-range values are clamped.
+
+pub fn deflate_level(text: str, level: i32) -> str:
+    var packed: str = ""
+    if mk_deflate_raw_level(text, text.len(), level, &packed) != 1:
+        return ""
+    return packed
+
+pub fn zlib_compress_level(text: str, level: i32) -> str:
+    var packed: str = ""
+    if mk_zlib_compress_level(text, text.len(), level, &packed) != 1:
+        return ""
+    return packed
+
+// gzip with the original file name (FNAME) and modification time in the header.
+// `mtime` is a Unix timestamp in seconds (0 = not set), `level` 0-9.
+pub fn gzip_compress_ex(text: str, name: str, mtime: i64, level: i32) -> str:
+    var packed: str = ""
+    if mk_gzip_compress_ex(text, text.len(), name, mtime, level, &packed) != 1:
+        return ""
+    return packed
+
+pub fn gzip_compress_level(text: str, level: i32) -> str:
+    return gzip_compress_ex(text, "", 0, level)
+
+// Decoders with both an output size limit and an output/input ratio limit.
+// A `max_ratio` of 0 uses the configured default (see `set_max_ratio`).
+pub fn inflate_raw_limited(data: str, max_output: i64, max_ratio: i64) -> str:
+    var plain: str = ""
+    if mk_inflate_raw_limited(data, data.len(), max_output, max_ratio, &plain) != 1:
+        return ""
+    return plain
+
+pub fn zlib_decompress_limited(data: str, max_output: i64, max_ratio: i64) -> str:
+    var plain: str = ""
+    if mk_zlib_decompress_limited(data, data.len(), max_output, max_ratio, &plain) != 1:
+        return ""
+    return plain
+
+pub fn gzip_decompress_limited(data: str, max_output: i64, max_ratio: i64) -> str:
+    var plain: str = ""
+    if mk_gzip_decompress_limited(data, data.len(), max_output, max_ratio, &plain) != 1:
+        return ""
+    return plain
+
+// Default decompression ratio guard applied to every decoder: a stream may not
+// expand past `ratio` times its compressed size (plus a small slack for tiny
+// payloads). 0 disables the guard. The default is 1000.
+pub fn set_max_ratio(ratio: i64) -> void:
+    mk_compress_set_max_ratio(ratio)
+
+pub fn max_ratio() -> i64:
+    return mk_compress_get_max_ratio()
+
+// Compresses a file. `kind`: 0 = raw DEFLATE, 1 = zlib, 2 = gzip.
+pub fn compress_file(input_path: str, output_path: str, kind: i32, level: i32) -> bool:
+    return mk_compress_file(input_path, output_path, kind, level) == 1
+
+// Decompresses a file written by `compress_file`; `max_output` <= 0 uses 64 MiB.
+pub fn decompress_file(input_path: str, output_path: str, kind: i32, max_output: i64) -> bool:
+    return mk_decompress_file(input_path, output_path, kind, max_output) == 1
+
+// Explanation of the last runtime failure ("" when nothing failed).
+pub fn last_error() -> str:
+    var text: str = ""
+    mk_rt_get_last_message(&text)
+    return text

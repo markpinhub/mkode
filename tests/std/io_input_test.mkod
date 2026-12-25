@@ -1,0 +1,63 @@
+// io_input_test.mkod - MKOD 1.0.4 keyboard/console input with redirected
+// stdin (file or pipe). Driven by tests/std/data/io_input.txt; see
+// tests/CMakeLists.txt (ctest mkod_both_io_input).
+//
+// Expected output ends with io_input_ok=true.
+import std.io
+import std.term as term
+
+fn main() -> i32:
+    var ok = true
+
+    var a: i32 = 0
+    ok = ok && io.try_read_i32(&a) && a == 42
+    var b: i32 = 0
+    ok = ok && io.try_read_i32(&b) && b == -7
+    var c: i64 = 0
+    ok = ok && io.try_read_i64(&c) && c == 1234567890123
+    var d: f64 = 0.0
+    ok = ok && io.try_read_f64(&d) && d > 3.4 && d < 3.6
+
+    // Plain lines, including Cyrillic UTF-8 text.
+    let name = io.read_line()
+    ok = ok && name == "Alice"
+    let cyr = io.read_line()
+    ok = ok && cyr == "привет"
+
+    // ask_yes_no: Russian "да", English "y", and "no".
+    ok = ok && io.ask_yes_no("1? ")
+    ok = ok && io.ask_yes_no("2? ")
+    ok = ok && !io.ask_yes_no("3? ")
+
+    // A line that is not a number leaves the out parameter untouched.
+    var keep: i32 = 5
+    ok = ok && !io.try_read_i32(&keep) && keep == 5
+
+    // read_password with redirected input reads a normal line.
+    let secret = io.read_password("pw: ")
+    ok = ok && secret == "secret"
+
+    let last = io.read_line()
+    ok = ok && last == "last line"
+    ok = ok && !io.input_closed()
+
+    // input(prompt) writes the prompt (flushing pending output) and reads one
+    // line, exactly like write(prompt) + read_line().
+    io.flush()
+    let prompted = io.input("> ")
+    ok = ok && prompted == "prompted"
+
+    // End of input: read_line returns "", nothing blocks, the stream is closed.
+    ok = ok && io.read_line() == ""
+    ok = ok && io.input_closed()
+    ok = ok && io.read_line() == ""
+    ok = ok && io.try_read_i32(&keep) == false
+    // read_key at end of input returns KEY_NONE and does not block.
+    ok = ok && term.read_key() == term.KEY_NONE
+    ok = ok && !term.key_pressed()
+
+    if ok:
+        io.print_line("io_input_ok=true")
+    else:
+        io.print_line("io_input_ok=false")
+    return 0
