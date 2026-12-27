@@ -48,7 +48,7 @@ if ($LASTEXITCODE -ne 0) { throw "debug build failed with exit code $LASTEXITCOD
 $mapPath = [IO.Path]::ChangeExtension($exe, '.mkodmap')
 Assert (Test-Path -LiteralPath $mapPath) "the -g build did not write $mapPath"
 $map = Get-Content -LiteralPath $mapPath
-Assert ($map[0] -eq 'MKODMAP 1.0.4') "unexpected map header '$($map[0])'"
+Assert ($map[0] -eq 'MKODMAP 1.0.5') "unexpected map header '$($map[0])'"
 Assert (@($map | Where-Object { $_ -like 'fn boom 0x*' }).Count -eq 1) "map has no function boundary for boom"
 Assert (@($map | Where-Object { $_ -like 'fn main 0x*' }).Count -eq 1) "map has no function boundary for main"
 Assert (@($map | Where-Object { $_ -like 'str 0x*' }).Count -ge 1) "map has no string table entries"

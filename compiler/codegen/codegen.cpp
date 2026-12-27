@@ -41,6 +41,12 @@ std::string safeName(const std::string& name) {
     return name;
 }
 
+// MKOD 1.0.5 stage 3(b): the C++ field that holds payload value `i` of a
+// variant with data (`Shape::Circle(f64)` -> `p_Circle_0`).
+std::string payloadField(const VariantInfo& v, size_t i) {
+    return "p_" + safeName(v.name) + "_" + std::to_string(i);
+}
+
 std::string escapeString(const std::string& value) {
     std::string out;
     for (unsigned char c : value) {
@@ -142,9 +148,17 @@ namespace {
 class Emitter {
 public:
     Emitter(const Program& program, const SemaResult& sema, const CodegenOptions& options)
-        : program_(program), sema_(sema), options_(options) {}
+        : program_(program), sema_(sema), options_(options) {
+        // MKOD 1.0.5 stage 7: the root module owns the entry point, the
+        // interface dispatchers and the generic instances.
+        if (sema_.rootModule != nullptr && sema_.rootModule->mod != nullptr)
+            rootModuleName_ = sema_.rootModule->mod->name;
+    }
 
     std::string run();
+
+    // MKOD 1.0.5 stage 7: emit only one module's definitions (empty: whole program).
+    void setOnlyModule(const std::string& name) { onlyModule_ = name; }
 
 private:
     // ---- output helpers ----------------------------------------------------
@@ -155,9 +169,22 @@ private:
     // ---- naming ------------------------------------------------------------
     std::string cppType(const TypePtr& t) const;
     std::string declType(const TypePtr& t, const std::string& name) const;
+    // MKOD 1.0.5 stage 5: an extern "C" parameter of function type keeps the raw
+    // C function-pointer ABI, so the declaration is spelled `R (*)(A...)` and the
+    // call site unwraps the closure with mkod::rawFn.
+    std::string externCType(const TypePtr& t, const std::string& name) const;
     std::string identName(const std::shared_ptr<IdentExpr>& id) const;
-    std::string tempName(const char* what);
+    std::string tempName(const char* what) const;
     bool receiverOnPointer(const ExprPtr& base) const;
+    // MKOD 1.0.5 stage 5: closures. A lambda is emitted as a free function whose
+    // first parameter is the environment block; captured names are read from it.
+    std::string captureRef(const std::string& name) const;
+    static std::string lambdaEnvName(const FuncInfo& fn);
+    std::string lambdaEnvField(size_t index) const;
+    std::string lambdaParam(const ParamInfo& p, bool withName) const;
+    void emitLambdaEnv(const FuncInfo& fn);
+    void emitLambdaPrototype(const FuncInfo& fn);
+    void emitLambda(const FuncInfo& fn);
 
     // ---- expressions -------------------------------------------------------
     std::string expr(const ExprPtr& e) const;
@@ -178,7 +205,12 @@ private:
     bool blockReturns(const BlockPtr& b) const;
     bool stmtReturns(const StmtPtr& s) const;
     std::string matchCondition(const CasePattern& pattern, const std::string& subject,
-                               const std::string& enumTypeName) const;
+                               const TypePtr& subjectType) const;
+    // MKOD 1.0.5 stage 3(b): payload enums.
+    std::string enumCtorExpr(const EnumInfo& info, int variantIndex,
+                             const std::vector<ExprPtr>& args) const;
+    std::string patternBinding(const CasePattern& pattern, const std::string& subject,
+                               const TypePtr& subjectType) const;
 
     // ---- declarations ------------------------------------------------------
     void collectStructs(const StructInfo* info, std::vector<const StructInfo*>& order,
@@ -191,6 +223,15 @@ private:
     void emitExternDecl(const FuncInfo& fn);
     void emitStruct(const StructInfo& info);
     void emitEnum(const EnumInfo& info);
+    // MKOD 1.0.5 stage 2: one dispatcher per interface method.
+    void emitInterfaceDispatchers();
+    // MKOD 1.0.5 stage 7: the prototypes of those dispatchers, emitted by every
+    // unit that does not define them.
+    void emitInterfaceDispatcherPrototypes();
+    // MKOD 1.0.5 stage 7: which module owns a definition in this unit.
+    bool ownsModule(const Module* m) const;
+    bool ownsFunc(const FuncInfo& fn) const;
+    bool isRootUnit() const;
     void emitFunction(const FuncInfo& fn);
     void emitGlobal(const GlobalInfo& g);
     void emitEntryPoint();
@@ -198,15 +239,26 @@ private:
     const Program& program_;
     const SemaResult& sema_;
     CodegenOptions options_;
+    std::string onlyModule_;      // MKOD 1.0.5 stage 7: empty -> whole program
+    std::string rootModuleName_;  // name of the root module (entry point owner)
     std::string out_;
     int indent_ = 0;
-    int tempCounter_ = 0;
+    mutable int tempCounter_ = 0;
     // MKOD 1.0.2: name of the function whose body is being emitted; used by
     // `siteArgs` for the `in fn <name>` part of a panic.
     std::string currentFn_;
+    // MKOD 1.0.5 stage 4: return type of the function being emitted; `expr?`
+    // builds the `return None / Err(...)` of that type.
+    TypePtr currentRet_;
+    // Statements queued by `expr?`; `line()` emits them before the statement
+    // that needs them (`expr()` is const, so the queue is mutable).
+    mutable std::vector<std::string> pending_;
     std::set<std::string> emittedPrototypes_;
     std::set<std::string> emittedExterns_;
     std::unordered_map<std::string, const StructInfo*> structByEmit_;
+    // MKOD 1.0.5 stage 5: the lambdas whose bodies are being emitted, innermost
+    // last. `captureRef` consults the innermost one to reach its environment.
+    mutable std::vector<const FuncInfo*> lambdaFrames_;
 };
 
 }  // namespace
@@ -220,12 +272,28 @@ CodegenResult generateCpp(const Program& program, const SemaResult& sema,
     return result;
 }
 
+CodegenResult generateCppUnit(const Program& program, const SemaResult& sema,
+                              const CodegenOptions& options, const std::string& moduleName) {
+    Emitter emitter(program, sema, options);
+    emitter.setOnlyModule(moduleName);
+    CodegenResult result;
+    result.cpp = emitter.run();
+    result.ok = true;
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Output helpers
 // ---------------------------------------------------------------------------
 std::string Emitter::pad() const { return std::string(static_cast<size_t>(indent_) * 4, ' '); }
 
 void Emitter::line(const std::string& text) {
+    // MKOD 1.0.5 stage 4: a statement queued by `expr?` runs before this line.
+    if (!pending_.empty()) {
+        std::vector<std::string> queued;
+        queued.swap(pending_);
+        for (const std::string& q : queued) line(q);
+    }
     if (text.empty()) {
         out_ += "\n";
         return;
@@ -237,7 +305,7 @@ void Emitter::line(const std::string& text) {
 
 void Emitter::raw(const std::string& text) { out_ += text; }
 
-std::string Emitter::tempName(const char* what) {
+std::string Emitter::tempName(const char* what) const {
     return std::string("__mkod_") + what + std::to_string(tempCounter_++);
 }
 
@@ -272,41 +340,142 @@ std::string Emitter::cppType(const TypePtr& t) const {
         case TypeKind::Enum:
             if (!t->emitName.empty()) return t->emitName;
             return t->name.empty() ? std::string("int") : t->name;
+        case TypeKind::Interface: return "mkod::IfaceValue";   // MKOD 1.0.5 stage 2
+        case TypeKind::Option:   // MKOD 1.0.5 stage 4
+            return "mkod::Option<" + cppType(t->elem) + ">";
+        case TypeKind::Result:
+            return "mkod::Result<" + cppType(t->elem) + ", " + cppType(t->elem2) + ">";
         case TypeKind::Null: return "std::nullptr_t";
         case TypeKind::Range: return "mkod::Range<" + cppType(t->elem) + ">";
         case TypeKind::Function: {
-            // A function value: `mkod::i32 (*)(mkod::i32, mkod::str)`.
-            std::string out = cppType(t->fnRet) + " (*)(";
-            for (size_t i = 0; i < t->fnParams.size(); ++i) {
-                if (i) out += ", ";
-                out += cppType(t->fnParams[i]);
-            }
-            out += ")";
+            // MKOD 1.0.5 stage 5: a function value is a closure - the code
+            // address plus its environment (see mkod::Fn in runtime.hpp).
+            std::string out = "mkod::Fn<" + cppType(t->fnRet);
+            for (size_t i = 0; i < t->fnParams.size(); ++i) out += ", " + cppType(t->fnParams[i]);
+            out += ">";
             return out;
         }
         default: return "int";
     }
 }
 
-// Declarator for a name of type `t`. Function pointer types need the name in
-// the middle: `mkod::i32 (*cb)(mkod::i32)`, not `mkod::i32 (*)(mkod::i32) cb`.
+// Declarator for a name of type `t`. Every MKOD type - function values
+// included, since they lower to mkod::Fn - is spelled `Type name`.
 std::string Emitter::declType(const TypePtr& t, const std::string& name) const {
-    if (t && t->kind == TypeKind::Function) {
-        std::string out = cppType(t->fnRet) + " (*" + name + ")(";
-        for (size_t i = 0; i < t->fnParams.size(); ++i) {
-            if (i) out += ", ";
-            out += cppType(t->fnParams[i]);
-        }
-        out += ")";
-        return out;
-    }
     return cppType(t) + " " + name;
+}
+
+// MKOD 1.0.5 stage 5: the declarator of an extern "C" parameter. The runtime
+// takes a bare code address there (`mk_thread_spawn(int32_t (*)(void*), void*)`),
+// so a function type keeps the plain C spelling instead of mkod::Fn. A function
+// pointer needs its name in the middle: `R (*name)(A...)`.
+std::string Emitter::externCType(const TypePtr& t, const std::string& name) const {
+    if (!isFunctionType(t)) return declType(t, name);
+    std::string out = cppType(t->fnRet) + " (*" + name + ")(";
+    for (size_t i = 0; i < t->fnParams.size(); ++i) {
+        if (i) out += ", ";
+        out += cppType(t->fnParams[i]);
+    }
+    out += ")";
+    return out;
 }
 
 std::string Emitter::identName(const std::shared_ptr<IdentExpr>& id) const {
     auto found = sema_.identNames.find(id.get());
     if (found != sema_.identNames.end()) return found->second;
-    return safeName(id->name);
+    return captureRef(id->name);
+}
+
+// MKOD 1.0.5 stage 5: the C++ spelling of a name read inside a lambda body. A
+// name the innermost lambda captured lives in its environment; anything else is
+// an ordinary local (or a field of `(*this)`).
+std::string Emitter::captureRef(const std::string& name) const {
+    if (!lambdaFrames_.empty()) {
+        const FuncInfo* current = lambdaFrames_.back();
+        auto found = sema_.lambdaCaptures.find(current);
+        if (found != sema_.lambdaCaptures.end()) {
+            for (size_t i = 0; i < found->second.size(); ++i) {
+                if (found->second[i].name == name) return lambdaEnvField(i);
+            }
+        }
+    }
+    if (name == "self") return "(*this)";
+    return safeName(name);
+}
+
+std::string Emitter::lambdaEnvName(const FuncInfo& fn) { return fn.emitName + "_env"; }
+
+std::string Emitter::lambdaEnvField(size_t index) const {
+    return "__mkod_env.c" + std::to_string(index);
+}
+
+// MKOD 1.0.5 stage 5: the same spelling `signatureWithName` uses for a
+// parameter, shared by the lambda prototype and definition.
+std::string Emitter::lambdaParam(const ParamInfo& p, bool withName) const {
+    const bool dynamicArray = p.type && p.type->kind == TypeKind::Array && p.type->arraySize < 0;
+    const std::string name = (withName && !p.name.empty()) ? safeName(p.name) : std::string();
+    if (dynamicArray) {
+        std::string out = "const " + cppType(p.type) + "&";
+        if (!name.empty()) out += " " + name;
+        return out;
+    }
+    if (name.empty()) return cppType(p.type);
+    return declType(p.type, name);
+}
+
+// MKOD 1.0.5 stage 5: the environment a lambda captures into. It is a plain
+// struct with one field per captured value, so the closure keeps its own copy
+// after the frame that created it is gone.
+void Emitter::emitLambdaEnv(const FuncInfo& fn) {
+    auto found = sema_.lambdaCaptures.find(&fn);
+    if (found == sema_.lambdaCaptures.end() || found->second.empty()) return;
+    line("struct " + lambdaEnvName(fn) + " {");
+    indent_++;
+    for (size_t i = 0; i < found->second.size(); ++i) {
+        line(declType(found->second[i].type, "c" + std::to_string(i)) + "{};");
+    }
+    indent_--;
+    line("};");
+    line();
+}
+
+void Emitter::emitLambdaPrototype(const FuncInfo& fn) {
+    if (!emittedPrototypes_.insert(fn.emitName).second) return;
+    std::string out = cppType(fn.ret) + " " + fn.emitName + "(void*";
+    for (const ParamInfo& p : fn.params) out += ", " + lambdaParam(p, false);
+    line(out + ");");
+}
+
+void Emitter::emitLambda(const FuncInfo& fn) {
+    if (!fn.decl || !fn.decl->body) return;
+    const std::string savedFn = currentFn_;
+    const TypePtr savedRet = currentRet_;
+    currentFn_ = fn.name;
+    currentRet_ = fn.ret;
+    pending_.clear();
+    std::string head = cppType(fn.ret) + " " + fn.emitName + "(void* __mkod_env_raw";
+    for (const ParamInfo& p : fn.params) head += ", " + lambdaParam(p, true);
+    line(head + ") {");
+    indent_++;
+    auto found = sema_.lambdaCaptures.find(&fn);
+    if (found != sema_.lambdaCaptures.end() && !found->second.empty()) {
+        line(lambdaEnvName(fn) + "& __mkod_env = *static_cast<" + lambdaEnvName(fn) +
+             "*>(__mkod_env_raw);");
+    } else {
+        line("(void)__mkod_env_raw;");
+    }
+    lambdaFrames_.push_back(&fn);
+    block(fn.decl->body);
+    lambdaFrames_.pop_back();
+    if (!isVoidType(fn.ret) && fn.ret && fn.ret->kind != TypeKind::Reference &&
+        !blockReturns(fn.decl->body)) {
+        line("return {};");
+    }
+    indent_--;
+    line("}");
+    line();
+    currentFn_ = savedFn;
+    currentRet_ = savedRet;
 }
 
 bool Emitter::receiverOnPointer(const ExprPtr& base) const {
@@ -333,6 +502,16 @@ std::string Emitter::wrapConv(const ExprPtr& e, std::string text) const {
         case ConvKind::Str: return "mkod::toString(" + text + ")";
         case ConvKind::VoidPtr: return "mkod::asVoidPtr(" + text + ")";
         case ConvKind::BytePtr: return "mkod::bytesOf(" + text + ")";
+        case ConvKind::Interface: {
+            // MKOD 1.0.5 stage 2: box a struct into {data, tag}.
+            TypePtr from = sema_.typeOf(e.get());
+            const StructInfo* st = (from && from->kind == TypeKind::Struct)
+                                       ? static_cast<const StructInfo*>(from->decl)
+                                       : nullptr;
+            const int tag = st != nullptr ? sema_.tagOf(st) : 0;
+            return "mkod::ifaceBox<" + cppType(from) + ">(" + text + ", " +
+                   std::to_string(tag) + ")";
+        }
         default: return text;
     }
 }
@@ -347,8 +526,29 @@ const ModuleInfo* Emitter::moduleInfoOf(const Module* m) const {
     return nullptr;
 }
 
+// MKOD 1.0.5 stage 7: does this unit own the definitions of `m`? With no
+// `onlyModule_` every module is owned (the whole-program translation unit).
+bool Emitter::ownsModule(const Module* m) const {
+    if (onlyModule_.empty()) return true;
+    if (m == nullptr) return onlyModule_ == rootModuleName_;   // safety: emitted once
+    return m->name == onlyModule_;
+}
+
+// A monomorphized generic instance depends on the types of the module that
+// *calls* it, which is not part of the declaring module's dependency closure.
+// The root unit is recompiled whenever anything in the program changes, so all
+// instances are emitted there.
+bool Emitter::ownsFunc(const FuncInfo& fn) const {
+    if (onlyModule_.empty()) return true;
+    if (!fn.typeSubst.empty()) return onlyModule_ == rootModuleName_;
+    return ownsModule(fn.module);
+}
+
+bool Emitter::isRootUnit() const { return onlyModule_.empty() || onlyModule_ == rootModuleName_; }
+
 std::string Emitter::run() {
     line("// Generated by the MarkK 1.0 compiler (MKOD) from " + options_.sourceName + ".");
+    if (!onlyModule_.empty()) line("// Translation unit of module " + onlyModule_ + ".");
     line("// Do not edit: this file is regenerated on every build.");
     line();
     line("#include <mkod/runtime.hpp>");
@@ -428,22 +628,64 @@ std::string Emitter::run() {
         }
     }
     for (const StructInfo* info : order) emitStruct(*info);
+    // MKOD 1.0.5 stage 2: dispatchers for interface methods need the structs.
+    // MKOD 1.0.5 stage 7: only the root unit defines them; every other unit
+    // carries their prototypes.
+    if (isRootUnit()) emitInterfaceDispatchers();
+    else emitInterfaceDispatcherPrototypes();
+
+    // MKOD 1.0.5 stage 5: the environment struct of every closure. It must be
+    // complete before the function that creates the closure is emitted.
+    bool anyLambdaEnv = false;
+    for (const FuncInfo* lam : sema_.lambdaOrder) {
+        if (lam == nullptr) continue;
+        auto caps = sema_.lambdaCaptures.find(lam);
+        if (caps == sema_.lambdaCaptures.end() || caps->second.empty()) continue;
+        emitLambdaEnv(*lam);
+        anyLambdaEnv = true;
+    }
+    if (anyLambdaEnv) line();
 
     // 5. Prototypes.
     for (const ModuleInfo* mod : sema_.modules) {
         for (const FuncDeclPtr& fd : mod->mod->funcs) {
-            auto found = mod->funcs.find(fd->name);
-            if (found == mod->funcs.end()) continue;
+            auto byDecl = sema_.funcByDecl.find(fd.get());
+            if (byDecl == sema_.funcByDecl.end() || byDecl->second == nullptr) continue;
+            const FuncInfo* info = byDecl->second;
             // Instance methods live inside their struct; static methods are
             // free functions and need a prototype like any other function.
-            if (found->second->isMethod && found->second->hasSelfParam()) continue;
-            if (found->second->isExtern) continue;
+            if (info->isMethod && info->hasSelfParam()) continue;
+            if (info->isExtern) continue;
+            if (info->isGeneric) continue;   // MKOD 1.0.5 stage 1: template, never emitted
             if (fd->name == "main" && mod == sema_.rootModule) continue;
-            const std::string emitName = found->second->isMethod ? methodEmitName(*found->second)
-                                                                 : found->second->emitName;
+            const std::string emitName = info->isMethod ? methodEmitName(*info) : info->emitName;
             if (!emittedPrototypes_.insert(emitName).second) continue;
-            line(signatureWithName(*found->second, emitName, true) + ";");
+            line(signatureWithName(*info, emitName, true) + ";");
         }
+    }
+    // MKOD 1.0.5 stage 7: a static method (a method without `self`) is a free
+    // function whose name is derived from its struct. In a single translation
+    // unit its definition is always emitted before any caller; with one unit per
+    // module every unit needs the prototype because the definition lives in the
+    // struct's own module.
+    for (const ModuleInfo* mod : sema_.modules) {
+        for (const StructDeclPtr& sd : mod->mod->structs) {
+            for (const FuncDeclPtr& md : sd->methods) {
+                auto found = mod->funcs.find(sd->name + "." + md->name);
+                if (found == mod->funcs.end() || found->second == nullptr) continue;
+                const FuncInfo* info = found->second;
+                if (info->hasSelfParam()) continue;   // instance method: declared in the struct
+                if (info->isExtern || info->isGeneric) continue;
+                const std::string emitName = methodEmitName(*info);
+                if (!emittedPrototypes_.insert(emitName).second) continue;
+                line(signatureWithName(*info, emitName, true) + ";");
+            }
+        }
+    }
+    // MKOD 1.0.5 stage 5: a lambda's prototype - its first parameter is the
+    // environment block the closure carries.
+    for (const FuncInfo* lam : sema_.lambdaOrder) {
+        if (lam != nullptr) emitLambdaPrototype(*lam);
     }
     line();
 
@@ -452,28 +694,37 @@ std::string Emitter::run() {
         for (const StructDeclPtr& sd : mod->mod->structs) {
             for (const FuncDeclPtr& md : sd->methods) {
                 auto found = mod->funcs.find(sd->name + "." + md->name);
-                if (found != mod->funcs.end()) emitFunction(*found->second);
+                if (found != mod->funcs.end() && ownsFunc(*found->second)) emitFunction(*found->second);
             }
         }
     }
     for (const ModuleInfo* mod : sema_.modules) {
         for (const FuncDeclPtr& fd : mod->mod->funcs) {
-            auto found = mod->funcs.find(fd->name);
-            if (found == mod->funcs.end() || found->second->isExtern) continue;
-            emitFunction(*found->second);
+            auto byDecl = sema_.funcByDecl.find(fd.get());
+            if (byDecl == sema_.funcByDecl.end() || byDecl->second == nullptr) continue;
+            if (byDecl->second->isExtern) continue;
+            if (byDecl->second->isGeneric) continue;   // template, never emitted
+            if (!ownsFunc(*byDecl->second)) continue;
+            emitFunction(*byDecl->second);
         }
+    }
+    // MKOD 1.0.5 stage 5: lambda definitions, one per closure. A lambda belongs
+    // to the module whose body created it.
+    for (const FuncInfo* lam : sema_.lambdaOrder) {
+        if (lam != nullptr && ownsFunc(*lam)) emitLambda(*lam);
     }
 
     // 7. Global definitions.
     for (const ModuleInfo* mod : sema_.modules) {
         for (const auto& gd : mod->mod->globals) {
             auto found = mod->globals.find(gd->name);
-            if (found != mod->globals.end()) emitGlobal(*found->second);
+            if (found != mod->globals.end() && ownsModule(found->second->module))
+                emitGlobal(*found->second);
         }
     }
 
-    // 8. The C++ entry point.
-    emitEntryPoint();
+    // 8. The C++ entry point (root unit only).
+    if (isRootUnit()) emitEntryPoint();
     return out_;
 }
 
@@ -554,15 +805,17 @@ void Emitter::emitExternDecl(const FuncInfo& fn) {
     }
     std::string out = "extern \"C\" ";
     if (dllImport) out += "__declspec(dllimport) ";
+    // MKOD 1.0.5 stage 5: a function-typed parameter keeps the raw C function
+    // pointer ABI (see externCType).
     out += cppType(fn.ret) + " " + fn.emitName + "(";
     bool first = true;
     for (const ParamInfo& p : fn.params) {
         if (!first) out += ", ";
         first = false;
         if (!p.name.empty()) {
-            out += declType(p.type, safeName(p.name));
+            out += externCType(p.type, safeName(p.name));
         } else {
-            out += cppType(p.type);
+            out += externCType(p.type, "");
         }
     }
     if (fn.variadic) {
@@ -581,6 +834,22 @@ std::string Emitter::methodEmitName(const FuncInfo& fn) const {
 }
 
 void Emitter::emitEnum(const EnumInfo& info) {
+    // MKOD 1.0.5 stage 3(b): an enum with data is a tagged struct - one field
+    // per payload value, so `str` and struct payloads keep their C++ type.
+    if (info.hasPayload) {
+        line("struct " + info.emitName + " {");
+        indent_++;
+        line("int tag = 0;");
+        for (const VariantInfo& v : info.variants) {
+            for (size_t i = 0; i < v.payloadTypes.size(); ++i) {
+                line(cppType(v.payloadTypes[i]) + " " + payloadField(v, i) + "{};");
+            }
+        }
+        indent_--;
+        line("};");
+        line();
+        return;
+    }
     line("enum class " + info.emitName + " : " + cppType(info.base) + " {");
     indent_++;
     for (size_t i = 0; i < info.variants.size(); ++i) {
@@ -616,10 +885,70 @@ void Emitter::emitStruct(const StructInfo& info) {
     line();
 }
 
+// MKOD 1.0.5 stage 2: one free function per interface method that switches on
+// the implementation tag and calls the implementing struct's method.
+void Emitter::emitInterfaceDispatcherPrototypes() {
+    bool any = false;
+    for (const InterfaceInfo* iface : sema_.interfaces) {
+        if (iface == nullptr) continue;
+        for (const InterfaceMethodInfo& m : iface->methods) {
+            std::string head = cppType(m.ret) + " " + iface->emitName + "__" + safeName(m.name) +
+                               "(mkod::IfaceValue self";
+            for (size_t i = 0; i < m.params.size(); ++i) {
+                head += ", " + cppType(m.params[i]);
+            }
+            head += ")";
+            line(head + ";");
+            any = true;
+        }
+    }
+    if (any) line();
+}
+
+void Emitter::emitInterfaceDispatchers() {
+    for (const InterfaceInfo* iface : sema_.interfaces) {
+        if (iface == nullptr) continue;
+        const std::vector<const ImplInfo*> impls = sema_.implsOf(iface);
+        for (size_t slot = 0; slot < iface->methods.size(); ++slot) {
+            const InterfaceMethodInfo& m = iface->methods[slot];
+            std::string head = cppType(m.ret) + " " + iface->emitName + "__" + safeName(m.name) +
+                               "(mkod::IfaceValue self";
+            std::string callArgs;
+            for (size_t i = 0; i < m.params.size(); ++i) {
+                const std::string pname = "p" + std::to_string(i);
+                head += ", " + declType(m.params[i], pname);
+                if (!callArgs.empty()) callArgs += ", ";
+                callArgs += pname;
+            }
+            head += ")";
+            line(head + " {");
+            indent_++;
+            for (const ImplInfo* impl : impls) {
+                const FuncInfo* fn = impl->method(m.name);
+                if (fn == nullptr) continue;
+                std::string call = "static_cast<" + impl->type->emitName +
+                                   "*>(self.data)->" + safeName(m.name) + "(" + callArgs + ")";
+                if (isVoidType(m.ret)) {
+                    line("if (self.tag == " + std::to_string(impl->tag) + ") { " + call + "; return; }");
+                } else {
+                    line("if (self.tag == " + std::to_string(impl->tag) + ") return " + call + ";");
+                }
+            }
+            if (!isVoidType(m.ret)) line("return {};");
+            indent_--;
+            line("}");
+        }
+        line();
+    }
+}
+
 void Emitter::emitFunction(const FuncInfo& fn) {
     if (!fn.decl || !fn.decl->body) return;
     const std::string savedFn = currentFn_;
+    const TypePtr savedRet = currentRet_;
     currentFn_ = fn.name;
+    currentRet_ = fn.ret;
+    pending_.clear();
     if (fn.isMethod && fn.hasSelfParam() && fn.owner != nullptr) {
         // `Ret Type::method(params)` - the receiver becomes `(*this)`.
         std::string head = cppType(fn.ret) + " " + fn.owner->emitName + "::" +
@@ -653,6 +982,7 @@ void Emitter::emitFunction(const FuncInfo& fn) {
         line("}");
         line();
         currentFn_ = savedFn;
+        currentRet_ = savedRet;
         return;
     }
     line(signatureWithName(fn, fn.isMethod ? methodEmitName(fn) : fn.emitName, true) + " {");
@@ -666,6 +996,7 @@ void Emitter::emitFunction(const FuncInfo& fn) {
     line("}");
     line();
     currentFn_ = savedFn;
+    currentRet_ = savedRet;
 }
 
 void Emitter::emitGlobal(const GlobalInfo& g) {
@@ -749,13 +1080,11 @@ std::string Emitter::stmtInline(const StmtPtr& s) const {
             auto l = std::static_pointer_cast<LetStmt>(s);
             auto found = sema_.letTypes.find(l.get());
             TypePtr t = found == sema_.letTypes.end() ? nullptr : found->second;
-            // Aggregates and pointers are emitted without `const`: MKOD's checker already
-// rejects assignment to a `let` binding, and methods (plus the objects a
-// pointer refers to) must stay modifiable.
-            const bool constBinding =
-                !l->isVar && !isFunctionType(t) && !isStructType(t) && !isArrayType(t) &&
-                !(t && (t->kind == TypeKind::Pointer || t->kind == TypeKind::Reference));
-            std::string out = constBinding ? "const " : "";
+            // Locals are emitted without `const`: MKOD's checker already rejects
+            // assignment to a `let` binding, and a `const` local makes `&x` a
+            // `const T*` (a `ptr T` out-parameter rejects it) while writing
+            // through that pointer would be undefined behaviour for MSVC.
+            std::string out;
             out += declType(t, safeName(l->name));
             out += l->init ? (" = " + wrapConv(l->init, expr(l->init))) : std::string("{}");
             return out;
@@ -780,16 +1109,29 @@ void Emitter::stmt(const StmtPtr& s) {
         case StmtKind::Assign:
             line(stmtInline(s) + ";");
             return;
+        case StmtKind::Defer: {
+            // MKOD 1.0.5 stage 4: an RAII guard runs the statement on every exit
+            // path of the enclosing block (fallthrough, return, break, continue).
+            auto d = std::static_pointer_cast<DeferStmt>(s);
+            const std::string id = tempName("defer");
+            line("mkod::DeferGuard " + id + "{[&]() { " + stmtInline(d->stmt) + "; }};");
+            return;
+        }
         case StmtKind::If: {
             auto i = std::static_pointer_cast<IfStmt>(s);
-            line("if (" + expr(i->cond) + ") {");
+            // MKOD 1.0.5 stage 4: build every condition first, so the statements
+            // queued by `expr?` are emitted before the whole if-chain.
+            const std::string cond = expr(i->cond);
+            std::vector<std::string> elifConds;
+            for (const auto& branch : i->elifs) elifConds.push_back(expr(branch.first));
+            line("if (" + cond + ") {");
             indent_++;
             block(i->thenBlock);
             indent_--;
-            for (const auto& branch : i->elifs) {
-                line("} else if (" + expr(branch.first) + ") {");
+            for (size_t k = 0; k < i->elifs.size(); ++k) {
+                line("} else if (" + elifConds[k] + ") {");
                 indent_++;
-                block(branch.second);
+                block(i->elifs[k].second);
                 indent_--;
             }
             if (i->elseBlock) {
@@ -894,7 +1236,11 @@ void Emitter::stmt(const StmtPtr& s) {
 }
 
 std::string Emitter::matchCondition(const CasePattern& pattern, const std::string& subject,
-                                    const std::string& enumTypeName) const {
+                                    const TypePtr& subjectType) const {
+    const EnumInfo* enumInfo =
+        (subjectType && subjectType->kind == TypeKind::Enum)
+            ? static_cast<const EnumInfo*>(subjectType->decl)
+            : nullptr;
     switch (pattern.kind) {
         case PatternKind::Wildcard:
         case PatternKind::Binding:
@@ -907,29 +1253,54 @@ std::string Emitter::matchCondition(const CasePattern& pattern, const std::strin
             return "(" + subject + " >= " + lo + " && " + subject + " <= " + hi + ")";
         }
         case PatternKind::EnumVariant:
-            if (enumTypeName.empty()) return "false";
-            return subject + " == " + enumTypeName + "::" + safeName(pattern.variant);
+            if (enumInfo == nullptr) return "false";
+            if (enumInfo->hasPayload) {
+                // MKOD 1.0.5 stage 3(b): the tag word of the tagged struct.
+                const VariantInfo* v = enumInfo->findVariant(pattern.variant);
+                if (v == nullptr) return "false";
+                return subject + ".tag == " + std::to_string(v->value);
+            }
+            return subject + " == " + enumInfo->emitName + "::" + safeName(pattern.variant);
     }
     return "false";
 }
 
+// MKOD 1.0.5 stage 3(b): the declarations a `case` arm starts with - the bound
+// subject (`case x:`) or the payload values of a variant (`case Circle(r):`).
+std::string Emitter::patternBinding(const CasePattern& pattern, const std::string& subject,
+                                    const TypePtr& subjectType) const {
+    if (pattern.kind == PatternKind::Binding) {
+        return cppType(subjectType) + " " + safeName(pattern.bindingName) + " = " + subject + "; ";
+    }
+    if (pattern.kind != PatternKind::EnumVariant || pattern.bindings.empty()) return std::string();
+    const EnumInfo* enumInfo =
+        (subjectType && subjectType->kind == TypeKind::Enum)
+            ? static_cast<const EnumInfo*>(subjectType->decl)
+            : nullptr;
+    const VariantInfo* v = enumInfo ? enumInfo->findVariant(pattern.variant) : nullptr;
+    if (v == nullptr) return std::string();
+    std::string out;
+    for (size_t i = 0; i < pattern.bindings.size() && i < v->payloadTypes.size(); ++i) {
+        if (pattern.bindings[i].empty()) continue;   // '_'
+        out += cppType(v->payloadTypes[i]) + " " + safeName(pattern.bindings[i]) + " = " + subject +
+               "." + payloadField(*v, i) + "; ";
+    }
+    return out;
+}
+
 void Emitter::match(const std::shared_ptr<MatchStmt>& m) {
     TypePtr subjectType = sema_.typeOf(m->value.get());
-    const std::string enumName =
-        (subjectType && subjectType->kind == TypeKind::Enum) ? subjectType->emitName : std::string();
     const std::string subject = tempName("match");
     line("{");
     indent_++;
     line("const auto " + subject + " = " + expr(m->value) + ";");
     for (size_t i = 0; i < m->cases.size(); ++i) {
         const CaseClause& clause = m->cases[i];
-        line((i == 0 ? "if (" : "} else if (") + matchCondition(clause.pattern, subject, enumName) +
-             ") {");
+        line((i == 0 ? "if (" : "} else if (") +
+             matchCondition(clause.pattern, subject, subjectType) + ") {");
         indent_++;
-        if (clause.pattern.kind == PatternKind::Binding) {
-            line(cppType(subjectType) + " " + safeName(clause.pattern.bindingName) + " = " + subject +
-                 ";");
-        }
+        const std::string bind = patternBinding(clause.pattern, subject, subjectType);
+        if (!bind.empty()) line(bind);
         block(clause.body);
         indent_--;
     }
@@ -952,6 +1323,23 @@ void Emitter::match(const std::shared_ptr<MatchStmt>& m) {
 std::string Emitter::expr(const ExprPtr& e) const {
     if (!e) return "/* error */";
     switch (e->kind) {
+        case ExprKind::MatchExpr: {
+            // MKOD 1.0.5 stage 3: an immediately invoked lambda holds the arms.
+            auto me = std::static_pointer_cast<MatchExpr>(e);
+            TypePtr subjectType = sema_.typeOf(me->value.get());
+            const std::string subject = tempName("mexpr");
+            const TypePtr resultType = sema_.typeOf(e.get());
+            std::string out = "([&]() -> " + cppType(resultType) + " { const auto " + subject +
+                              " = " + expr(me->value) + "; ";
+            for (const auto& arm : me->cases) {
+                out += "if (" + matchCondition(arm.first, subject, subjectType) + ") { ";
+                out += patternBinding(arm.first, subject, subjectType);
+                out += "return " + expr(arm.second) + "; } ";
+            }
+            if (me->defaultExpr) out += "return " + expr(me->defaultExpr) + "; ";
+            out += "}())";
+            return out;
+        }
         case ExprKind::Int: {
             auto lit = std::static_pointer_cast<IntLitExpr>(e);
             if (lit->isUnsigned) return std::to_string(lit->uvalue) + "ull";
@@ -979,9 +1367,39 @@ std::string Emitter::expr(const ExprPtr& e) const {
         }
         case ExprKind::Ident:
             if (const FuncInfo* fn = sema_.funcValueOf(e.get())) return "(&" + fn->emitName + ")";
+            // MKOD 1.0.5 stage 4: the bare `None` constructor.
+            if (sema_.builtinCtors.count(e.get()) != 0)
+                return cppType(sema_.typeOf(e.get())) + "::none()";
             return identName(std::static_pointer_cast<IdentExpr>(e));
-        case ExprKind::Self:
+        case ExprKind::Self: {
+            // MKOD 1.0.5 stage 5: `self` captured by a closure in a method.
+            auto captured = sema_.captureIndex.find(e.get());
+            if (captured != sema_.captureIndex.end())
+                return lambdaEnvField(static_cast<size_t>(captured->second));
             return "(*this)";
+        }
+        case ExprKind::Lambda: {
+            // MKOD 1.0.5 stage 5: build the environment from the captured values
+            // and hand the lambda's code plus that environment to mkod::Fn.
+            auto lam = std::static_pointer_cast<LambdaExpr>(e);
+            auto found = sema_.lambdaFuncs.find(lam.get());
+            if (found == sema_.lambdaFuncs.end() || found->second == nullptr)
+                return "/* unresolved lambda */";
+            const FuncInfo& fn = *found->second;
+            std::string env;
+            auto caps = sema_.lambdaCaptures.find(&fn);
+            if (caps != sema_.lambdaCaptures.end() && !caps->second.empty()) {
+                env = "new " + lambdaEnvName(fn) + "{";
+                for (size_t i = 0; i < caps->second.size(); ++i) {
+                    if (i) env += ", ";
+                    env += captureRef(caps->second[i].name);
+                }
+                env += "}";
+            } else {
+                env = "nullptr";
+            }
+            return cppType(sema_.typeOf(e.get())) + "::of(&" + fn.emitName + ", " + env + ")";
+        }
         case ExprKind::InterpString: {
             auto is = std::static_pointer_cast<InterpStringExpr>(e);
             std::string out;
@@ -1006,7 +1424,32 @@ std::string Emitter::expr(const ExprPtr& e) const {
                 case Tok::KwNot: return "(!" + expr(u->operand) + ")";
                 case Tok::Tilde: return "(~" + expr(u->operand) + ")";
                 case Tok::Star: return "(*" + expr(u->operand) + ")";
-                case Tok::Amp: return "(&" + expr(u->operand) + ")";
+                case Tok::Amp: {
+                    // MKOD 1.0.5: a dynamic array parameter is passed as
+                    // `const std::vector<T>&`, so `&xs` is a const pointer and
+                    // an out-parameter of type `ptr` rejects it. Drop the const
+                    // (the runtime only reads or fills the storage it is given).
+                    TypePtr operandType = sema_.typeOf(u->operand.get());
+                    if (u->operand && u->operand->kind == ExprKind::Ident && operandType &&
+                        operandType->kind == TypeKind::Array && operandType->arraySize < 0) {
+                        return "(const_cast<" + cppType(operandType) + "*>(&" +
+                               expr(u->operand) + "))";
+                    }
+                    // MKOD 1.0.5 stage 6: a `let` scalar is emitted as
+                    // `const T name`, so `&x` would be a `const T*` and a
+                    // `ptr T` parameter (the out-parameter idiom) rejects it.
+                    // The checker already stops MKOD code from assigning to the
+                    // binding, so drop the const here as well.
+                    if (u->operand && u->operand->kind == ExprKind::Ident && operandType &&
+                        !isStructType(operandType) && !isArrayType(operandType) &&
+                        operandType->kind != TypeKind::Pointer &&
+                        operandType->kind != TypeKind::Reference &&
+                        !isFunctionType(operandType)) {
+                        return "(const_cast<" + cppType(operandType) + "*>(&" +
+                               expr(u->operand) + "))";
+                    }
+                    return "(&" + expr(u->operand) + ")";
+                }
                 case Tok::KwDelete: return "(delete " + expr(u->operand) + ")";
                 default: return "/* unsupported unary operator */";
             }
@@ -1027,6 +1470,29 @@ std::string Emitter::expr(const ExprPtr& e) const {
         }
         case ExprKind::Call:
             return call(std::static_pointer_cast<CallExpr>(e));
+        case ExprKind::Try: {
+            // MKOD 1.0.5 stage 4: `expr?`. The guard is queued as a statement;
+            // `line()` emits it before the statement that uses the value.
+            auto t = std::static_pointer_cast<TryExpr>(e);
+            const TypePtr inner = sema_.typeOf(t->expr.get());
+            const std::string tmp = tempName("try");
+            pending_.push_back("auto " + tmp + " = " + expr(t->expr) + ";");
+            if (isOptionType(inner)) {
+                pending_.push_back("if (!" + tmp + ".has) return " + cppType(currentRet_) +
+                                   "::none();");
+            } else {
+                pending_.push_back("if (!" + tmp + ".ok) return " + cppType(currentRet_) +
+                                   "::err_of(" + tmp + ".error);");
+            }
+            return tmp + ".value";
+        }
+        case ExprKind::Await: {
+            // MKOD 1.0.5 stage 8: tasks are eager, so taking the value of a task
+            // is the operand itself. The parentheses keep the operand a single
+            // expression when it is used inside a larger one.
+            auto a = std::static_pointer_cast<AwaitExpr>(e);
+            return "(" + expr(a->expr) + ")";
+        }
         case ExprKind::Index: {
             auto ix = std::static_pointer_cast<IndexExpr>(e);
             TypePtr baseType = sema_.typeOf(ix->base.get());
@@ -1047,6 +1513,20 @@ std::string Emitter::expr(const ExprPtr& e) const {
             if (isFunctionType(to)) {
                 return "(static_cast<" + cppType(to) + ">(" + inner + "))";
             }
+            // MKOD 1.0.5: `n as Color` checks that n is one of the variant
+            // values (mkod::castToEnum panics otherwise).
+            if (to && to->kind == TypeKind::Enum && to->decl != nullptr &&
+                isIntegerType(sema_.typeOf(c->expr.get()))) {
+                const auto* info = static_cast<const EnumInfo*>(to->decl);
+                std::string values;
+                for (size_t i = 0; i < info->variants.size(); ++i) {
+                    if (i > 0) values += ", ";
+                    values += std::to_string(info->variants[i].value) + "LL";
+                }
+                return "mkod::castToEnum<" + cppType(to) + ">(static_cast<long long>(" + inner +
+                       "), \"" + escapeString(info->name) + "\", {" + values + "}" +
+                       siteArgs(c->loc) + ")";
+            }
             return "mkod::castTo<" + cppType(to) + ">(" + inner + ")";
         }
         case ExprKind::StructInit: {
@@ -1058,6 +1538,22 @@ std::string Emitter::expr(const ExprPtr& e) const {
         }
     }
     return "/* error */";
+}
+
+// MKOD 1.0.5 stage 3(b): builds a payload enum value. The generated lambda
+// fills the tag word and the payload fields of the tagged struct.
+std::string Emitter::enumCtorExpr(const EnumInfo& info, int variantIndex,
+                                  const std::vector<ExprPtr>& args) const {
+    if (variantIndex < 0 || static_cast<size_t>(variantIndex) >= info.variants.size())
+        return "/* invalid enum variant */";
+    const VariantInfo& v = info.variants[static_cast<size_t>(variantIndex)];
+    std::string out = "([&]() -> " + info.emitName + " { " + info.emitName + " __e{}; __e.tag = " +
+                      std::to_string(v.value) + "; ";
+    for (size_t i = 0; i < args.size() && i < v.payloadTypes.size(); ++i) {
+        out += "__e." + payloadField(v, i) + " = " + wrapConv(args[i], expr(args[i])) + "; ";
+    }
+    out += "return __e; }())";
+    return out;
 }
 
 std::string Emitter::structInitialiserBody(const StructInfo* info, const StructInitExpr& si) const {
@@ -1082,6 +1578,13 @@ std::string Emitter::structInitialiser(const StructInfo* info, const StructInitE
 }
 
 std::string Emitter::member(const std::shared_ptr<MemberExpr>& m) const {
+    // MKOD 1.0.5 stage 3(b): `Shape.Point` - a variant without data inside an
+    // enum that has payload variants.
+    auto enumCtor = sema_.enumCtors.find(m.get());
+    if (enumCtor != sema_.enumCtors.end()) {
+        return enumCtorExpr(*enumCtor->second.info, enumCtor->second.variant,
+                            std::vector<ExprPtr>());
+    }
     auto found = sema_.members.find(m.get());
     if (found == sema_.members.end()) {
         return "(" + expr(m->base) + ")." + safeName(m->name);
@@ -1108,10 +1611,49 @@ std::string Emitter::member(const std::shared_ptr<MemberExpr>& m) const {
 }
 
 std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
+    // MKOD 1.0.5 stage 3(b): `Shape.Circle(2.0)` - a payload variant.
+    auto enumCtor = sema_.enumCtors.find(c.get());
+    if (enumCtor != sema_.enumCtors.end()) {
+        return enumCtorExpr(*enumCtor->second.info, enumCtor->second.variant, c->args);
+    }
+    // MKOD 1.0.5 stage 4: `Some(x)` / `Ok(x)` / `Err(e)` constructors.
+    auto ctor = sema_.builtinCtors.find(c.get());
+    if (ctor != sema_.builtinCtors.end()) {
+        const std::string type = cppType(sema_.typeOf(c.get()));
+        const std::string& op = ctor->second;
+        if (op == "optNone") return type + "::none()";
+        const std::string arg = c->args.empty() ? std::string() : expr(c->args[0]);
+        if (op == "optSome") return type + "::some(" + arg + ")";
+        if (op == "resOk") return type + "::ok_of(" + arg + ")";
+        return type + "::err_of(" + arg + ")";
+    }
     // Built-in method of an array / string or `len(x)`.
     auto builtin = sema_.builtinCalls.find(c.get());
     if (builtin != sema_.builtinCalls.end()) {
-        std::string out = "mkod::" + builtin->second.op + "(";
+        const std::string& op = builtin->second.op;
+        // MKOD 1.0.5 stage 4: the Option / Result methods are members of the
+        // mkod::Option / mkod::Result templates.
+        if (op.rfind("opt", 0) == 0 || op.rfind("res", 0) == 0) {
+            static const std::unordered_map<std::string, std::string> memberName = {
+                {"optIsSome", "is_some"},   {"optIsNone", "is_none"},
+                {"optUnwrap", "unwrap"},    {"optUnwrapOr", "unwrap_or"},
+                {"resIsOk", "is_ok"},       {"resIsErr", "is_err"},
+                {"resUnwrap", "unwrap"},    {"resUnwrapErr", "unwrap_err"},
+                {"resUnwrapOr", "unwrap_or"}};
+            auto found = memberName.find(op);
+            const std::string member = found == memberName.end() ? op : found->second;
+            std::string out = "(";
+            if (c->callee && c->callee->kind == ExprKind::Member) {
+                out += expr(std::static_pointer_cast<MemberExpr>(c->callee)->base);
+            }
+            out += ")." + member + "(";
+            for (size_t i = 0; i < c->args.size(); ++i) {
+                if (i) out += ", ";
+                out += wrapConv(c->args[i], expr(c->args[i]));
+            }
+            return out + ")";
+        }
+        std::string out = "mkod::" + op + "(";
         bool first = true;
         auto add = [&](const std::string& text) {
             if (!first) out += ", ";
@@ -1175,13 +1717,59 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
             break;
         }
         case CallTarget::Kind::Function:
-        case CallTarget::Kind::Extern:
             if (target.func != nullptr) {
                 return target.func->emitName + "(" + argumentList(0) + ")";
             }
             break;
-        case CallTarget::Kind::Indirect:
-            return "(" + expr(c->callee) + ")(" + argumentList(0) + ")";
+        case CallTarget::Kind::Extern:
+            if (target.func != nullptr) {
+                // MKOD 1.0.5 stage 5: an extern "C" parameter of function type
+                // takes a bare code address, so a MKOD function value (a closure)
+                // is unwrapped here (mkod::rawFn panics for one with captures).
+                std::string out = target.func->emitName + "(";
+                for (size_t i = 0; i < c->args.size(); ++i) {
+                    if (i) out += ", ";
+                    std::string arg = wrapConv(c->args[i], expr(c->args[i]));
+                    if (i < target.func->params.size() &&
+                        isFunctionType(target.func->params[i].type)) {
+                        // Spell the closure type out: a named function decays to a
+                        // plain pointer, which template deduction cannot match
+                        // against mkod::Fn on its own.
+                        const std::string fnType = cppType(target.func->params[i].type);
+                        arg = "mkod::rawFn(" + fnType + "(" + arg + ")" + siteArgs(c->loc) + ")";
+                    }
+                    out += arg;
+                }
+                return out + ")";
+            }
+            break;
+        case CallTarget::Kind::Indirect: {
+            // MKOD 1.0.5 stage 5: the closure is checked before it is called, so
+            // a null function value panics with a source location like the native
+            // backend instead of jumping to address 0.
+            const std::string site = siteArgs(c->loc);
+            const std::string check =
+                site.empty() ? "mkod::checkFn(__f)" : "mkod::checkFn(__f" + site + ")";
+            return "([&]() -> decltype(auto) { auto&& __f = " + expr(c->callee) + "; " +
+                   check + "; return __f(" + argumentList(0) + "); }())";
+        }
+        case CallTarget::Kind::InterfaceMethod: {
+            // MKOD 1.0.5 stage 2: call the generated dispatcher for the slot.
+            if (target.iface == nullptr || target.slot < 0 ||
+                static_cast<size_t>(target.slot) >= target.iface->methods.size())
+                return "/* invalid interface call */";
+            if (!c->callee || c->callee->kind != ExprKind::Member)
+                return "/* invalid interface call */";
+            const InterfaceMethodInfo& m =
+                target.iface->methods[static_cast<size_t>(target.slot)];
+            auto callee = std::static_pointer_cast<MemberExpr>(c->callee);
+            std::string out = target.iface->emitName + "__" + safeName(m.name) + "(" +
+                              expr(callee->base);
+            for (size_t i = 0; i < c->args.size(); ++i) {
+                out += ", " + wrapConv(c->args[i], expr(c->args[i]));
+            }
+            return out + ")";
+        }
         default:
             break;
     }

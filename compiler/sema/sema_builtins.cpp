@@ -83,6 +83,60 @@ TypePtr Analyzer::checkBuiltinMethod(const std::shared_ptr<CallExpr>& c,
     };
 
     // -----------------------------------------------------------------------
+    // MKOD 1.0.5 stage 4: Option<T> / Result<T, E>
+    // -----------------------------------------------------------------------
+    if (isOptionType(baseType)) {
+        const TypePtr inner = baseType->elem;
+        const std::string where = "Option<" + typeToString(inner) + ">";
+        const std::string hint =
+            "Option supports: is_some, is_none, unwrap, unwrap_or (plus 'expr?').";
+        if (name == "is_some" || name == "is_none") {
+            if (!arity(0))
+                return fail("'" + where + "." + name + "()' takes no arguments.", hint);
+            return finish(name == "is_some" ? "optIsSome" : "optIsNone", makeBoolType());
+        }
+        if (name == "unwrap") {
+            if (!arity(0)) return fail("'" + where + ".unwrap()' takes no arguments.", hint);
+            return finish("optUnwrap", inner);
+        }
+        if (name == "unwrap_or") {
+            if (!arity(1))
+                return fail("'" + where + ".unwrap_or(value)' takes one argument.", hint);
+            convert(0, inner);
+            return finish("optUnwrapOr", inner);
+        }
+        return fail("'" + where + "' has no method '" + name + "'.", hint);
+    }
+    if (isResultType(baseType)) {
+        const TypePtr inner = baseType->elem;
+        const TypePtr errType = baseType->elem2;
+        const std::string where =
+            "Result<" + typeToString(inner) + ", " + typeToString(errType) + ">";
+        const std::string hint =
+            "Result supports: is_ok, is_err, unwrap, unwrap_err, unwrap_or (plus 'expr?').";
+        if (name == "is_ok" || name == "is_err") {
+            if (!arity(0))
+                return fail("'" + where + "." + name + "()' takes no arguments.", hint);
+            return finish(name == "is_ok" ? "resIsOk" : "resIsErr", makeBoolType());
+        }
+        if (name == "unwrap") {
+            if (!arity(0)) return fail("'" + where + ".unwrap()' takes no arguments.", hint);
+            return finish("resUnwrap", inner);
+        }
+        if (name == "unwrap_err") {
+            if (!arity(0)) return fail("'" + where + ".unwrap_err()' takes no arguments.", hint);
+            return finish("resUnwrapErr", errType);
+        }
+        if (name == "unwrap_or") {
+            if (!arity(1))
+                return fail("'" + where + ".unwrap_or(value)' takes one argument.", hint);
+            convert(0, inner);
+            return finish("resUnwrapOr", inner);
+        }
+        return fail("'" + where + "' has no method '" + name + "'.", hint);
+    }
+
+    // -----------------------------------------------------------------------
     // [T]
     // -----------------------------------------------------------------------
     if (isArrayType(baseType)) {
@@ -296,6 +350,133 @@ TypePtr Analyzer::checkBuiltinMethod(const std::shared_ptr<CallExpr>& c,
           "Type '" + typeToString(baseType) + "' has no method '" + name + "'.");
     for (const ExprPtr& a : c->args) checkExpr(a);
     return makeErrorType();
+}
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 4: `Some(x)` / `None` / `Ok(x)` / `Err(e)`.
+//
+// `Some` and `Ok` learn their payload type from the argument. `None`, `Ok`
+// and `Err` also leave one side open (Option<T> with T unknown, Result<T, E>
+// with one of them unknown); the context supplies it (see conversion() in
+// sema_check.cpp, which fills the open side from the expected type).
+// ---------------------------------------------------------------------------
+TypePtr Analyzer::checkBuiltinCtor(const std::shared_ptr<CallExpr>& c, const std::string& name) {
+    auto fail = [&](const std::string& message, const std::string& hint) -> TypePtr {
+        error(c->loc, "MK3011", message, hint);
+        for (const ExprPtr& a : c->args) checkExpr(a);
+        return makeErrorType();
+    };
+    if (name == "None") {
+        if (!c->args.empty())
+            return fail("'None' takes no arguments.", "Write 'None' without parentheses.");
+        result_.builtinCtors[c.get()] = "optNone";
+        return makeOptionType(makeUnknownType());
+    }
+    if (name == "Some") {
+        if (c->args.size() != 1)
+            return fail("'Some(value)' takes exactly one argument.", "Write 'Some(42)'.");
+        TypePtr inner = checkExpr(c->args[0]);
+        result_.builtinCtors[c.get()] = "optSome";
+        return makeOptionType(inner ? inner : makeErrorType());
+    }
+    if (name == "Ok") {
+        if (c->args.size() != 1)
+            return fail("'Ok(value)' takes exactly one argument.", "Write 'Ok(42)'.");
+        TypePtr inner = checkExpr(c->args[0]);
+        result_.builtinCtors[c.get()] = "resOk";
+        return makeResultType(inner ? inner : makeErrorType(), makeUnknownType());
+    }
+    if (name == "Err") {
+        if (c->args.size() != 1)
+            return fail("'Err(error)' takes exactly one argument.", "Write 'Err(\"failed\")'.");
+        TypePtr inner = checkExpr(c->args[0]);
+        result_.builtinCtors[c.get()] = "resErr";
+        return makeResultType(makeUnknownType(), inner ? inner : makeErrorType());
+    }
+    error(c->callee ? c->callee->loc : c->loc, "MK3011", "This expression is not callable.");
+    for (const ExprPtr& a : c->args) checkExpr(a);
+    return makeErrorType();
+}
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 4: `expr?`.
+//
+// The operand must be an Option<T> or a Result<T, E>. The enclosing function
+// must return an Option or a Result respectively; a Result error type has to
+// match the operand's. The value of `expr?` is the unwrapped T.
+// ---------------------------------------------------------------------------
+TypePtr Analyzer::checkTry(const std::shared_ptr<TryExpr>& t) {
+    if (tryBlockedDepth_ > 0) {
+        error(t->loc, "MK3046",
+              "'?' cannot be used inside a loop condition or a match expression.",
+              "Evaluate the value into a local first, then use '?' on the next line.");
+        if (t->expr) checkExpr(t->expr);
+        return makeErrorType();
+    }
+    TypePtr inner = t->expr ? checkExpr(t->expr) : makeErrorType();
+    if (isErrorType(inner)) return makeErrorType();
+    const TypePtr ret = currentFunc_ ? currentFunc_->ret : nullptr;
+    if (isOptionType(inner)) {
+        if (!isOptionType(ret)) {
+            error(t->loc, "MK3043",
+                  "'?' on '" + typeToString(inner) + "' needs the enclosing function to return an "
+                  "Option, but it returns '" + typeToString(ret ? ret : makeVoidType()) + "'.",
+                  "Return Option<...> from this function, or handle the value with 'is_some()'.");
+            return makeErrorType();
+        }
+        return inner->elem;
+    }
+    if (isResultType(inner)) {
+        if (!isResultType(ret)) {
+            error(t->loc, "MK3043",
+                  "'?' on '" + typeToString(inner) + "' needs the enclosing function to return a "
+                  "Result, but it returns '" + typeToString(ret ? ret : makeVoidType()) + "'.",
+                  "Return Result<..., " + typeToString(inner->elem2) +
+                      "> from this function, or handle the value with 'is_ok()'.");
+            return makeErrorType();
+        }
+        if (ret->elem2 && inner->elem2 && ret->elem2->kind != TypeKind::Unknown &&
+            inner->elem2->kind != TypeKind::Unknown && !sameType(ret->elem2, inner->elem2)) {
+            error(t->loc, "MK3044",
+                  "'?' cannot propagate error type '" + typeToString(inner->elem2) +
+                      "' from a function that returns '" + typeToString(ret) + "'.",
+                  "Use the same error type on both sides.");
+            return makeErrorType();
+        }
+        return inner->elem;
+    }
+    error(t->loc, "MK3042",
+          "'?' expects an Option or a Result, found '" + typeToString(inner) + "'.",
+          "Use '?' only on Option<T> / Result<T, E> values.");
+    return makeErrorType();
+}
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 8: `await expr`.
+//
+// Tasks are eager in this stage: calling an `async fn` runs its body and the
+// value is taken at the `await`, so the type of `await expr` is the type of the
+// operand. `await` is only allowed inside an `async fn`, and it needs a value
+// (awaiting a function that returns nothing is a mistake).
+// ---------------------------------------------------------------------------
+TypePtr Analyzer::checkAwait(const std::shared_ptr<AwaitExpr>& a) {
+    TypePtr inner = a->expr ? checkExpr(a->expr) : makeErrorType();
+    const bool isMain = currentFunc_ != nullptr && !currentFunc_->isMethod &&
+                        currentFunc_->name == "main";
+    const bool inAsync = currentFunc_ != nullptr && currentFunc_->decl != nullptr &&
+                         currentFunc_->decl->isAsync;
+    if (!inAsync && !isMain) {
+        error(a->loc, "MK3070", "'await' is only allowed inside an 'async fn' or 'main'.",
+              "Declare the enclosing function as 'async fn', or remove the 'await'.");
+        return isErrorType(inner) ? makeErrorType() : inner;
+    }
+    if (isErrorType(inner)) return makeErrorType();
+    if (isVoidType(inner)) {
+        error(a->loc, "MK3071", "'await' needs a value, but the expression returns nothing.",
+              "Give the 'async fn' a return type, or call it without 'await'.");
+        return makeErrorType();
+    }
+    return inner;
 }
 
 }  // namespace mkod

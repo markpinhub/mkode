@@ -1173,6 +1173,13 @@ function formatOnSaveEnabled() {
   return value === true || String(value).toLowerCase() === 'true';
 }
 
+// MKOD 1.0.5 stage 6: `mkod.strict` turns the ownership / borrow checks
+// (MK3060-MK3062) on in the language server and in `markk check`.
+function strictEnabled() {
+  const value = settings().get('strict');
+  return value === true || String(value).toLowerCase() === 'true';
+}
+
 // MKOD 1.0.3: quick fix for MK3003 - which standard module declares `symbol`?
 function findStdModule(symbol) {
   if (!symbol) return '';
@@ -1353,6 +1360,7 @@ function activate(context) {
     languageClient = features.registerLanguageClient(context, {
       log,
       lspEnabled,
+      strictEnabled,
       resolveInvocation,
       compilerUnavailableReason,
       workspaceStartDir
@@ -1419,6 +1427,12 @@ function activate(context) {
         }
         if (event.affectsConfiguration('mkod.lsp.enabled')) {
           restartLanguageClient('mkod.lsp.enabled changed');
+        }
+        // MKOD 1.0.5 stage 6: no restart needed, the server re-publishes the
+        // diagnostics of every open buffer with the ownership checks on or off.
+        if (event.affectsConfiguration('mkod.strict') && languageClient &&
+            typeof languageClient.setStrict === 'function') {
+          languageClient.setStrict(strictEnabled());
         }
       })
     ];

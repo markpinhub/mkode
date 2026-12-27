@@ -113,6 +113,24 @@ bool isKeyword(const std::string& s, Tok& out) {
     return true;
 }
 
+bool continuesLine(Tok t) {
+    switch (t) {
+        case Tok::Plus: case Tok::Minus: case Tok::Star: case Tok::Slash: case Tok::Percent:
+        case Tok::Amp: case Tok::Pipe: case Tok::Caret: case Tok::Shl: case Tok::Shr:
+        case Tok::AmpAmp: case Tok::PipePipe: case Tok::KwAnd: case Tok::KwOr: case Tok::KwIs:
+        case Tok::EqEq: case Tok::NotEq: case Tok::Lt: case Tok::Le: case Tok::Gt: case Tok::Ge:
+        case Tok::Assign: case Tok::PlusEq: case Tok::MinusEq: case Tok::StarEq: case Tok::SlashEq:
+        case Tok::PercentEq: case Tok::AmpEq: case Tok::PipeEq: case Tok::CaretEq:
+        case Tok::ShlEq: case Tok::ShrEq:
+        case Tok::Comma: case Tok::Arrow: case Tok::Dot:
+            return true;
+        // MKOD 1.0.5 stage 4: `?` is now a postfix operator (`value?`), so a
+        // line ending with it is a complete statement, not a continuation.
+        default:
+            return false;
+    }
+}
+
 Lexer::Lexer(std::string source, std::string filename, Diagnostics& diags)
     : src_(std::move(source)), file_(std::move(filename)), diags_(diags) {
     indentStack_.push_back(0);
@@ -177,6 +195,12 @@ void Lexer::handleLineStart() {
         return;
     }
     atLineStart_ = false;
+    if (continuation_) {
+        // Continuation of the previous line's expression (a newline right after
+        // a binary operator): the indentation stack stays untouched so the
+        // continuation neither opens nor closes a block.
+        return;
+    }
 
     int cur = indentStack_.back();
     if (width > cur) {
@@ -324,8 +348,20 @@ void Lexer::emitString(int line, int col) {
             }
             continue;
         }
-        if (c == '{' && peek(1) == '{') { buf.push_back('{'); advance(); advance(); continue; }
-        if (c == '}' && peek(1) == '}') { buf.push_back('}'); advance(); advance(); continue; }
+        if (c == '{' && peek(1) == '{') {
+            // MKOD 1.0.5: `{{` always produces a literal brace. A sentinel keeps
+            // it apart from a real interpolation start; the parser turns it back
+            // into '{' (so "a{{3}}" is the regex a{3} and "{x}{{y}}" interpolates
+            // only x).
+            buf.push_back('\x01');
+            advance(); advance();
+            continue;
+        }
+        if (c == '}' && peek(1) == '}') {
+            buf.push_back('\x02');
+            advance(); advance();
+            continue;
+        }
         if (c == '{') { interp = true; buf.push_back('{'); advance(); continue; }
         buf.push_back(c);
         advance();
@@ -337,6 +373,14 @@ void Lexer::emitString(int line, int col) {
     }
     Token t;
     t.type = Tok::StringLit;
+    if (!interp) {
+        // No interpolation in this literal: the sentinels are plain braces again,
+        // so the token text is exactly what the source meant ("{{x}}" -> "{x}").
+        for (char& ch : buf) {
+            if (ch == '\x01') ch = '{';
+            else if (ch == '\x02') ch = '}';
+        }
+    }
     t.text = buf;
     t.file = file_;
     t.line = line;
@@ -410,7 +454,15 @@ std::vector<Token> Lexer::run() {
             int l = line_, cl = col_;
             advance();
             if (parenDepth == 0) {
-                if (lineHasToken_) emit(Tok::Newline, l, cl);
+                // MKOD 1.0.5: a line that ends with a binary operator, '=',
+                // ',', '?' or '->' continues on the next line (the indentation
+                // of the continuation line is ignored).
+                if (lineHasToken_ && !out_.empty() && continuesLine(out_.back().type)) {
+                    continuation_ = true;
+                } else if (lineHasToken_) {
+                    emit(Tok::Newline, l, cl);
+                    continuation_ = false;
+                }
                 lineHasToken_ = false;
                 atLineStart_ = true;
             }

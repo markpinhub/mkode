@@ -1,0 +1,65 @@
+// name_shadow_math_test.mkod - a program's own abs, min, max, log, floor, sin,
+// round and print_line keep winning next to `import std.math` and `import std.io`.
+//
+// MKOD 1.0.5 gave std.io.print_line and std.math.abs/min/max several overloads.
+// A program that already defines a function with one of those names must keep
+// calling its own function (1.0.4 rule: a local declaration shadows an imported
+// one), and the std functions must stay reachable through the module alias.
+//
+// Expected output ends with name_shadow_math_ok=true.
+import std.io
+import std.math
+
+fn abs(x: i32) -> i32:
+    return 1001
+
+fn min(a: i32, b: i32) -> i32:
+    return 1002
+
+fn max(a: i32, b: i32) -> i32:
+    return 1003
+
+fn log(x: f64) -> f64:
+    return 1004.0
+
+fn floor(x: f64) -> f64:
+    return 1005.0
+
+fn sin(x: f64) -> f64:
+    return 1006.0
+
+fn round(x: f64) -> f64:
+    return 1007.0
+
+fn print_line(value: i32) -> void:
+    io.print_line("own-print-line:{value}")
+
+fn main() -> i32:
+    var ok = true
+    ok = ok && abs(-5) == 1001
+    ok = ok && min(1, 2) == 1002
+    ok = ok && max(1, 2) == 1003
+    ok = ok && log(1.0) == 1004.0
+    ok = ok && floor(1.5) == 1005.0
+    ok = ok && sin(0.0) == 1006.0
+    ok = ok && round(1.5) == 1007.0
+    print_line(77)
+
+    // The imported std functions stay reachable through the module alias.
+    ok = ok && math.abs(-9) == 9
+    ok = ok && math.abs(-7.25) == 7.25
+    ok = ok && math.min(2, 7) == 2
+    ok = ok && math.max(2, 7) == 7
+    ok = ok && math.min(2.5, 7.5) == 2.5
+    ok = ok && math.floor(2.7) == 2.0
+    ok = ok && math.round(2.5) == 3.0
+    ok = ok && math.log(math.E) > 0.999
+    ok = ok && math.log(math.E) < 1.001
+    ok = ok && math.sin(0.0) == 0.0
+    io.print_line("std-print-line")
+
+    if ok:
+        io.print_line("name_shadow_math_ok=true")
+        return 0
+    io.print_line("name_shadow_math_ok=false")
+    return 1

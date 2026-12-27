@@ -25,6 +25,8 @@ private:
     const Token& peek(int n) const;
     bool at(Tok t) const;
     bool checkDotDot() const;
+    // MKOD 1.0.5 stage 8: does this token start the operand of `await`?
+    static bool startsAwaitOperand(Tok type);
     const Token& advance();
     bool accept(Tok t);
     bool expect(Tok t, const char* what);
@@ -41,6 +43,8 @@ private:
     void parseFnTopLevel();
     StructDeclPtr parseStruct(bool isClass);
     EnumDeclPtr parseEnum();
+    InterfaceDeclPtr parseInterface();
+    ImplDeclPtr parseImpl();
     std::shared_ptr<GlobalDecl> parseGlobal(bool isConst, bool isVar, bool isPub);
     FuncDeclPtr parseFn(bool isMethod);
 
@@ -57,10 +61,16 @@ private:
     StmtPtr parseFor();
     StmtPtr parseForIn(std::string varName, const SourceLoc& loc);
     StmtPtr parseMatch();
+    ExprPtr parseMatchExpr();   // MKOD 1.0.5 stage 3: match as an expression
+    ExprPtr parseLambda();      // MKOD 1.0.5 stage 5: `fn(x: i32) -> i32: x * 2`
+    // MKOD 1.0.5 stage 5: an expression whose own block consumed the dedent that
+    // ends the statement (`match`, and a lambda with an indented body).
+    static bool endsWithOwnBlock(const ExprPtr& e);
     StmtPtr parseReturn();
 
     // expressions
     CasePattern parseCasePattern();
+    void parsePatternBindings(CasePattern& p);   // MKOD 1.0.5 stage 3(b)
     ExprPtr parseExpression();
     ExprPtr parseOr();
     ExprPtr parseAnd();

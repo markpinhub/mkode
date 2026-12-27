@@ -211,7 +211,7 @@ private:
 };
 
 const char* const kKeys[] = {"name", "entry", "output", "include",
-                             "backend", "link", "subsystem", "icon"};
+                             "backend", "link", "subsystem", "icon", "strict"};
 
 bool isKnownKey(const std::string& key) {
     for (const char* k : kKeys) {
@@ -278,8 +278,18 @@ bool loadProjectConfig(const std::string& path, ProjectConfig& out, std::string&
         if (!isKnownKey(key)) {
             error = path + ": unknown key '" + key +
                     "' (expected one of: name, entry, output, include, backend, link, "
-                    "subsystem, icon).";
+                    "subsystem, icon, strict).";
             return false;
+        }
+        if (key == "strict") {
+            // MKOD 1.0.5 stage 6: `"strict": true` turns on the ownership /
+            // borrow checks (MK3060-MK3062) for every build of the project.
+            if (value.kind != JsonValue::Kind::Bool) {
+                error = path + ": 'strict' must be true or false.";
+                return false;
+            }
+            out.strict = value.boolean;
+            continue;
         }
         if (key == "include") {
             if (value.kind != JsonValue::Kind::Array) {

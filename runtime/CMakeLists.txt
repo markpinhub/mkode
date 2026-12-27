@@ -32,6 +32,8 @@ set(MKOD_RT_SOURCES
     src/rt_input.cpp
     src/rt_p2.cpp
     src/rt_devices.cpp
+    src/rt_math.cpp
+    src/rt_file.cpp
 )
 
 set(MKOD_RT_SYSTEM_LIBS

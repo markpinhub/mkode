@@ -1,0 +1,127 @@
+// closure_test.mkod - lambdas and closures (MKOD 1.0.5 stage 5).
+//
+// A lambda is a value of function type `fn(...) -> T`. It captures the
+// variables it reads from the enclosing function by value, so the closure keeps
+// working after that function returned. A named function is a value too.
+// Expected output ends with closure_ok=true.
+import std.io
+
+fn double(x: i32) -> i32:
+    return x * 2
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32:
+    return f(x)
+
+// The closure outlives the call: `n` is copied into its environment.
+fn make_adder(n: i32) -> fn(i32) -> i32:
+    return fn(x: i32) -> i32: x + n
+
+// A block body, and a nested lambda that forwards the outer captures.
+fn make_scaled(k: i32) -> fn(i32) -> i32:
+    let scale = 2
+    return fn(a: i32) -> i32:
+        let inner = fn(b: i32) -> i32: b * scale + k
+        return inner(a)
+
+// Three levels: the middle closure captures nothing itself, it only forwards
+// `a` to the innermost one.
+fn make3(a: i32) -> fn() -> fn(i32) -> i32:
+    return fn() -> fn(i32) -> i32:
+        return fn(x: i32) -> i32: x + a
+
+// Each closure owns its environment: calling it changes only its own copy.
+fn make_counter() -> fn() -> i32:
+    var n = 0
+    return fn() -> i32:
+        n = n + 1
+        return n
+
+struct Counter:
+    value: i32
+
+    fn make_reader(self) -> fn() -> i32:
+        return fn() -> i32: self.value
+
+    fn make_adder(self) -> fn(i32) -> i32:
+        return fn(x: i32) -> i32: x + self.value
+
+// A struct can hold a closure in a field.
+struct Holder:
+    cb: fn(i32) -> i32
+    tag: i32
+
+fn main() -> i32:
+    var ok = true
+
+    // 1. A lambda with no captures behaves like a plain function.
+    let inc = fn(x: i32) -> i32: x + 1
+    ok = ok && inc(41) == 42
+    ok = ok && apply(inc, 9) == 10
+
+    // 2. Capture is by value: changing the local afterwards does not change
+    //    what the closure sees.
+    var base = 10
+    let add_base = fn(x: i32) -> i32: x + base
+    base = 99
+    ok = ok && add_base(5) == 15
+
+    // 3. The closure still works after the function that created it returned,
+    //    and two closures do not share an environment.
+    let plus7 = make_adder(7)
+    let plus100 = make_adder(100)
+    ok = ok && plus7(1) == 8
+    ok = ok && plus100(1) == 101
+    ok = ok && plus7(1) == 8
+
+    // 4. A named function is a function value as well.
+    let d: fn(i32) -> i32 = double
+    ok = ok && d(21) == 42
+    ok = ok && apply(double, 4) == 8
+
+    // 5. Nested lambdas: the inner one reads the outer one's captures.
+    let scaled = make_scaled(3)
+    ok = ok && scaled(5) == 13
+
+    // 6. A captured variable can be written: the change stays in the closure's
+    //    own environment.
+    let c1 = make_counter()
+    let c2 = make_counter()
+    ok = ok && c1() == 1
+    ok = ok && c1() == 2
+    ok = ok && c2() == 1
+    ok = ok && c1() == 3
+
+    // 7. A lambda inside a method captures the receiver by value.
+    let counter = Counter{value = 40}
+    let reader = counter.make_reader()
+    let bump = counter.make_adder()
+    ok = ok && reader() == 40
+    ok = ok && bump(2) == 42
+
+    // 8. A function value lives in a mutable variable and can be replaced.
+    var op = fn(x: i32) -> i32: x + 1
+    ok = ok && op(1) == 2
+    op = fn(x: i32) -> i32: x * 3
+    ok = ok && op(3) == 9
+
+    // 9. A lambda passed straight to a higher-order function.
+    ok = ok && apply(fn(x: i32) -> i32: x - 1, 10) == 9
+
+    // 10. Any expression of function type can be called: an array element, a
+    //     struct field and the result of another call.
+    let fs: [fn(i32) -> i32] = [double, fn(x: i32) -> i32: x + 1]
+    ok = ok && fs[0](21) == 42
+    ok = ok && fs[1](41) == 42
+    let holder = Holder{cb = fn(x: i32) -> i32: x - 1, tag = 7}
+    ok = ok && holder.cb(43) == 42
+    ok = ok && make_adder(5)(37) == 42
+
+    // 11. Three levels of nesting: the middle closure only forwards the capture.
+    let level = make3(40)
+    ok = ok && level()(2) == 42
+
+    if ok:
+        io.print_line("closure_ok=true")
+        return 0
+    io.print_line("closure_ok=false")
+    return 1

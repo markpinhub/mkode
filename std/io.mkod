@@ -10,6 +10,7 @@ extern "C":
     fn mk_rt_print_f32(value: f32) -> void
     fn mk_rt_print_f64(value: f64) -> void
     fn mk_rt_print_line(text: ptr u8) -> void
+    fn mk_rt_print_line_char(ch: i32) -> void
     fn mk_rt_write(text: ptr u8) -> void
     // Console/keyboard input (MKOD 1.0.4). Lines come from ReadConsoleW on a
     // real console (UTF-8 result, Cyrillic and other Unicode text work) and
@@ -42,6 +43,33 @@ pub fn print_f64(value: f64) -> void:
 // Prints a newline-terminated byte string.
 pub fn print_line(text: ptr u8) -> void:
     mk_rt_print_line(text)
+
+// MKOD 1.0.5: print_line also accepts the other printable values, so
+// `print_line(x)` works for numbers, bool and char without a manual
+// conversion (the compiler resolves the overload by the argument type).
+pub fn print_line() -> void:
+    mk_rt_print_line("")
+
+pub fn print_line(value: i32) -> void:
+    mk_rt_print_i32(value)
+
+pub fn print_line(value: i64) -> void:
+    mk_rt_print_i64(value)
+
+pub fn print_line(value: f32) -> void:
+    mk_rt_print_f32(value)
+
+pub fn print_line(value: f64) -> void:
+    mk_rt_print_f64(value)
+
+pub fn print_line(value: bool) -> void:
+    if value:
+        mk_rt_print_line("true")
+    else:
+        mk_rt_print_line("false")
+
+pub fn print_line(value: char) -> void:
+    mk_rt_print_line_char(value as i32)
 
 // Prints a single byte string without a trailing newline.
 pub fn write(text: ptr u8) -> void:

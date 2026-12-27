@@ -277,6 +277,45 @@ void mk_rt_panic_mod_zero_at(const char* site) {
     nativePanicSite("integer modulo by zero", site);
 }
 
+// MKOD 1.0.5: a checked integer -> enum conversion (`n as Color`) that received
+// a number which is not one of the enum's variant values. Same message as the
+// MSVC backend's mkod::castToEnum.
+void mk_rt_panic_enum(const char* enumName, int64_t value, const char* site) {
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer), "invalid value %lld for enum '%s'",
+                  static_cast<long long>(value), enumName != nullptr ? enumName : "?");
+    nativePanicSite(buffer, site);
+}
+
+// MKOD 1.0.5 stage 4: `unwrap()` / `unwrap_err()` on the wrong variant. The
+// messages match the MSVC backend's mkod::Option / mkod::Result templates.
+void mk_rt_panic_unwrap_none(const char* site) {
+    nativePanicSite("unwrap() on None", site);
+}
+
+void mk_rt_panic_unwrap_err(const char* site) {
+    nativePanicSite("unwrap() on Err", site);
+}
+
+void mk_rt_panic_unwrap_ok(const char* site) {
+    nativePanicSite("unwrap_err() on Ok", site);
+}
+
+// MKOD 1.0.5 stage 5: calling a closure whose code pointer is null. The message
+// matches the MSVC backend's mkod::Fn::operator().
+void mk_rt_panic_null_fn(const char* site) {
+    nativePanicSite("call of a null function value", site);
+}
+
+// MKOD 1.0.5 stage 5: an extern "C" parameter of function type keeps the plain
+// C function-pointer ABI, so only a named function (a closure with no captured
+// environment) can be passed to it. The message matches mkod::rawFn.
+void mk_rt_panic_extern_closure(const char* site) {
+    nativePanicSite(
+        "this function value cannot be passed to an extern \"C\" function; pass a named function",
+        site);
+}
+
 void mk_rt_print_i32(int32_t value) {
     char buffer[32];
     std::size_t length = formatInt(buffer, value);
@@ -315,6 +354,31 @@ void mk_rt_print_line(const char* text) {
 
 void mk_rt_write(const char* text) {
     if (text != nullptr) writeStdout(text, std::strlen(text), false);
+}
+
+// MKOD 1.0.5: print_line(char) - writes the UTF-8 encoding of one code point
+// followed by a newline.
+void mk_rt_print_line_char(int32_t ch) {
+    char buffer[8];
+    std::size_t length = 0;
+    const uint32_t cp = static_cast<uint32_t>(ch);
+    if (cp < 0x80) {
+        buffer[length++] = static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        buffer[length++] = static_cast<char>(0xC0 | (cp >> 6));
+        buffer[length++] = static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        buffer[length++] = static_cast<char>(0xE0 | (cp >> 12));
+        buffer[length++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        buffer[length++] = static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        buffer[length++] = static_cast<char>(0xF0 | (cp >> 18));
+        buffer[length++] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        buffer[length++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        buffer[length++] = static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    writeStdout(buffer, length, false);
+    output().appendChar('\n', true);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,113 @@
+// enum_payload_test.mkod - enums with data and payload patterns
+// (MKOD 1.0.5 stage 3(b)).
+//
+// Expected output ends with enum_payload_ok=true.
+import std.io
+
+enum Shape:
+    Point
+    Circle(f64)
+    Rect(w: f64, h: f64)
+
+enum Event:
+    Quit
+    Text(str)
+    Move(i32, i32)
+
+fn area(s: Shape) -> f64:
+    return match s:
+        case Shape.Point: 0.0
+        case Shape.Circle(r): 3.0 * r * r
+        case Shape.Rect(w, h): w * h
+
+// The enum comes from the matched value: `case Circle(r):`. A payloadless
+// variant has no parentheses, so it keeps the qualified form `Shape.Point`
+// (a bare name in a pattern is always a binding).
+fn describe(s: Shape) -> str:
+    return match s:
+        case Shape.Point: "point"
+        case Circle(_): "circle"
+        case Rect(_, _): "rect"
+
+fn kind(e: Event) -> str:
+    return match e:
+        case Event.Quit: "quit"
+        case Event.Text(t): t
+        case Event.Move(_, dy): "dy={dy}"
+
+// A payload pattern inside a match statement with a default arm.
+fn report(e: Event) -> i32:
+    var out = 0
+    match e:
+        case Event.Text(t):
+            out = t.len()
+        case Event.Move(dx, dy):
+            out = dx + dy
+        default:
+            out = -1
+    return out
+
+// A payload enum as a struct field, in an array and nested in another enum.
+enum Wrap:
+    Empty
+    One(Shape)
+    Pair(Shape, Shape)
+
+struct Drawing:
+    name: str
+    first: Shape
+    shapes: [Shape]
+
+fn unwrap_area(w: Wrap) -> f64:
+    return match w:
+        case Wrap.Empty: -1.0
+        case Wrap.One(s): area(s)
+        case Wrap.Pair(a, b): area(a) + area(b)
+
+fn drawing_area(d: Drawing) -> f64:
+    var total = area(d.first)
+    var i = 0
+    while i < d.shapes.len():
+        total = total + area(d.shapes[i])
+        i = i + 1
+    return total
+
+fn main() -> i32:
+    var ok = true
+    let p = Shape.Point
+    let c = Shape.Circle(2.0)
+    let r = Shape.Rect(3.0, 4.0)
+    ok = ok && area(p) == 0.0
+    ok = ok && area(c) == 12.0
+    ok = ok && area(r) == 12.0
+    ok = ok && describe(p) == "point"
+    ok = ok && describe(c) == "circle"
+    ok = ok && describe(r) == "rect"
+    // Payload values keep value semantics after a copy.
+    var s = Shape.Circle(1.5)
+    let t = s
+    s = Shape.Point
+    ok = ok && area(t) == 6.75
+    // A `str` payload travels through the enum.
+    let e = Event.Text("hello")
+    ok = ok && kind(e) == "hello"
+    ok = ok && kind(Event.Quit) == "quit"
+    ok = ok && kind(Event.Move(1, 7)) == "dy=7"
+    ok = ok && report(Event.Text("abcd")) == 4
+    ok = ok && report(Event.Move(2, 3)) == 5
+    ok = ok && report(Event.Quit) == -1
+    // A payload enum value inside an Option and inside a struct field.
+    let maybe = Some(Shape.Rect(2.0, 5.0))
+    ok = ok && maybe.is_some()
+    if maybe.is_some():
+        ok = ok && area(maybe.unwrap()) == 10.0
+    let d = Drawing{ name = "pic", first = Shape.Circle(2.0), shapes = [Shape.Point, Shape.Rect(2.0, 3.0)] }
+    ok = ok && drawing_area(d) == 18.0
+    ok = ok && unwrap_area(Wrap.Empty) == -1.0
+    ok = ok && unwrap_area(Wrap.One(Shape.Circle(1.0))) == 3.0
+    ok = ok && unwrap_area(Wrap.Pair(Shape.Circle(1.0), Shape.Rect(1.0, 2.0))) == 5.0
+    if ok:
+        io.print_line("enum_payload_ok=true")
+        return 0
+    io.print_line("enum_payload_ok=false")
+    return 1

@@ -24,6 +24,10 @@ const char* typeKindName(TypeKind k) {
         case TypeKind::Null: return "null";
         case TypeKind::Range: return "range";
         case TypeKind::Function: return "fn";
+        case TypeKind::TypeParam: return "type parameter";
+        case TypeKind::Interface: return "interface";
+        case TypeKind::Option: return "Option";
+        case TypeKind::Result: return "Result";
     }
     return "unknown";
 }
@@ -98,6 +102,39 @@ TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret)
     return t;
 }
 
+// MKOD 1.0.5 stage 1: a generic type parameter (`T`). Only a generic declaration
+// sees one; every call site is monomorphized into an ordinary function with
+// concrete types, so a TypeParam never reaches a backend.
+TypePtr makeTypeParamType(const std::string& name) {
+    auto t = primitive(TypeKind::TypeParam);
+    t->name = name;
+    return t;
+}
+
+// MKOD 1.0.5 stage 2: an interface type. A value is a two-word fat value
+// {data pointer, implementation tag} in both backends.
+TypePtr makeInterfaceType(const std::string& name, const std::string& emitName, const void* decl) {
+    auto t = primitive(TypeKind::Interface);
+    t->name = name;
+    t->emitName = emitName;
+    t->decl = decl;
+    return t;
+}
+
+// MKOD 1.0.5 stage 4: `Option<T>` ({has, value}) and `Result<T, E>`
+// ({ok, value, error}). The C++ backend spells them mkod::Option<T> /
+// mkod::Result<T, E>; the native backend builds a heap block of 8-byte slots.
+TypePtr makeOptionType(const TypePtr& inner) {
+    auto t = wrapper(TypeKind::Option, inner);
+    return t;
+}
+
+TypePtr makeResultType(const TypePtr& okType, const TypePtr& errType) {
+    auto t = wrapper(TypeKind::Result, okType);
+    t->elem2 = errType;
+    return t;
+}
+
 bool isIntegerType(const TypePtr& t) { return t && (t->kind == TypeKind::Int || t->kind == TypeKind::Uint); }
 bool isFloatType(const TypePtr& t) { return t && t->kind == TypeKind::Float; }
 bool isNumericType(const TypePtr& t) { return isIntegerType(t) || isFloatType(t); }
@@ -110,6 +147,8 @@ bool isEnumType(const TypePtr& t) { return t && t->kind == TypeKind::Enum; }
 bool isErrorType(const TypePtr& t) { return !t || t->kind == TypeKind::Error; }
 bool isVoidType(const TypePtr& t) { return t && t->kind == TypeKind::Void; }
 bool isFunctionType(const TypePtr& t) { return t && t->kind == TypeKind::Function; }
+bool isOptionType(const TypePtr& t) { return t && t->kind == TypeKind::Option; }
+bool isResultType(const TypePtr& t) { return t && t->kind == TypeKind::Result; }
 bool isUntypedPointer(const TypePtr& t) {
     return t && t->kind == TypeKind::Pointer && !t->elem;
 }
@@ -141,9 +180,18 @@ bool sameType(const TypePtr& a, const TypePtr& b) {
         }
         case TypeKind::Array:
             return a->arraySize == b->arraySize && sameType(a->elem, b->elem);
+        case TypeKind::Option:
+            return sameType(a->elem, b->elem);
+        case TypeKind::Result:
+            return sameType(a->elem, b->elem) && sameType(a->elem2, b->elem2);
         case TypeKind::Struct:
         case TypeKind::Enum:
             if (a->decl && b->decl) return a->decl == b->decl;
+            return a->name == b->name;
+        case TypeKind::Interface:
+            if (a->decl && b->decl) return a->decl == b->decl;
+            return a->name == b->name;
+        case TypeKind::TypeParam:
             return a->name == b->name;
         default:
             return true;
@@ -176,6 +224,11 @@ std::string typeToString(const TypePtr& t) {
             return t->name.empty() ? std::string(typeKindName(t->kind)) : t->name;
         case TypeKind::Null: return "null";
         case TypeKind::Range: return "range " + typeToString(t->elem);
+        case TypeKind::TypeParam: return t->name.empty() ? std::string("T") : t->name;
+        case TypeKind::Interface: return t->name.empty() ? std::string("interface") : t->name;
+        case TypeKind::Option: return "Option<" + typeToString(t->elem) + ">";
+        case TypeKind::Result:
+            return "Result<" + typeToString(t->elem) + ", " + typeToString(t->elem2) + ">";
         case TypeKind::Function: {
             std::string out = "fn(";
             for (size_t i = 0; i < t->fnParams.size(); ++i) {

@@ -1,0 +1,56 @@
+// match_expr_test.mkod - `match` used as an expression (MKOD 1.0.5 stage 3).
+//
+// Expected output ends with match_expr_ok=true.
+import std.io
+
+enum Color:
+    Red = 1
+    Green = 2
+    Blue = 3
+
+fn name_of(code: i32) -> str:
+    return match code:
+        case 1: "one"
+        case 2: "two"
+        case 3..5: "few"
+        default: "many"
+
+fn color_name(c: Color) -> str:
+    return match c:
+        case Color.Red: "red"
+        case Color.Green: "green"
+        case Color.Blue: "blue"
+
+fn bucket(n: i32) -> i32:
+    let doubled = match n:
+        case 0: 0
+        case 1: 2
+        default: n * 2
+    return doubled + 1
+
+fn main() -> i32:
+    var ok = true
+    ok = ok && name_of(1) == "one"
+    ok = ok && name_of(2) == "two"
+    ok = ok && name_of(4) == "few"
+    ok = ok && name_of(9) == "many"
+    ok = ok && color_name(Color.Red) == "red"
+    ok = ok && color_name(Color.Blue) == "blue"
+    ok = ok && bucket(0) == 1
+    ok = ok && bucket(1) == 3
+    ok = ok && bucket(5) == 11
+    // A binding arm sees the matched value.
+    let v = 7
+    let bound = match v:
+        case x: x + 1
+    ok = ok && bound == 8
+    // A match expression nested in a larger expression.
+    let nested = match 2:
+        case 1: 10
+        default: 20
+    ok = ok && nested == 20
+    if ok:
+        io.print_line("match_expr_ok=true")
+        return 0
+    io.print_line("match_expr_ok=false")
+    return 1

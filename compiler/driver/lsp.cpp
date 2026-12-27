@@ -2,6 +2,7 @@
 #include "lsp.hpp"
 
 #include "format.hpp"
+#include "project.hpp"
 #include "../lexer/lexer.hpp"
 #include "../lexer/source_text.hpp"
 #include "../parser/parser.hpp"
@@ -331,6 +332,43 @@ bool parseDocumentBuffer(const Document& doc, Diagnostics& diags, Module& out) {
     return !diags.hasErrors();
 }
 
+// MKOD 1.0.5 stage 6: the ownership / borrow checks (MK3060-MK3062) are opt-in
+// on the command line (`markk --strict`) and in mkod.json (`"strict": true`).
+// The language server reports them when the client asks for them
+// (`initializationOptions.strict` or `settings.markk.strict`) or when the
+// mkod.json of the project that owns the buffer sets it. A buffer outside a
+// project stays on the default (no strict diagnostics).
+bool gStrictRequested = false;
+
+bool projectStrictFor(const std::string& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    const fs::path dir = fs::path(path).parent_path();
+    if (dir.empty()) return false;
+    std::string projectPath;
+    if (!findProjectFile(dir.string(), projectPath)) return false;
+    ProjectConfig project;
+    std::string error;
+    // A broken mkod.json must not break the editor: the build reports MK6009,
+    // the server simply keeps the default (no strict checks).
+    if (!loadProjectConfig(projectPath, project, error)) return false;
+    return project.strict;
+}
+
+// Reads `{"strict": true}` (or `{"markk": {"strict": true}}`) out of an LSP
+// options object: `initializationOptions` or the `settings` of
+// `workspace/didChangeConfiguration`.
+bool readStrictSetting(const Json* options, bool& value) {
+    if (options == nullptr) return false;
+    const Json* flag = options->find("strict");
+    if (flag == nullptr) {
+        if (const Json* markk = options->find("markk")) flag = markk->find("strict");
+    }
+    if (flag == nullptr || flag->type != Json::Type::Bool) return false;
+    value = flag->boolean;
+    return true;
+}
+
 std::vector<Diagnostic> analyzeDocument(const Document& doc, const std::string& stdDir) {
     // MKOD 1.0.2: the full front-end runs on the editor buffer, not on the file
     // on disk, so an unsaved file gets semantic diagnostics (types, imports
@@ -353,6 +391,7 @@ std::vector<Diagnostic> analyzeDocument(const Document& doc, const std::string& 
     if (!loader.loadFromText(doc.text, doc.path, stem, program)) return diags.all();
     SemaOptions options;
     options.requireMain = false;
+    options.strict = gStrictRequested || projectStrictFor(doc.path);
     analyzeProgram(program, diags, options);
     return diags.all();
 }
@@ -462,6 +501,10 @@ std::string completionItemsJson() {
         {"u64", 7, "type"}, {"usize", 7, "type"}, {"bool", 7, "type"}, {"char", 7, "type"},
         {"str", 7, "type"}, {"f32", 7, "type"}, {"f64", 7, "type"}, {"byte", 7, "type"},
         {"ptr", 7, "type"}, {"ref", 7, "type"}, {"len", 2, "built-in"},
+        // MKOD 1.0.5 stage 4: defer, Option<T> and Result<T, E>.
+        {"defer", 14, "keyword"}, {"Option", 7, "type"}, {"Result", 7, "type"},
+        {"Some", 2, "built-in"}, {"None", 2, "built-in"},
+        {"Ok", 2, "built-in"}, {"Err", 2, "built-in"},
         {"std.io", 9, "module"}, {"std.fs", 9, "module"}, {"std.path", 9, "module"},
         {"std.env", 9, "module"}, {"std.args", 9, "module"}, {"std.time", 9, "module"},
         {"std.math", 9, "module"}, {"std.system", 9, "module"}, {"std.process", 9, "module"},
@@ -497,7 +540,7 @@ std::string hoverTextFor(const std::string& word) {
         {"const", "Compile-time constant: `const NAME: T = value`."},
         {"struct", "Value type with fields and methods."},
         {"class", "Value type with fields and methods (same as `struct` in MKOD 1.0)."},
-        {"enum", "Integer-backed enum: `enum Name: i32`."},
+        {"enum", "Enum: `enum Name: i32`, or with data `enum Shape: Point / Circle(f64)` (MKOD 1.0.5)."},
         {"match", "Exhaustive pattern match with `case` / `default`."},
         {"i32", "32-bit signed integer."}, {"i64", "64-bit signed integer."},
         {"u32", "32-bit unsigned integer."}, {"u64", "64-bit unsigned integer."},
@@ -505,6 +548,13 @@ std::string hoverTextFor(const std::string& word) {
         {"bool", "Boolean (`true` / `false`)."}, {"char", "Single byte character."},
         {"ptr", "Opaque pointer / handle (`void*`)."},
         {"len", "Built-in length: `len(array)` / `len(str)`."},
+        {"defer", "Runs a statement when the enclosing block is left (MKOD 1.0.5)."},
+        {"Option", "`Option<T>` is `Some(value)` or `None` (MKOD 1.0.5)."},
+        {"Result", "`Result<T, E>` is `Ok(value)` or `Err(error)` (MKOD 1.0.5)."},
+        {"Some", "Wraps a value into `Option<T>`."},
+        {"None", "The empty `Option<T>`."},
+        {"Ok", "Wraps a success value into `Result<T, E>`."},
+        {"Err", "Wraps an error value into `Result<T, E>`."},
         {"print_line", "std.io: writes a string followed by a newline."},
         {"print", "std.io: prints an i32 followed by a newline."},
         {"std.io", "Standard library: console input/output."},
@@ -844,7 +894,17 @@ std::vector<std::pair<std::string, std::string>> documentSignatures(const Docume
     Module mod = parser.parseModule();
     for (const FuncDeclPtr& fd : mod.funcs) {
         if (!fd) continue;
-        std::string label = fd->name + "(";
+        std::string label = fd->name;
+        // MKOD 1.0.5 stage 1: generic functions show their type parameters.
+        if (!fd->typeParams.empty()) {
+            label += "<";
+            for (size_t i = 0; i < fd->typeParams.size(); ++i) {
+                if (i) label += ", ";
+                label += fd->typeParams[i];
+            }
+            label += ">";
+        }
+        label += "(";
         for (size_t i = 0; i < fd->params.size(); ++i) {
             if (i) label += ", ";
             label += fd->params[i].name + ": " + typeExprText(fd->params[i].type);
@@ -1026,10 +1086,24 @@ int runLanguageServer(const std::string& stdDir, bool verbose) {
         if (verbose) std::cerr << "[markk-lsp] " << method << "\n";
 
         if (method == "initialize") {
+            bool strictValue = false;
+            if (readStrictSetting(params.find("initializationOptions"), strictValue)) {
+                gStrictRequested = strictValue;
+            }
             if (hasId) sendResponse(idRaw, kInitializeResult);
             continue;
         }
         if (method == "initialized") continue;
+        if (method == "workspace/didChangeConfiguration") {
+            // MKOD 1.0.5 stage 6: `settings.markk.strict` switches the
+            // ownership checks (MK3060-MK3062) for every open buffer.
+            bool strictValue = false;
+            if (readStrictSetting(params.find("settings"), strictValue)) {
+                gStrictRequested = strictValue;
+                for (const auto& entry : documents) publishDiagnostics(entry.second, stdDir);
+            }
+            continue;
+        }
         if (method == "shutdown") {
             shutdownRequested = true;
             if (hasId) sendResponse(idRaw, "null");

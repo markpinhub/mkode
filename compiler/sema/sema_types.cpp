@@ -103,6 +103,9 @@ std::vector<std::string> Analyzer::moduleCandidates(const ModuleInfo* m) const {
     for (const auto& e : m->enums) {
         if (!pubOnly || e.second->isPub) out.push_back(e.first);
     }
+    for (const auto& i : m->interfaces) {
+        if (!pubOnly || i.second->isPub) out.push_back(i.first);
+    }
     for (const auto& g : m->globals) {
         if (!pubOnly || g.second->isPub) out.push_back(g.first);
     }
@@ -158,6 +161,35 @@ TypePtr Analyzer::resolveType(const TypeExprPtr& te, const ModuleInfo* m) {
     switch (te->kind) {
         case TypeExprKind::Named: {
             auto nt = std::static_pointer_cast<NamedTypeExpr>(te);
+            if (!nt->typeArgs.empty()) {
+                // MKOD 1.0.5 stage 4: the built-in generic types.
+                const bool isOption = nt->path.size() == 1 && nt->path[0] == "Option";
+                const bool isResult = nt->path.size() == 1 && nt->path[0] == "Result";
+                if (isOption) {
+                    if (nt->typeArgs.size() != 1) {
+                        error(te->loc, "MK3045", "'Option' takes exactly one type argument.",
+                              "Write 'Option<i32>'.");
+                        return makeErrorType();
+                    }
+                    TypePtr inner = resolveType(nt->typeArgs[0], m);
+                    return makeOptionType(inner ? inner : makeErrorType());
+                }
+                if (isResult) {
+                    if (nt->typeArgs.size() != 2) {
+                        error(te->loc, "MK3045", "'Result' takes exactly two type arguments.",
+                              "Write 'Result<i32, str>'.");
+                        return makeErrorType();
+                    }
+                    TypePtr okType = resolveType(nt->typeArgs[0], m);
+                    TypePtr errType = resolveType(nt->typeArgs[1], m);
+                    return makeResultType(okType ? okType : makeErrorType(),
+                                          errType ? errType : makeErrorType());
+                }
+                error(te->loc, "MK3045",
+                      "Type '" + nt->path.back() + "' does not take type arguments.",
+                      "Only 'Option<T>' and 'Result<T, E>' are generic types.");
+                return makeErrorType();
+            }
             return resolveNamedType(nt->path, te->loc, m);
         }
         case TypeExprKind::Pointer: {
@@ -205,9 +237,13 @@ TypePtr Analyzer::resolveNamedType(const std::vector<std::string>& path, const S
     if (path.size() == 1) {
         TypePtr builtin;
         if (isBuiltinTypeName(path[0], builtin)) return builtin;
+        // MKOD 1.0.5 stage 1: a type parameter of the declaration being resolved.
+        auto typeParam = typeParamScope_.find(path[0]);
+        if (typeParam != typeParamScope_.end()) return typeParam->second;
         if (lookupInModule(m, path[0], sym, false)) {
             if (sym.kind == Symbol::Kind::StructType) return sym.structInfo->selfType;
             if (sym.kind == Symbol::Kind::EnumType) return sym.enumInfo->selfType;
+            if (sym.kind == Symbol::Kind::InterfaceType) return sym.interfaceInfo->selfType;
         }
         if (m) {
             for (const ModuleInfo* imp : m->imports) {
@@ -215,6 +251,7 @@ TypePtr Analyzer::resolveNamedType(const std::vector<std::string>& path, const S
                     m->usedImports.insert(imp);  // MK7003
                     if (sym.kind == Symbol::Kind::StructType) return sym.structInfo->selfType;
                     if (sym.kind == Symbol::Kind::EnumType) return sym.enumInfo->selfType;
+                    if (sym.kind == Symbol::Kind::InterfaceType) return sym.interfaceInfo->selfType;
                 }
             }
         }
@@ -238,6 +275,7 @@ TypePtr Analyzer::resolveNamedType(const std::vector<std::string>& path, const S
     if (target && lookupInModule(target, typeName, sym, target != m)) {
         if (sym.kind == Symbol::Kind::StructType) return sym.structInfo->selfType;
         if (sym.kind == Symbol::Kind::EnumType) return sym.enumInfo->selfType;
+        if (sym.kind == Symbol::Kind::InterfaceType) return sym.interfaceInfo->selfType;
     }
     // MKOD 1.0.3: suggest the closest type declared by that module.
     std::vector<std::string> candidates;
@@ -361,14 +399,18 @@ void Analyzer::popScope() {
 }
 
 bool Analyzer::lookupLocal(const std::string& name, Symbol& out) const {
-    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-        auto found = it->find(name);
-        if (found != it->end()) {
+    // MKOD 1.0.5 stage 5: remember which scope the name was found in so that a
+    // lambda body can tell its own locals from the enclosing function's.
+    for (size_t i = scopes_.size(); i > 0; --i) {
+        auto found = scopes_[i - 1].find(name);
+        if (found != scopes_[i - 1].end()) {
             out = found->second;
             found->second.used = true;   // MK7002: suppress the unused-local warning
+            lastScopeIndex_ = static_cast<int>(i) - 1;
             return true;
         }
     }
+    lastScopeIndex_ = -1;
     return false;
 }
 
@@ -391,6 +433,16 @@ bool Analyzer::lookupInModule(const ModuleInfo* m, const std::string& name, Symb
         out.enumInfo = e->second;
         out.type = e->second->selfType;
         out.loc = e->second->loc;
+        return true;
+    }
+    // MKOD 1.0.5 stage 2: interfaces are types too.
+    auto i = m->interfaces.find(name);
+    if (i != m->interfaces.end() && (!pubOnly || i->second->isPub)) {
+        out = Symbol{};
+        out.kind = Symbol::Kind::InterfaceType;
+        out.interfaceInfo = i->second;
+        out.type = i->second->selfType;
+        out.loc = i->second->loc;
         return true;
     }
     auto f = m->funcs.find(name);

@@ -1,4 +1,4 @@
-﻿# verify_wss.ps1 - manual check of `wss://` (TLS) WebSocket support (MKOD 1.0.4
+# verify_wss.ps1 - manual check of `wss://` (TLS) WebSocket support (MKOD 1.0.5
 # section 6.3). UNVERIFIED by the automated tests: it needs a real TLS endpoint
 # and network access, which the test machine does not have.
 #

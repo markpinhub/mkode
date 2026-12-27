@@ -1,0 +1,27 @@
+// print_line_test.mkod - std.io.print_line accepts numbers, bool, char and
+// str, and braces in interpolated strings follow the 1.0.5 rules (MKOD 1.0.5).
+import std.io
+
+fn main() -> i32:
+    var ok = true
+    io.print_line("text")
+    io.print_line()
+    io.print_line(42)
+    io.print_line(9000000000)
+    io.print_line(3.5)
+    io.print_line(true)
+    io.print_line(false)
+    let ch: char = 'A'
+    io.print_line(ch)
+    let x = 7
+    let s = "v={x} a{{3}} b}}"
+    ok = ok && s == "v=7 a{{3}} b}}"
+    let long_sum = 1 +
+        2 +
+        3
+    ok = ok && long_sum == 6
+    if ok:
+        io.print_line("print_line_ok=true")
+        return 0
+    io.print_line("print_line_ok=false")
+    return 1

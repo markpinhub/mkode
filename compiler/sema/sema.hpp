@@ -24,6 +24,8 @@
 
 namespace mkod {
 
+struct ModuleInfo;
+
 // ---------------------------------------------------------------------------
 // Declaration metadata
 // ---------------------------------------------------------------------------
@@ -63,6 +65,10 @@ struct VariantInfo {
     std::string name;
     long long value = 0;
     SourceLoc loc;
+    // MKOD 1.0.5 stage 3(b): payload of a variant with data (`Circle(f64)`).
+    std::vector<TypePtr> payloadTypes;
+    std::vector<std::string> payloadNames;
+    bool hasPayload() const { return !payloadTypes.empty(); }
 };
 
 struct EnumInfo {
@@ -75,8 +81,48 @@ struct EnumInfo {
     TypePtr base;
     std::vector<VariantInfo> variants;
     TypePtr selfType;
+    // MKOD 1.0.5 stage 3(b): true when at least one variant carries data. Such
+    // an enum is a tagged block `{tag, slot...}` instead of a plain integer.
+    bool hasPayload = false;
+    // Number of payload slots of the widest variant (0 for a plain enum).
+    int payloadSlots = 0;
 
     const VariantInfo* findVariant(const std::string& n) const;
+};
+
+// MKOD 1.0.5 stage 2: `interface Shape: fn area() -> f64`.
+struct FuncInfo;
+
+struct InterfaceMethodInfo {
+    std::string name;
+    std::vector<TypePtr> params;   // without `self`
+    TypePtr ret;
+    SourceLoc loc;
+};
+
+struct InterfaceInfo {
+    std::string name;
+    std::string emitName;
+    bool isPub = false;
+    const Module* module = nullptr;
+    const InterfaceDecl* decl = nullptr;
+    SourceLoc loc;
+    std::vector<InterfaceMethodInfo> methods;
+    TypePtr selfType;
+
+    int findMethod(const std::string& n) const;
+};
+
+// `impl Shape for Circle`: binds one struct to one interface. The tag is the
+// runtime identity of the implementation (dynamic dispatch compares it).
+struct ImplInfo {
+    const InterfaceInfo* iface = nullptr;
+    const StructInfo* type = nullptr;
+    const ImplDecl* decl = nullptr;
+    int tag = 0;
+    std::vector<const FuncInfo*> methods;   // parallel to iface->methods
+
+    const FuncInfo* method(const std::string& n) const;
 };
 
 struct ParamInfo {
@@ -86,6 +132,15 @@ struct ParamInfo {
     SourceLoc loc;
 };
 
+// MKOD 1.0.5 stage 5: one value captured by a lambda. Captures are stored in
+// the closure environment in declaration order; `name` is the identifier the
+// enclosing function knows the variable by (the native backend and the MSVC
+// backend both resolve it in the enclosing scope when the closure is built).
+struct CaptureInfo {
+    std::string name;
+    TypePtr type;
+};
+
 struct FuncInfo {
     std::string name;
     std::string emitName;      // mangled C++ function name
@@ -93,8 +148,19 @@ struct FuncInfo {
     bool variadic = false;
     bool isPub = false;
     bool isMethod = false;
+    // MKOD 1.0.5 stage 1: a generic declaration is a template - it is never
+    // emitted itself; every call site gets a monomorphized instance (a cloned
+    // FuncDecl with `isGeneric == false` and concrete types).
+    bool isGeneric = false;
+    // For an instance: type parameter name -> concrete type.
+    std::unordered_map<std::string, TypePtr> typeSubst;
+    // MKOD 1.0.5 stage 5: a lambda is an anonymous function with an environment.
+    // Its captures are captured by value into a heap block, so the closure keeps
+    // working after the enclosing function returned.
+    bool isLambda = false;
     const StructInfo* owner = nullptr;
     const Module* module = nullptr;
+    const ModuleInfo* ownerModule = nullptr;   // MKOD 1.0.5: overload lookup
     const FuncDecl* decl = nullptr;
     SourceLoc loc;
     TypePtr ret;               // never null; void for procedures
@@ -124,8 +190,14 @@ struct ModuleInfo {
     std::string name;               // "std.io"
     std::string prefix;             // "mkod_std_io"
     std::unordered_map<std::string, const FuncInfo*> funcs;
+    // MKOD 1.0.5: overloads - functions declared more than once in a module
+    // with different parameter types. `funcs` keeps the first declaration so
+    // that plain name lookups (candidates, LSP) keep working; a call resolves
+    // the best match from this group.
+    std::unordered_map<std::string, std::vector<const FuncInfo*>> overloads;
     std::unordered_map<std::string, const StructInfo*> structs;
     std::unordered_map<std::string, const EnumInfo*> enums;
+    std::unordered_map<std::string, const InterfaceInfo*> interfaces;   // MKOD 1.0.5 stage 2
     std::unordered_map<std::string, const GlobalInfo*> globals;
     std::vector<const ModuleInfo*> imports;
     std::vector<SourceLoc> importLocs;   // parallel to imports (MK7003)
@@ -142,10 +214,13 @@ struct ModuleInfo {
 // Backend annotations
 // ---------------------------------------------------------------------------
 struct CallTarget {
-    enum class Kind { Error, Function, Method, Extern, Range, Array, New, Indirect } kind = Kind::Error;
+    enum class Kind { Error, Function, Method, Extern, Range, Array, New, Indirect,
+                      InterfaceMethod } kind = Kind::Error;
     const FuncInfo* func = nullptr;
     const StructInfo* structType = nullptr;   // `new T`, method owner
     bool onPointer = false;                   // receiver is `ptr T`
+    const InterfaceInfo* iface = nullptr;     // MKOD 1.0.5 stage 2: interface method call
+    int slot = 0;                             // method index in the interface
 };
 
 struct MemberRef {
@@ -156,7 +231,8 @@ struct MemberRef {
 };
 
 // Implicit conversions the backend must materialise.
-enum class ConvKind { None = 0, CStr = 1, Data = 2, Str = 3, VoidPtr = 4, BytePtr = 5 };
+enum class ConvKind { None = 0, CStr = 1, Data = 2, Str = 3, VoidPtr = 4, BytePtr = 5,
+                      Interface = 6 };   // MKOD 1.0.5 stage 2: struct -> interface boxing
 
 // A call of one of the built-in `[T]` / `str` methods (MKOD 1.0 has no
 // generics, so collections and strings expose their API as language builtins).
@@ -167,6 +243,9 @@ struct BuiltinCall {
 
 struct SemaOptions {
     bool requireMain = false;   // build/run need an entry point, `check` does not
+    // MKOD 1.0.5 stage 6: `--strict` adds the ownership / borrow checks
+    // (MK3060-MK3062, see sema_ownership.cpp). The language stays the same.
+    bool strict = false;
 };
 
 // Owns the declaration metadata referenced by the pointers inside SemaResult.
@@ -178,6 +257,14 @@ struct SemaArena {
     std::deque<FuncInfo> funcs;
     std::deque<GlobalInfo> globals;
     std::deque<ModuleInfo> modules;
+    std::deque<InterfaceInfo> interfaces;   // MKOD 1.0.5 stage 2
+    std::deque<ImplInfo> impls;
+};
+
+// MKOD 1.0.5 stage 3(b): a payload-enum constructor, `Shape.Circle(2.0)`.
+struct EnumCtorInfo {
+    const EnumInfo* info = nullptr;
+    int variant = 0;
 };
 
 struct SemaResult {
@@ -199,12 +286,61 @@ struct SemaResult {
     std::unordered_map<const MatchStmt*, bool> matchExhaustive;
     std::unordered_map<const Param*, TypePtr> paramTypes;
     std::unordered_map<const IdentExpr*, std::string> identNames;  // globals use mangled names
+    // MKOD 1.0.5: every function declaration maps to its FuncInfo, so an
+    // overloaded name (several declarations of one name in a module) still
+    // resolves to the right overload in the backends.
+    std::unordered_map<const FuncDecl*, const FuncInfo*> funcByDecl;
     std::unordered_map<const Expr*, const FuncInfo*> funcValues;   // function used as a value
     std::unordered_map<const CallExpr*, BuiltinCall> builtinCalls; // xs.push(v), s.split(",")
+    // MKOD 1.0.5 stage 4: `Some(x)` / `None` / `Ok(x)` / `Err(e)` built-in
+    // constructors (a `None` is an identifier, the others are calls).
+    std::unordered_map<const Expr*, std::string> builtinCtors;
+    // MKOD 1.0.5 stage 3(b): `Shape.Circle(2.0)` / `Shape.Point` - the key is
+    // the call expression or, for a variant without data, the member expression.
+    std::unordered_map<const Expr*, EnumCtorInfo> enumCtors;
     std::unordered_map<const CallExpr*, TypePtr> indirectCalls;    // cb(1, 2)
+
+    // MKOD 1.0.5 stage 5: lambdas. Every lambda expression owns one FuncInfo
+    // (compiled like a function with a hidden environment parameter), its
+    // capture list, and the index each captured identifier reads.
+    std::unordered_map<const LambdaExpr*, const FuncInfo*> lambdaFuncs;
+    std::unordered_map<const FuncInfo*, std::vector<CaptureInfo>> lambdaCaptures;
+    std::unordered_map<const Expr*, int> captureIndex;   // ident / self -> env slot
+    std::vector<const FuncInfo*> lambdaOrder;            // lambdas in creation order
+    std::vector<FuncDeclPtr> lambdaDecls;                // keeps FuncInfo::decl alive
 
     std::vector<std::string> includes;
     std::vector<std::string> libraries;
+
+    // MKOD 1.0.5 stage 2: interfaces and their implementations.
+    std::vector<const InterfaceInfo*> interfaces;
+    std::vector<const ImplInfo*> impls;
+
+    // Implementation tag for (interface, struct), or 0 when the struct does
+    // not implement the interface.
+    int implTagOf(const InterfaceInfo* iface, const StructInfo* type) const {
+        if (!iface || !type) return 0;
+        for (const ImplInfo* impl : impls) {
+            if (impl->iface == iface && impl->type == type) return impl->tag;
+        }
+        return 0;
+    }
+    // The runtime tag of a struct type (0 when it implements nothing).
+    int tagOf(const StructInfo* type) const {
+        if (!type) return 0;
+        for (const ImplInfo* impl : impls) {
+            if (impl->type == type) return impl->tag;
+        }
+        return 0;
+    }
+    // Implementations of one interface in declaration order.
+    std::vector<const ImplInfo*> implsOf(const InterfaceInfo* iface) const {
+        std::vector<const ImplInfo*> out;
+        for (const ImplInfo* impl : impls) {
+            if (impl->iface == iface) out.push_back(impl);
+        }
+        return out;
+    }
 
     TypePtr typeOf(const Expr* e) const {
         auto it = exprTypes.find(e);

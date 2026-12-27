@@ -1,0 +1,98 @@
+// ptr_index_test.mkod - `p[i]` on a `ptr T` parameter when the argument is an
+// array variable: the array decays to the pointer to its first element and the
+// callee indexes it. MKOD 1.0.5: the native backend scaled the base pointer by
+// the element size instead of the index, which turned the address into garbage
+// and crashed with an access violation on `p[i]`.
+import std.io
+
+struct Point:
+    x: i32
+    y: i32
+
+fn sum_i32(xs: ptr i32, n: i32) -> i32:
+    var total = 0
+    var i = 0
+    while i < n:
+        total = total + xs[i]
+        i = i + 1
+    return total
+
+fn scale_i32(xs: ptr i32, n: i32, k: i32):
+    var i = 0
+    while i < n:
+        xs[i] = xs[i] * k
+        i = i + 1
+
+// The same through a `for .. in` range loop, reading the last element first.
+fn last_i32(xs: ptr i32, n: i32) -> i32:
+    var last = 0
+    for i in 0..n:
+        if i == n:
+            last = xs[i]
+    return last
+
+fn sum_f64(xs: ptr f64, n: i32) -> f64:
+    var total = 0.0
+    var i = 0
+    while i < n:
+        total = total + xs[i]
+        i = i + 1
+    return total
+
+fn sum_i64(xs: ptr i64, n: i32) -> i64:
+    var total: i64 = 0
+    var i = 0
+    while i < n:
+        total = total + xs[i]
+        i = i + 1
+    return total
+
+fn sum_point(p: ptr Point) -> i32:
+    if p == null:
+        return 0
+    return p.x + p.y
+
+fn main() -> i32:
+    var ok = true
+
+    // a `let` array passed to a `ptr i32` parameter
+    let xs = [1, 2, 3, 4]
+    ok = ok && sum_i32(xs, 4) == 10
+    ok = ok && last_i32(xs, 3) == 4
+
+    // writing through the pointer is visible in the caller's array
+    scale_i32(xs, 4, 2)
+    ok = ok && sum_i32(xs, 4) == 20
+    ok = ok && xs[0] == 2 && xs[1] == 4 && xs[2] == 6 && xs[3] == 8
+
+    // the same array through a local pointer binding
+    let p: ptr i32 = xs
+    ok = ok && p[1] == 4
+    p[1] = 40
+    ok = ok && xs[1] == 40
+    xs[1] = 4
+
+    // a `var` array filled at runtime
+    var ys: [i32]
+    ys.push(5)
+    ys.push(6)
+    ys.push(7)
+    ok = ok && sum_i32(ys, 3) == 18
+    scale_i32(ys, 3, 3)
+    ok = ok && ys[0] == 15 && ys[2] == 21
+
+    // f64 and i64 elements (8-byte stride)
+    let fs = [1.5, 2.5, 3.0]
+    ok = ok && sum_f64(fs, 3) == 7.0
+    let big = [10000000000, 20000000000, 30000000000]
+    ok = ok && sum_i64(big, 3) == 60000000000
+
+    // a struct pointer still reaches the field block (`&local`)
+    let pt = Point{x = 2, y = 3}
+    ok = ok && sum_point(&pt) == 5
+
+    if ok:
+        io.print_line("ptr_index_ok=true")
+        return 0
+    io.print_line("ptr_index_ok=false")
+    return 1

@@ -1,5 +1,6 @@
 // Code generation unit tests (MarkK 1.0)
 #include "test_common.hpp"
+#include "../compiler/modules/module_graph.hpp"
 
 using namespace mkod;
 
@@ -170,4 +171,66 @@ MKOD_TEST(Codegen, EmitsGlobalsAndConstants) {
     CHECK_CONTAINS(fixture.cpp, "const mkod::f64 mkod_test_PI = 3.14159");
     CHECK_CONTAINS(fixture.cpp, "mkod::i32 mkod_test_counter = 0;");
     CHECK_CONTAINS(fixture.cpp, "mkod_test_counter += 1;");
+}
+// MKOD 1.0.5 stage 7: separate compilation. `generateCppUnit` emits the shared
+// declarations plus the definitions of one module only, so every module can be
+// compiled to its own object file; the entry point and the interface
+// dispatchers belong to the root module's unit.
+MKOD_TEST(Codegen, EmitsPerModuleUnits) {
+    CodegenFixture fixture;
+    CHECK(fixture.generate(
+        "struct Counter:\n"
+        "    value: i32\n"
+        "\n"
+        "    pub fn bump(self, by: i32) -> i32:\n"
+        "        self.value += by\n"
+        "        return self.value\n"
+        "\n"
+        "fn main() -> i32:\n"
+        "    var c = Counter{value = 1}\n"
+        "    return c.bump(2)\n"));
+    CodegenOptions options;
+    options.sourceName = "test.mkod";
+    const std::string rootName = fixture.sema.rootModule->mod->name;
+    CodegenResult rootUnit = generateCppUnit(fixture.program, fixture.sema, options, rootName);
+    CHECK_CONTAINS(rootUnit.cpp, "Translation unit of module");
+    CHECK_CONTAINS(rootUnit.cpp, "mkod_test_Counter::bump(mkod::i32 by) {");
+    CHECK_CONTAINS(rootUnit.cpp, "int main(int argc, char** argv) {");
+    CHECK_CONTAINS(rootUnit.cpp, "mkod_test_main()");
+
+    // A unit of another module carries the shared declarations and prototypes,
+    // but none of the root module definitions and no entry point.
+    CodegenResult otherUnit = generateCppUnit(fixture.program, fixture.sema, options, "other.module");
+    CHECK_CONTAINS(otherUnit.cpp, "struct mkod_test_Counter;");
+    CHECK_CONTAINS(otherUnit.cpp, "mkod::i32 bump(mkod::i32 by);");
+    CHECK(otherUnit.cpp.find("mkod_test_Counter::bump") == std::string::npos);
+    CHECK(otherUnit.cpp.find("int main(") == std::string::npos);
+    CHECK(otherUnit.cpp.find("mkod_test_main() {") == std::string::npos);
+}
+
+// MKOD 1.0.5 stage 7: the fingerprint of a module covers its own source and the
+// dependency closure, and the context (compiler version, backend, flags) is part
+// of every fingerprint.
+MKOD_TEST(Codegen, ModuleGraphFingerprints)
+{
+    Diagnostics diags;
+    Module mod = mkodtest::parseSource(
+        "fn main() -> i32:\n"
+        "    return 0\n", diags);
+    Program program = mkodtest::programFrom(std::move(mod));
+    SemaOptions semaOptions;
+    semaOptions.requireMain = true;
+    SemaResult sema = analyzeProgram(program, diags, semaOptions);
+    CHECK(sema.ok);
+
+    ModuleGraph first = buildModuleGraph(program, "mkod1.0.5|release");
+    CHECK_EQ(static_cast<int>(first.nodes.size()), 1);
+    CHECK(!first.nodes[0].fingerprint.empty());
+    CHECK(first.find(first.nodes[0].name) != nullptr);
+    ModuleGraph again = buildModuleGraph(program, "mkod1.0.5|release");
+    CHECK_STR_EQ(again.programKey, first.programKey);
+    CHECK_STR_EQ(again.nodes[0].fingerprint, first.nodes[0].fingerprint);
+    ModuleGraph debugBuild = buildModuleGraph(program, "mkod1.0.5|debug");
+    CHECK(debugBuild.nodes[0].fingerprint != first.nodes[0].fingerprint);
+    CHECK(debugBuild.programKey != first.programKey);
 }

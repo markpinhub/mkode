@@ -1,8 +1,8 @@
-// MKOD 1.0.4 console installer.
+// MKOD 1.0.5 console installer.
 //
-// Installs a ready-to-use MKOD 1.0.4 tree (markk.exe, mkod.cmd / markk.cmd, std\,
+// Installs a ready-to-use MKOD 1.0.5 tree (markk.exe, mkod.cmd / markk.cmd, std\,
 // runtime\, mkod_rt.dll, examples\, README.md, LICENSE) into
-// %LOCALAPPDATA%\mkod\1.0.4 by default, can append that folder to the per-user
+// %LOCALAPPDATA%\mkod\1.0.5 by default, can append that folder to the per-user
 // PATH (HKCU\Environment) so "mkod" works from cmd.exe / PowerShell, and can
 // remove everything again.
 //
@@ -31,9 +31,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr wchar_t kAppName[] = L"MKOD 1.0.4 Setup";
-constexpr wchar_t kInstallerVersion[] = L"1.0.4";
-constexpr wchar_t kVersion[] = L"1.0.4";
+constexpr wchar_t kInstallerVersion[] = L"1.0.5";
+constexpr wchar_t kVersion[] = L"1.0.5";
+// The banner, the help text and the confirmation prompts are built from
+// kVersion, so a version bump cannot leave a stale "MKOD <old> Setup" behind.
+const std::wstring kAppName = std::wstring(L"MKOD ") + kVersion + L" Setup";
 constexpr int kPayloadResourceId = 1;
 
 HANDLE g_stdout = INVALID_HANDLE_VALUE;
@@ -151,12 +153,12 @@ struct Options {
 };
 
 void printUsage() {
-    outLine(L"MKOD 1.0.4 Setup - console installer for the MKOD 1.0.4 toolchain");
+    outLine(kAppName + L" - console installer for the MKOD " + kVersion + L" toolchain");
     outLine();
-    outLine(L"Usage: MKOD-1.0.4-Setup.exe [options]");
+    outLine(L"Usage: MKOD-" + std::wstring(kVersion) + L"-Setup.exe [options]");
     outLine();
     outLine(L"Options:");
-    outLine(L"  --dir <path>     Version folder (default: <root>\\1.0.4)");
+    outLine(L"  --dir <path>     Version folder (default: <root>\\" + std::wstring(kVersion) + L")");
     outLine(L"  --root <path>    Installation root holding versions, bin\\ and config.json");
     outLine(L"                   (default: MKOD_HOME, otherwise %LOCALAPPDATA%\\mkod)");
     outLine(L"  --yes, -y        Unattended: install and add <root>\\bin to PATH");
@@ -227,7 +229,7 @@ bool parseArguments(int argc, wchar_t** argv, Options& options) {
             options.rootDir = arg.substr(7);
         } else {
             errLine(L"error: unknown option '" + arg + L"'");
-            errLine(L"run MKOD-1.0.4-Setup.exe --help for usage");
+            errLine(L"run MKOD-" + std::wstring(kVersion) + L"-Setup.exe --help for usage");
             return false;
         }
     }
@@ -1079,7 +1081,7 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (options.version) {
-        outLine(std::wstring(kAppName) + L" " + kInstallerVersion);
+        outLine(kAppName + L" " + kInstallerVersion);
         return 0;
     }
 
@@ -1224,7 +1226,7 @@ int wmain(int argc, wchar_t** argv) {
     bool addPath = options.addPath || options.assumeYes;
     if (options.noPath) addPath = false;
     if (!options.assumeYes) {
-        if (!promptYesNo(L"Install MKOD 1.0.4 here?", true)) {
+        if (!promptYesNo(L"Install MKOD " + std::wstring(kVersion) + L" here?", true)) {
             outLine(L"Installation cancelled.");
             return 1;
         }
@@ -1251,12 +1253,12 @@ int wmain(int argc, wchar_t** argv) {
 
     if (!installDispatcher(target, root)) return 1;
     outLine(L"  dispatcher installed in " + root + L"\\bin (mkod.exe, markk.exe)");
-    applyDefaultVersion(root, "1.0.4", options.setDefault);
+    applyDefaultVersion(root, toUtf8(kVersion), options.setDefault);
 
     bool pathAdded = false;
     if (addPath) {
-        // Migrate away from direct version folders: <root>\1.0, <root>\1.0.4 ...
-        // are replaced by <root>\bin.
+        // Migrate away from direct version folders: <root>\<old-version> is
+        // replaced by <root>\bin.
         bool migrated = false;
         if (!removeVersionPathsFromUserPath(root, migrated)) return 1;
         const std::wstring binDir = root + L"\\bin";
@@ -1320,7 +1322,7 @@ int wmain(int argc, wchar_t** argv) {
         firstLineOf(ansiToWide(captureCommand(L"\"" + probe + L"\" --version")));
 
     outLine();
-    outLine(L"MKOD 1.0.4 installed successfully.");
+    outLine(L"MKOD " + std::wstring(kVersion) + L" installed successfully.");
     if (!versionLine.empty()) outLine(L"  " + versionLine);
     outLine();
     if (addPath) {

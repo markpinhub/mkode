@@ -8,12 +8,15 @@ add_library(mkod_compiler STATIC
     lexer/lexer.cpp
     parser/parser.cpp
     modules/module_loader.cpp
+    modules/module_graph.cpp
     sema/types.cpp
     sema/sema.cpp
     sema/sema_types.cpp
     sema/sema_check.cpp
     sema/sema_expr.cpp
+sema/sema_generics.cpp
     sema/sema_builtins.cpp
+    sema/sema_ownership.cpp
     codegen/codegen.cpp
     backend/toolchain.cpp
     backend/native.cpp

@@ -3,10 +3,25 @@
 
 #include "../lexer/lexer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <unordered_set>
 
 namespace mkod {
+
+// MKOD 1.0.5: turns the `{{` / `}}` sentinels the lexer produced back into
+// literal braces.
+std::string unbraceText(const std::string& s) {
+    if (s.find('\x01') == std::string::npos && s.find('\x02') == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\x01') out.push_back('{');
+        else if (c == '\x02') out.push_back('}');
+        else out.push_back(c);
+    }
+    return out;
+}
 
 Parser::Parser(std::vector<Token> tokens, std::string moduleName, Diagnostics& diags)
     : toks_(std::move(tokens)), moduleName_(std::move(moduleName)), diags_(diags) {}
@@ -20,6 +35,26 @@ const Token& Parser::peek(int n) const {
 bool Parser::at(Tok t) const { return cur().type == t; }
 bool Parser::checkDotDot() const {
     return cur().type == Tok::Dot && (cur().text == ".." || cur().text == "..=");
+}
+// MKOD 1.0.5 stage 8: `await` is only the operator when a value starts right
+// after it; anything else keeps it an ordinary identifier.
+bool Parser::startsAwaitOperand(Tok type) {
+    switch (type) {
+        case Tok::Ident:
+        case Tok::IntLit:
+        case Tok::FloatLit:
+        case Tok::StringLit:
+        case Tok::CharLit:
+        case Tok::KwTrue:
+        case Tok::KwFalse:
+        case Tok::KwNull:
+        case Tok::KwSelf:
+        case Tok::KwNew:
+        case Tok::LParen:
+            return true;
+        default:
+            return false;
+    }
 }
 const Token& Parser::advance() {
     const Token& t = toks_[pos_];
@@ -87,6 +122,17 @@ bool Parser::parseTopLevel() {
     const Token& t = cur();
     bool isPub = false;
     if (at(Tok::KwPub)) { isPub = true; advance(); }
+    // MKOD 1.0.5 stage 8: `async fn name(...)`. `async` stays a contextual word:
+    // it is only a modifier when `fn` follows it.
+    if (at(Tok::Ident) && cur().text == "async" && peek(1).type == Tok::KwFn) {
+        advance();
+        parseFnTopLevel();
+        if (!mod_->funcs.empty()) {
+            mod_->funcs.back()->isPub = isPub;
+            mod_->funcs.back()->isAsync = true;
+        }
+        return true;
+    }
     switch (cur().type) {
         case Tok::KwImport: parseImport(); return true;
         case Tok::KwExtern: parseExtern(); return true;
@@ -112,12 +158,16 @@ bool Parser::parseTopLevel() {
         case Tok::KwConst: parseGlobal(true, false, isPub); expectNewline(); return true;
         case Tok::KwVar: parseGlobal(false, true, isPub); expectNewline(); return true;
         case Tok::KwLet: parseGlobal(false, false, isPub); expectNewline(); return true;
-        case Tok::KwInterface:
-            error(cur(), "MK2011", "Interfaces are not part of MKOD 1.0 (planned for a future version).");
-            return false;
-        case Tok::KwImpl:
-            error(cur(), "MK2011", "'impl' blocks are not part of MKOD 1.0.");
-            return false;
+        case Tok::KwInterface: {
+            auto id = parseInterface();
+            if (id) id->isPub = isPub;
+            return true;
+        }
+        case Tok::KwImpl: {
+            auto im = parseImpl();
+            if (im) im->isPub = isPub;
+            return true;
+        }
         default:
             error(t, "MK2003",
                   std::string("Unexpected token '") +
@@ -240,6 +290,33 @@ FuncDeclPtr Parser::parseFn(bool isMethod) {
         return nullptr;
     }
     fn->name = advance().text;
+    // MKOD 1.0.5 stage 1: `fn name<T, U>(...)` - generic type parameters.
+    if (at(Tok::Lt)) {
+        advance();  // '<'
+        while (true) {
+            if (!at(Tok::Ident)) {
+                error(cur(), "MK2012", "Expected a type parameter name after '<'.");
+                skipToStatementEnd();
+                return nullptr;
+            }
+            const std::string param = advance().text;
+            if (std::find(fn->typeParams.begin(), fn->typeParams.end(), param) !=
+                fn->typeParams.end()) {
+                error(cur(), "MK3014",
+                      "Type parameter '" + param + "' is declared more than once in '" +
+                          fn->name + "'.",
+                      "Give every type parameter its own name.");
+            } else {
+                fn->typeParams.push_back(param);
+            }
+            if (accept(Tok::Comma)) continue;
+            break;
+        }
+        if (!expect(Tok::Gt, "'>' after the type parameter list")) {
+            skipToStatementEnd();
+            return nullptr;
+        }
+    }
     if (!expect(Tok::LParen, "'('")) { skipToStatementEnd(); return nullptr; }
     if (!at(Tok::RParen)) {
         while (true) {
@@ -287,6 +364,100 @@ FuncDeclPtr Parser::parseFn(bool isMethod) {
     return nullptr;
 }
 
+// MKOD 1.0.5 stage 2: `interface Shape:` followed by indented method declarations.
+InterfaceDeclPtr Parser::parseInterface() {
+    const Token& kw = cur();
+    advance();  // interface
+    auto id = std::make_shared<InterfaceDecl>();
+    id->loc = SourceLoc{kw.file, kw.line, kw.column};
+    if (!at(Tok::Ident)) {
+        error(cur(), "MK2015", "Expected interface name after 'interface'.");
+        skipToStatementEnd();
+        return nullptr;
+    }
+    id->name = advance().text;
+    if (!expect(Tok::Colon, "':' after interface name")) { skipToStatementEnd(); return nullptr; }
+    if (!expectNewline()) return id;
+    if (at(Tok::Newline)) collectNewlines();
+    if (!expect(Tok::Indent, "an indented interface body")) return id;
+    while (!at(Tok::Dedent) && !at(Tok::End)) {
+        if (at(Tok::Newline)) { advance(); continue; }
+        if (!at(Tok::KwFn)) {
+            error(cur(), "MK2013", "Expected a method declaration in interface '" + id->name + "'.");
+            skipToStatementEnd();
+            continue;
+        }
+        auto m = parseFn(true);
+        if (!m) continue;
+        if (m->body != nullptr) {
+            error(cur(), "MK2013",
+                  "An interface method has no body; write the body in an 'impl' block.");
+        }
+        id->methods.push_back(std::move(m));
+    }
+    expect(Tok::Dedent, "end of interface body");
+    mod_->interfaces.push_back(id);
+    return id;
+}
+
+// MKOD 1.0.5 stage 2: `impl Shape for Circle:` followed by method definitions.
+ImplDeclPtr Parser::parseImpl() {
+    const Token& kw = cur();
+    advance();  // impl
+    auto im = std::make_shared<ImplDecl>();
+    im->loc = SourceLoc{kw.file, kw.line, kw.column};
+    if (!at(Tok::Ident)) {
+        error(cur(), "MK2015", "Expected an interface name after 'impl'.");
+        skipToStatementEnd();
+        return nullptr;
+    }
+    im->interfaceName = advance().text;
+    if (!at(Tok::KwFor)) {
+        error(cur(), "MK2013", "Expected 'for' after the interface name in an 'impl' block.");
+        skipToStatementEnd();
+        return nullptr;
+    }
+    advance();  // for
+    if (!at(Tok::Ident)) {
+        error(cur(), "MK2015", "Expected a type name after 'impl <Interface> for'.");
+        skipToStatementEnd();
+        return nullptr;
+    }
+    im->typeName = advance().text;
+    if (!expect(Tok::Colon, "':' after 'impl <Interface> for <Type>'")) {
+        skipToStatementEnd();
+        return nullptr;
+    }
+    if (!expectNewline()) return im;
+    if (at(Tok::Newline)) collectNewlines();
+    if (!expect(Tok::Indent, "an indented impl body")) return im;
+    while (!at(Tok::Dedent) && !at(Tok::End)) {
+        if (at(Tok::Newline)) { advance(); continue; }
+        // MKOD 1.0.5 stage 8: `async fn` in an `impl` block.
+        bool implAsync = false;
+        if (at(Tok::Ident) && cur().text == "async" && peek(1).type == Tok::KwFn) {
+            implAsync = true;
+            advance();
+        }
+        if (!at(Tok::KwFn)) {
+            error(cur(), "MK2013",
+                  "Expected a method definition in 'impl " + im->interfaceName + " for " +
+                      im->typeName + "'.");
+            skipToStatementEnd();
+            continue;
+        }
+        auto m = parseFn(true);
+        if (m) {
+            m->ownerType = im->typeName;
+            m->isAsync = implAsync;
+            im->methods.push_back(std::move(m));
+        }
+    }
+    expect(Tok::Dedent, "end of impl body");
+    mod_->impls.push_back(im);
+    return im;
+}
+
 StructDeclPtr Parser::parseStruct(bool isClass) {
     const Token& kw = cur();
     advance();  // struct / class
@@ -305,9 +476,20 @@ StructDeclPtr Parser::parseStruct(bool isClass) {
         if (!expect(Tok::Indent, "an indented type body")) return sd;
         while (!at(Tok::Dedent) && !at(Tok::End)) {
             bool pub = accept(Tok::KwPub);
+            // MKOD 1.0.5 stage 8: `async fn` inside a type body.
+            bool methodAsync = false;
+            if (at(Tok::Ident) && cur().text == "async" && peek(1).type == Tok::KwFn) {
+                methodAsync = true;
+                advance();
+            }
             if (at(Tok::KwFn)) {
                 auto m = parseFn(true);
-                if (m) { m->ownerType = sd->name; m->isPub = pub; sd->methods.push_back(std::move(m)); }
+                if (m) {
+                    m->ownerType = sd->name;
+                    m->isPub = pub;
+                    m->isAsync = methodAsync;
+                    sd->methods.push_back(std::move(m));
+                }
                 continue;
             }
             if (at(Tok::Ident)) {
@@ -352,6 +534,27 @@ EnumDeclPtr Parser::parseEnum() {
             if (at(Tok::Ident)) {
                 EnumVariantDecl v;
                 v.name = advance().text;
+                // MKOD 1.0.5 stage 3(b): `Circle(f64)`, `Rect(w: f64, h: f64)`.
+                if (accept(Tok::LParen)) {
+                    if (!at(Tok::RParen)) {
+                        while (true) {
+                            std::string fieldName;
+                            if (at(Tok::Ident) && peek(1).type == Tok::Colon) {
+                                fieldName = advance().text;
+                                advance();  // ':'
+                            }
+                            TypeExprPtr pt = parseType();
+                            v.payload.push_back(pt);
+                            v.payloadNames.push_back(fieldName);
+                            if (!accept(Tok::Comma)) break;
+                        }
+                    }
+                    if (!expect(Tok::RParen, "')' after the payload of a variant")) {
+                        skipToStatementEnd();
+                        ed->variants.push_back(std::move(v));
+                        continue;
+                    }
+                }
                 if (accept(Tok::Assign)) v.value = parseExpression();
                 ed->variants.push_back(std::move(v));
                 expectNewline();
@@ -445,6 +648,33 @@ TypeExprPtr Parser::parseType() {
         expect(Tok::RBracket, "']' in array type");
         return a;
     }
+    // MKOD 1.0.5 stage 4: the built-in generic types `Option<T>` and
+    // `Result<T, E>`. Only those two names take type arguments today.
+    if (at(Tok::Ident) && (cur().text == "Option" || cur().text == "Result") &&
+        peek(1).type == Tok::Lt) {
+        const Token& t = cur();
+        auto n = std::make_shared<NamedTypeExpr>();
+        n->loc = SourceLoc{t.file, t.line, t.column};
+        n->path.push_back(t.text);
+        advance();  // Option / Result
+        advance();  // '<'
+        while (true) {
+            n->typeArgs.push_back(parseType());
+            if (accept(Tok::Comma)) continue;
+            break;
+        }
+        if (at(Tok::Gt)) {
+            advance();
+        } else if (at(Tok::Shr)) {
+            // `Option<Option<i32>>` lexes the closing '>>' as one token: consume
+            // one '>' and leave the other one as the current token.
+            toks_[pos_].type = Tok::Gt;
+            toks_[pos_].text = ">";
+        } else {
+            error(cur(), "MK2023", "Expected '>' to close the type arguments.");
+        }
+        return n;
+    }
     auto n = std::make_shared<NamedTypeExpr>();
     n->loc = SourceLoc{cur().file, cur().line, cur().column};
     if (at(Tok::KwVoid)) { advance(); n->path.push_back("void"); return n; }
@@ -480,6 +710,27 @@ BlockPtr Parser::parseBlock() {
 
 StmtPtr Parser::parseStatement() {
     const Token& t = cur();
+    // MKOD 1.0.5 stage 4: `defer` is contextual - only at the start of a
+    // statement and only when it is not itself being used as a value
+    // (`defer = 1`, `defer.x`, `defer(1)`, `defer[0]` stay ordinary code).
+    if (t.type == Tok::Ident && t.text == "defer") {
+        const Tok next = peek(1).type;
+        const bool usedAsValue = next == Tok::Assign || next == Tok::Dot || next == Tok::LParen ||
+                                 next == Tok::LBracket || next == Tok::PlusEq ||
+                                 next == Tok::MinusEq || next == Tok::StarEq ||
+                                 next == Tok::SlashEq || next == Tok::PercentEq ||
+                                 next == Tok::AmpEq || next == Tok::PipeEq ||
+                                 next == Tok::CaretEq || next == Tok::ShlEq ||
+                                 next == Tok::ShrEq || next == Tok::Newline ||
+                                 next == Tok::End;
+        if (!usedAsValue) {
+            advance();
+            auto s = std::make_shared<DeferStmt>();
+            s->loc = SourceLoc{t.file, t.line, t.column};
+            s->stmt = parseSimpleStatement(true);
+            return s;
+        }
+    }
     switch (t.type) {
         case Tok::KwLet: return parseLet(false, false, true);
         case Tok::KwVar: return parseLet(true, false, true);
@@ -539,13 +790,13 @@ StmtPtr Parser::parseSimpleStatement(bool consumeNl) {
         a->target = e;
         a->op = op;
         a->value = value;
-        if (consumeNl) expectNewline();
+        if (consumeNl && !endsWithOwnBlock(value)) expectNewline();
         return a;
     }
     auto s = std::make_shared<ExprStmt>();
     s->loc = loc;
     s->expr = e;
-    if (consumeNl) expectNewline();
+    if (consumeNl && !endsWithOwnBlock(e)) expectNewline();
     return s;
 }
 
@@ -566,7 +817,10 @@ StmtPtr Parser::parseLet(bool isVar, bool isConst, bool consumeNl) {
     if (accept(Tok::Assign)) l->init = parseExpression();
     else if (isConst)
         error(cur(), "MK2022", "A constant must be initialised.", "'const NAME: T = value'");
-    if (consumeNl) expectNewline();
+    // MKOD 1.0.5 stage 3: a `match` expression ends by consuming the dedent of
+    // its own block, so there is no statement newline left to check. Stage 5
+    // adds the same rule for a lambda with an indented body.
+    if (consumeNl && !endsWithOwnBlock(l->init)) expectNewline();
     return l;
 }
 
@@ -661,6 +915,17 @@ CasePattern Parser::parseCasePattern() {
             p.enumType = advance().text;
             advance();  // dot
             p.variant = advance().text;
+            // MKOD 1.0.5 stage 3(b): `case Shape.Circle(r):`
+            if (accept(Tok::LParen)) parsePatternBindings(p);
+            return p;
+        }
+        // MKOD 1.0.5 stage 3(b): `case Circle(r):` - the enum comes from the
+        // matched value.
+        if (peek(1).type == Tok::LParen) {
+            p.kind = PatternKind::EnumVariant;
+            p.variant = advance().text;
+            advance();  // '('
+            parsePatternBindings(p);
             return p;
         }
         p.kind = PatternKind::Binding;
@@ -681,6 +946,148 @@ CasePattern Parser::parseCasePattern() {
     p.kind = PatternKind::Literal;
     p.literal = low;
     return p;
+}
+
+// MKOD 1.0.5 stage 3(b): the `(r)` / `(w, h)` / `(_, h)` part of a payload
+// pattern. The opening '(' has already been consumed.
+void Parser::parsePatternBindings(CasePattern& p) {
+    if (accept(Tok::RParen)) return;
+    while (true) {
+        if (at(Tok::Ident)) {
+            const std::string name = advance().text;
+            p.bindings.push_back(name == "_" ? std::string() : name);
+        } else {
+            error(cur(), "MK2041", "Expected a binding name or '_' in a payload pattern.");
+            p.bindings.push_back(std::string());
+            // Recover: skip to the next ',' or ')' so the rest of the pattern
+            // does not produce a second diagnostic.
+            while (!at(Tok::Comma) && !at(Tok::RParen) && !at(Tok::Colon) && !at(Tok::Newline) &&
+                   !at(Tok::End)) {
+                advance();
+            }
+        }
+        if (!accept(Tok::Comma)) break;
+    }
+    expect(Tok::RParen, "')' after the payload bindings");
+}
+
+// MKOD 1.0.5 stage 3: `match` as an expression.
+//   let name = match code:
+//       case 1: "one"
+//       case 2: "two"
+//       default: "many"
+ExprPtr Parser::parseMatchExpr() {
+    const Token& kw = cur();
+    advance();  // match
+    auto me = std::make_shared<MatchExpr>();
+    me->loc = SourceLoc{kw.file, kw.line, kw.column};
+    me->value = parseExpression();
+    if (!expect(Tok::Colon, "':' after match value")) return me;
+    if (!at(Tok::Newline)) {
+        error(cur(), "MK2029", "The body of 'match' must be indented on following lines.");
+        skipToStatementEnd();
+        return me;
+    }
+    collectNewlines();
+    if (!expect(Tok::Indent, "indented match block")) return me;
+    while (!at(Tok::Dedent) && !at(Tok::End)) {
+        if (at(Tok::KwCase)) {
+            advance();
+            CasePattern pattern = parseCasePattern();
+            if (!expect(Tok::Colon, "':' after case pattern")) { skipToStatementEnd(); continue; }
+            ExprPtr arm = parseExpression();
+            me->cases.emplace_back(pattern, arm);
+            if (at(Tok::Newline)) collectNewlines();
+            else if (!at(Tok::Dedent) && !at(Tok::End)) {
+                error(cur(), "MK2002", "Expected end of statement (newline).");
+                break;
+            }
+        } else if (at(Tok::KwDefault) || at(Tok::KwElse)) {
+            advance();
+            if (!expect(Tok::Colon, "':' after 'default'")) { skipToStatementEnd(); continue; }
+            me->defaultExpr = parseExpression();
+            if (at(Tok::Newline)) collectNewlines();
+            else if (!at(Tok::Dedent) && !at(Tok::End)) {
+                error(cur(), "MK2002", "Expected end of statement (newline).");
+                break;
+            }
+        } else {
+            error(cur(), "MK2032", "Expected 'case' or 'default' inside 'match'.");
+            skipToStatementEnd();
+        }
+        collectNewlines();
+    }
+    expect(Tok::Dedent, "end of match block");
+    return me;
+}
+
+// MKOD 1.0.5 stage 5: lambda expressions.
+//   let add = fn(a: i32, b: i32) -> i32: a + b      (single expression)
+//   let log = fn(s: str):                            (indented block)
+//       io.println(s)
+ExprPtr Parser::parseLambda() {
+    const Token& kw = cur();
+    const SourceLoc loc{kw.file, kw.line, kw.column};
+    advance();  // 'fn'
+    auto lam = std::make_shared<LambdaExpr>();
+    lam->loc = loc;
+    if (!expect(Tok::LParen, "'(' after 'fn' in a lambda")) return lam;
+    if (!at(Tok::RParen)) {
+        while (true) {
+            if (!at(Tok::Ident)) {
+                error(cur(), "MK2013", "Expected a parameter name in the lambda.");
+                skipToStatementEnd();
+                return lam;
+            }
+            Param p;
+            p.name = advance().text;
+            if (!expect(Tok::Colon, "':' in lambda parameter")) {
+                skipToStatementEnd();
+                return lam;
+            }
+            p.type = parseType();
+            lam->params.push_back(std::move(p));
+            if (accept(Tok::Comma)) continue;
+            break;
+        }
+    }
+    expect(Tok::RParen, "')'");
+    if (accept(Tok::Arrow)) lam->retType = parseType();
+    if (!expect(Tok::Colon, "':' before the lambda body")) {
+        skipToStatementEnd();
+        return lam;
+    }
+    if (at(Tok::Newline)) {
+        lam->body = parseBlock();
+        lam->blockBody = true;
+        return lam;
+    }
+    // Single expression body: `fn(x: i32) -> i32: x * 2`.
+    ExprPtr value = parseExpression();
+    auto blk = std::make_shared<Block>();
+    blk->loc = value ? value->loc : loc;
+    if (lam->retType) {
+        auto ret = std::make_shared<ReturnStmt>();
+        ret->loc = blk->loc;
+        ret->value = value;
+        blk->stmts.push_back(ret);
+    } else {
+        // No return type: the expression is the whole body of a procedure.
+        auto stmt = std::make_shared<ExprStmt>();
+        stmt->loc = blk->loc;
+        stmt->expr = value;
+        blk->stmts.push_back(stmt);
+    }
+    lam->body = blk;
+    return lam;
+}
+
+bool Parser::endsWithOwnBlock(const ExprPtr& e) {
+    if (!e) return false;
+    if (e->kind == ExprKind::MatchExpr) return true;
+    if (e->kind == ExprKind::Lambda)
+        return std::static_pointer_cast<LambdaExpr>(e)->blockBody;
+    return false;
 }
 
 StmtPtr Parser::parseMatch() {
@@ -727,7 +1134,7 @@ StmtPtr Parser::parseReturn() {
     if (!at(Tok::Newline) && !at(Tok::Dedent) && !at(Tok::End) && !at(Tok::Semicolon))
         s->value = parseExpression();
     accept(Tok::Semicolon);
-    expectNewline();
+    if (!endsWithOwnBlock(s->value)) expectNewline();
     return s;
 }
 
@@ -918,8 +1325,20 @@ ExprPtr Parser::parseUnary() {
         case Tok::KwNew:
             return parseNew();
         default:
-            return parsePostfix();
+            break;
     }
+    // MKOD 1.0.5 stage 8: `await <expr>`. `await` stays a contextual word: it is
+    // the operator only when an operand starts right after it, so a local or a
+    // function called `await` keeps working.
+    if (at(Tok::Ident) && cur().text == "await" && startsAwaitOperand(peek(1).type)) {
+        const Token& kw = cur();
+        advance();
+        auto a = std::make_shared<AwaitExpr>();
+        a->loc = SourceLoc{kw.file, kw.line, kw.column};
+        a->expr = parseUnary();
+        return a;
+    }
+    return parsePostfix();
 }
 
 ExprPtr Parser::parsePostfix() {
@@ -946,6 +1365,15 @@ ExprPtr Parser::parsePostfix() {
             continue;
         }
         if (checkDotDot()) break;  // range operator handled by parseExpression
+        // MKOD 1.0.5 stage 4: `expr?` propagates None / Err to the caller.
+        if (at(Tok::Question)) {
+            advance();
+            auto t = std::make_shared<TryExpr>();
+            t->loc = base->loc;
+            t->expr = base;
+            base = t;
+            continue;
+        }
         if (at(Tok::Dot)) {
             advance();
             if (!at(Tok::Ident)) {
@@ -1085,6 +1513,12 @@ ExprPtr Parser::parsePrimary() {
     const Token& t = cur();
     SourceLoc loc{t.file, t.line, t.column};
     switch (t.type) {
+        case Tok::KwMatch:
+            return parseMatchExpr();
+        case Tok::KwFn:
+            // MKOD 1.0.5 stage 5: a lambda expression. A function *declaration*
+            // starts with `fn name`, a lambda starts with `fn(`.
+            return parseLambda();
         case Tok::IntLit: {
             advance();
             auto e = std::make_shared<IntLitExpr>();
@@ -1113,7 +1547,7 @@ ExprPtr Parser::parsePrimary() {
             advance();
             auto e = std::make_shared<StringLitExpr>();
             e->loc = loc;
-            e->value = t.text;
+            e->value = unbraceText(t.text);
             return e;
         }
         case Tok::KwTrue:
@@ -1178,6 +1612,10 @@ ExprPtr Parser::parseInterpolatedString(const Token& tok) {
     std::string literal;
     size_t i = 0;
     while (i < s.size()) {
+        // MKOD 1.0.5: the lexer stored `{{` / `}}` as sentinels so that they can
+        // never be mistaken for an interpolation start.
+        if (s[i] == '\x01') { literal.push_back('{'); i++; continue; }
+        if (s[i] == '\x02') { literal.push_back('}'); i++; continue; }
         if (s[i] == '{') {
             size_t j = s.find('}', i + 1);
             if (j == std::string::npos) {

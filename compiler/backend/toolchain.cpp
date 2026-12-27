@@ -226,6 +226,40 @@ ProcessResult compileWithMsvc(const CompileRequest& request, const ToolchainPath
     return runInVsEnvironment(commandLine, toolchain);
 }
 
+ProcessResult compileObjectWithMsvc(const ObjectRequest& request, const ToolchainPaths& toolchain,
+                                    std::string& commandLine) {
+    std::ostringstream cl;
+    cl << "cl.exe /nologo /std:c++20 /EHsc /utf-8 /W3 /permissive-";
+    if (request.debug) cl << " /Zi /Od /MTd";
+    else cl << " /O2 /MT";
+    cl << " /c /Fo" << quoted(request.objectFile);
+    for (const std::string& dir : request.includeDirs) {
+        if (!dir.empty()) cl << " /I" << quoted(dir);
+    }
+    cl << " " << quoted(request.cppFile);
+    commandLine = cl.str();
+    return runInVsEnvironment(commandLine, toolchain);
+}
+
+ProcessResult linkObjectsWithMsvc(const LinkRequest& request, const ToolchainPaths& toolchain,
+                                  std::string& commandLine) {
+    std::ostringstream link;
+    link << "link.exe /NOLOGO /INCREMENTAL:NO";
+    if (request.debug) link << " /DEBUG";
+    link << " /OUT:" << quoted(request.outputExe);
+    for (const std::string& object : request.objectFiles) {
+        if (!object.empty()) link << " " << quoted(object);
+    }
+    for (const std::string& lib : request.libraries) {
+        if (!lib.empty()) link << " " << lib << ".lib";
+    }
+    for (const std::string& input : request.linkInputs) {
+        if (!input.empty()) link << " " << quoted(input);
+    }
+    commandLine = link.str();
+    return runInVsEnvironment(commandLine, toolchain);
+}
+
 ProcessResult runProgram(const std::string& exePath, const std::vector<std::string>& args,
                          size_t maxOutputBytes) {
     std::string command = quoted(exePath);

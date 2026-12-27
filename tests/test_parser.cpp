@@ -170,6 +170,38 @@ MKOD_TEST(Parser, InterpolatedString) {
     CHECK_EQ(is->exprs[0]->kind, ExprKind::Binary);
 }
 
+// MKOD 1.0.5: `{{` / `}}` are always literal braces, even in a string that
+// also interpolates, and a newline after a binary operator continues the
+// expression.
+MKOD_TEST(Parser, BracesAndLineContinuation) {
+    Diagnostics d;
+    ExprPtr e = parseExpr("\"a{{3}} {1 + 2}b}}\"", d);
+    CHECK(!d.hasErrors());
+    CHECK_EQ(e->kind, ExprKind::InterpString);
+    auto is = std::static_pointer_cast<InterpStringExpr>(e);
+    CHECK_EQ(is->text.size(), size_t(2));
+    CHECK_STR_EQ(is->text[0], "a{3} ");
+    CHECK_STR_EQ(is->text[1], "b}");
+    CHECK_EQ(is->exprs.size(), size_t(1));
+
+    Diagnostics d2;
+    Module m = mkodtest::parseSource(
+        "fn f() -> i32:\n"
+        "    let x = 1 +\n"
+        "        2\n"
+        "    return x\n",
+        d2);
+    CHECK(!d2.hasErrors());
+    CHECK_EQ(m.funcs.size(), size_t(1));
+    const auto& stmts = m.funcs[0]->body->stmts;
+    CHECK_EQ(stmts.size(), size_t(2));
+    auto let = std::static_pointer_cast<LetStmt>(stmts[0]);
+    CHECK_EQ(let->init->kind, ExprKind::Binary);
+    auto bin = std::static_pointer_cast<BinaryExpr>(let->init);
+    CHECK_EQ(bin->op, Tok::Plus);
+    CHECK_EQ(bin->rhs->kind, ExprKind::Int);
+}
+
 MKOD_TEST(Parser, NamedArguments) {
     Diagnostics d;
     ExprPtr e = parseExpr("f(a = 1, 2)", d);
@@ -447,5 +479,95 @@ MKOD_TEST(Parser, ErrorInconsistentIndentation) {
         d);
     CHECK(d.hasErrors());
     CHECK(hasDiagCode(d, "MK1002"));
+}
+
+// MKOD 1.0.5 stage 3(b): enum variants with a payload and payload patterns.
+MKOD_TEST(Parser, EnumVariantPayloads) {
+    Diagnostics d;
+    Module mod = mkodtest::parseSource(
+        "enum Shape:\n"
+        "    Point\n"
+        "    Circle(f64)\n"
+        "    Rect(w: f64, h: f64)\n",
+        d);
+    CHECK(!d.hasErrors());
+    CHECK_EQ(mod.enums.size(), size_t(1));
+    const EnumDecl& e = *mod.enums[0];
+    CHECK_EQ(e.variants.size(), size_t(3));
+    CHECK(e.variants[0].payload.empty());
+    CHECK_EQ(e.variants[1].payload.size(), size_t(1));
+    CHECK_EQ(e.variants[2].payload.size(), size_t(2));
+    CHECK_EQ(e.variants[2].payloadNames.size(), size_t(2));
+    CHECK_STR_EQ(e.variants[2].payloadNames[0], "w");
+    CHECK_STR_EQ(e.variants[2].payloadNames[1], "h");
+}
+
+MKOD_TEST(Parser, PayloadPatterns) {
+    Diagnostics d;
+    mkodtest::parseSource(
+        "fn f(s: Shape) -> i32:\n"
+        "    match s:\n"
+        "        case Shape.Point:\n"
+        "            return 0\n"
+        "        case Shape.Rect(w, _):\n"
+        "            return 1\n"
+        "        case Circle(r):\n"
+        "            return 2\n",
+        d);
+    CHECK(!d.hasErrors());
+}
+
+MKOD_TEST(Parser, ErrorPayloadPatternBinding) {
+    Diagnostics d;
+    mkodtest::parseSource(
+        "fn f(s: Shape) -> i32:\n"
+        "    match s:\n"
+        "        case Circle(2):\n"
+        "            return 0\n"
+        "        default:\n"
+        "            return 1\n",
+        d);
+    CHECK(hasDiagCode(d, "MK2041"));
+}
+
+MKOD_TEST(Parser, LambdaExpressions) {
+    // MKOD 1.0.5 stage 5: both lambda forms are stored as a block body, so the
+    // analyzer and the backends only ever see a function body.
+    Diagnostics d;
+    Module mod = mkodtest::parseSource(
+        "fn main() -> i32:\n"
+        "    let add = fn(a: i32, b: i32) -> i32: a + b\n"
+        "    let log = fn(s: str):\n"
+        "        print_line(s)\n"
+        "    return add(1, 2)\n",
+        d);
+    CHECK(!d.hasErrors());
+    const auto& stmts = mod.funcs[0]->body->stmts;
+    CHECK_EQ(stmts.size(), size_t(3));
+
+    auto add = std::static_pointer_cast<LetStmt>(stmts[0]);
+    CHECK(add->init && add->init->kind == ExprKind::Lambda);
+    auto addLam = std::static_pointer_cast<LambdaExpr>(add->init);
+    CHECK_EQ(addLam->params.size(), size_t(2));
+    CHECK_STR_EQ(addLam->params[0].name, "a");
+    CHECK(addLam->retType != nullptr);
+    CHECK(addLam->body && addLam->body->stmts.size() == 1);
+    CHECK(addLam->body->stmts[0]->kind == StmtKind::Return);
+
+    auto log = std::static_pointer_cast<LetStmt>(stmts[1]);
+    auto logLam = std::static_pointer_cast<LambdaExpr>(log->init);
+    CHECK_EQ(logLam->params.size(), size_t(1));
+    CHECK(logLam->retType == nullptr);   // no `-> T`: a procedure
+    CHECK(logLam->body && logLam->body->stmts.size() == 1);
+}
+
+MKOD_TEST(Parser, ErrorLambdaSyntax) {
+    Diagnostics d;
+    mkodtest::parseSource(
+        "fn main() -> i32:\n"
+        "    let bad = fn(1: i32) -> i32: 2\n"
+        "    return 0\n",
+        d);
+    CHECK(hasDiagCode(d, "MK2013"));
 }
 

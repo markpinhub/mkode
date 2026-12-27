@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <iostream>
 #include <stdexcept>
@@ -187,6 +188,21 @@ inline auto checkedMod(A a, B b, const char* file = nullptr, int line = 0, int c
     return static_cast<decltype(a % b)>(a % b);
 }
 
+// MKOD 1.0.5: checked `n as Enum` conversion. The generated code passes the
+// variant values of the enum; a value outside the list panics with the same
+// message the native backend prints (mk_rt_panic_enum).
+template <class E>
+inline E castToEnum(long long value, const char* enumName,
+                    std::initializer_list<long long> valid, const char* file = nullptr,
+                    int line = 0, int column = 0, const char* fn = nullptr) {
+    for (long long candidate : valid) {
+        if (value == candidate) return static_cast<E>(value);
+    }
+    failWith(file, line, column, fn,
+             string("invalid value ") + std::to_string(value) + " for enum '" +
+                 (enumName != nullptr ? enumName : "?") + "'");
+}
+
 // ---------------------------------------------------------------------------
 // `as` conversions
 //
@@ -235,6 +251,156 @@ template <class C>
 inline const char* bytesOf(const C& container) {
     return reinterpret_cast<const char*>(container.data());
 }
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 2: interface values. A value of interface type is a
+// {data pointer, implementation tag} pair; the tag selects the implementing
+// struct in the generated dispatcher for each interface method.
+// ---------------------------------------------------------------------------
+struct IfaceValue {
+    void* data = nullptr;
+    long long tag = 0;
+};
+
+template <class T>
+inline IfaceValue ifaceBox(const T& value, long long tag) {
+    T* copy = new T(value);
+    return IfaceValue{static_cast<void*>(copy), tag};
+}
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 5: closures. A function value is a fat pointer: the address
+// of the code plus the environment block the closure captured. A named
+// function (which captures nothing) is stored as its plain pointer in the
+// environment slot and called through a trampoline, so
+// `let f: fn(i32) -> i32 = add` and `let g = fn(x: i32) -> i32: x + n` share
+// one representation. The native backend keeps the same shape: a 16-byte heap
+// block whose first word is the code address and whose second word is the
+// environment pointer (0 when the closure captures nothing).
+// ---------------------------------------------------------------------------
+template <class R, class... A>
+struct Fn {
+    R (*code)(void*, A...) = nullptr;
+    void* env = nullptr;
+
+    Fn() = default;
+    Fn(std::nullptr_t) {}
+    // A named function becomes a closure with an empty environment.
+    Fn(R (*fn)(A...))
+        : code(fn != nullptr ? &Fn::callPlain : nullptr),
+          env(reinterpret_cast<void*>(fn)) {}
+    static Fn of(R (*code)(void*, A...), void* env) {
+        Fn f;
+        f.code = code;
+        f.env = env;
+        return f;
+    }
+    static R callPlain(void* raw, A... args) {
+        return reinterpret_cast<R (*)(A...)>(raw)(std::forward<A>(args)...);
+    }
+    R operator()(A... args) const {
+        if (code == nullptr) panic("call of a null function value");
+        return code(env, std::forward<A>(args)...);
+    }
+    explicit operator bool() const { return code != nullptr; }
+    friend bool operator==(const Fn& f, std::nullptr_t) { return f.code == nullptr; }
+    friend bool operator!=(const Fn& f, std::nullptr_t) { return f.code != nullptr; }
+};
+
+// MKOD 1.0.5 stage 5: the MSVC backend checks a closure before calling it, so
+// calling an uninitialised `fn` value reports the same located panic as the
+// native backend.
+template <class R, class... A>
+inline void checkFn(const Fn<R, A...>& f, const char* file = nullptr, int line = 0,
+                    int column = 0, const char* fn = nullptr) {
+    if (f.code == nullptr) failWith(file, line, column, fn, "call of a null function value");
+}
+
+// MKOD 1.0.5 stage 5: an extern "C" parameter of function type keeps the plain C
+// function-pointer ABI (mk_thread_spawn takes a bare code address), so a MKOD
+// function value has to be unwrapped before such a call. Only a named function
+// - a closure with no environment - has a C equivalent; a closure that captured
+// values panics with the same message the native backend reports.
+template <class R, class... A>
+inline R (*rawFn(const Fn<R, A...>& f, const char* file = nullptr, int line = 0,
+                 int column = 0, const char* fn = nullptr))(A...) {
+    if (f.code == nullptr) return nullptr;
+    if (f.code != &Fn<R, A...>::callPlain) {
+        failWith(file, line, column, fn,
+                 "this function value cannot be passed to an extern \"C\" function; "
+                 "pass a named function");
+    }
+    return reinterpret_cast<R (*)(A...)>(f.env);
+}
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 4: `Option<T>` and `Result<T, E>`. The C++ backend lowers
+// `Some(x)`, `None`, `Ok(x)` and `Err(e)` onto these templates and the methods
+// is_some / is_none / unwrap / unwrap_or / is_ok / is_err / unwrap_err onto
+// their members. The native backend keeps the same shape: a flag word followed
+// by the payload slots of a heap block.
+// ---------------------------------------------------------------------------
+template <class T>
+struct Option {
+    bool has = false;
+    T value{};
+    static Option<T> some(const T& v) {
+        Option<T> o;
+        o.has = true;
+        o.value = v;
+        return o;
+    }
+    static Option<T> none() { return Option<T>{}; }
+    bool is_some() const { return has; }
+    bool is_none() const { return !has; }
+    T unwrap() const {
+        if (!has) panic("unwrap() on None");
+        return value;
+    }
+    T unwrap_or(const T& fallback) const { return has ? value : fallback; }
+};
+
+template <class T, class E>
+struct Result {
+    bool ok = false;
+    T value{};
+    E error{};
+    static Result<T, E> ok_of(const T& v) {
+        Result<T, E> r;
+        r.ok = true;
+        r.value = v;
+        return r;
+    }
+    static Result<T, E> err_of(const E& e) {
+        Result<T, E> r;
+        r.ok = false;
+        r.error = e;
+        return r;
+    }
+    bool is_ok() const { return ok; }
+    bool is_err() const { return !ok; }
+    T unwrap() const {
+        if (!ok) panic("unwrap() on Err");
+        return value;
+    }
+    E unwrap_err() const {
+        if (ok) panic("unwrap_err() on Ok");
+        return error;
+    }
+    T unwrap_or(const T& fallback) const { return ok ? value : fallback; }
+};
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 4: `defer`. The MSVC backend lowers `defer <stmt>` to this
+// RAII guard; the destructor runs the statement when the block is left
+// (fallthrough, `return`, `break`, `continue`), in reverse declaration order.
+// ---------------------------------------------------------------------------
+struct DeferGuard {
+    std::function<void()> fn;
+    ~DeferGuard() {
+        if (fn) fn();
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Built-in methods of `[T]` (std::vector) - MKOD 1.0 has no generics, so the

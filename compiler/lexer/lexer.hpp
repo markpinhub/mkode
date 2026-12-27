@@ -39,7 +39,15 @@ private:
     std::vector<int> indentStack_;
     bool atLineStart_ = true;
     bool lineHasToken_ = false;
+    // MKOD 1.0.5: a newline right after a binary operator (or '=', ',', '?')
+    // continues the expression on the next line; the indentation of the
+    // continuation line is ignored while this flag is set.
+    bool continuation_ = false;
     int errorCountSeen_ = 0;
 };
+
+// True for the tokens that cannot end a statement: a newline right after one of
+// them is a line continuation, not a statement terminator.
+bool continuesLine(Tok t);
 
 } // namespace mkod

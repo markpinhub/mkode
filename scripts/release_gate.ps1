@@ -88,6 +88,10 @@ Check 'extension.vsixmanifest Version' ($manifest -match ('Version="' + [regex]:
 $installerCpp = Read-Text (Join-Path $Root 'installer\main.cpp')
 Check 'installer kVersion' ($installerCpp -match ('kVersion\[\]\s*=\s*L"' + [regex]::Escape($Version) + '"')) $Version
 Check 'installer kInstallerVersion' ($installerCpp -match ('kInstallerVersion\[\]\s*=\s*L"' + [regex]::Escape($Version) + '"')) $Version
+Check 'installer kAppName is built from kVersion' ($installerCpp -match 'kAppName\s*=\s*std::wstring\(L"MKOD "\)\s*\+\s*kVersion\s*\+\s*L" Setup"') 'MKOD <kVersion> Setup'
+$installerLiterals = @([regex]::Matches($installerCpp, 'L"[^"\r\n]*"') | ForEach-Object { $_.Value } |
+    Where-Object { $_ -match '1\.0\.[0-9]+' -and $_ -notmatch [regex]::Escape($Version) } | Select-Object -Unique)
+Check 'installer has no stale version literal' ($installerLiterals.Count -eq 0) ($(if ($installerLiterals.Count -eq 0) { 'none' } else { $installerLiterals -join ' ' }))
 $extScript = Read-Text (Join-Path $Root 'extensions\build_extensions.ps1')
 Check 'extensions\build_extensions.ps1 VSIX name' ($extScript -match ('mkod-' + [regex]::Escape($Version) + '\.vsix')) ('mkod-' + $Version + '.vsix')
 $changelog = Read-Text (Join-Path $Root 'CHANGELOG.md')

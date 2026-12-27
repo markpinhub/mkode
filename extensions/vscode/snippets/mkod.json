@@ -260,5 +260,39 @@
       "let isZip64 = zip.ZipReader.is_zip64(\"${1:out.zip}\")"
     ],
     "description": "Write an archive entry from a file and check for Zip64"
+  },
+  "Lambda": {
+    "prefix": "lambda",
+    "body": "let ${1:f} = fn(${2:x: i32}) -> ${3:i32}: ${4:x * 2}",
+    "description": "Lambda expression (MKOD 1.0.5)"
+  },
+  "Closure capturing a value": {
+    "prefix": "closure",
+    "body": [
+      "let ${1:count} = 0",
+      "let ${2:bump} = fn() -> i32:",
+      "    ${1:count} = ${1:count} + 1",
+      "    return ${1:count}",
+      "print_line(${2:bump}())"
+    ],
+    "description": "Closure that captures a local by value (MKOD 1.0.5)"
+  },
+  "Async function": {
+    "prefix": "asyncfn",
+    "body": [
+      "async fn ${1:name}(${2:x: i32}) -> ${3:i32}:",
+      "    return ${0:${2:x}}"
+    ],
+    "description": "Async function (MKOD 1.0.5, eager tasks)"
+  },
+  "Await a task": {
+    "prefix": "await",
+    "body": "let ${1:value} = await ${2:load}(${3})",
+    "description": "Await the value of an async call (MKOD 1.0.5)"
+  },
+  "Defer": {
+    "prefix": "defer",
+    "body": "defer ${1:cleanup}()",
+    "description": "Run a statement when the block is left (MKOD 1.0.5)"
   }
 }

@@ -1,6 +1,6 @@
-# Builds dist\MKOD_1.0.4_Release.zip: the MKOD 1.0.4 source-release archive.
+# Builds dist\MKOD_1.0.5_Release.zip: the MKOD 1.0.5 source-release archive.
 #
-# The archive holds one top-level MKOD-1.0.4\ folder with the compiler, runtime,
+# The archive holds one top-level MKOD-1.0.5\ folder with the compiler, runtime,
 # standard library, examples, language extensions, installer sources and tests,
 # plus README.md, PROMPT_FOR_AI_MODELS.MD, CHANGELOG.md, VERSION.txt, LICENSE,
 # CMakeLists.txt and .gitignore. Build artefacts (.mkod-cache, build, dist,
@@ -20,7 +20,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $OutFile) { $OutFile = Join-Path $root 'dist\MKOD_1.0.4_Release.zip' }
+if (-not $OutFile) { $OutFile = Join-Path $root 'dist\MKOD_1.0.5_Release.zip' }
 $OutFile = [System.IO.Path]::GetFullPath($OutFile)
 
 $layoutScript = Join-Path $root 'scripts\check_repo_layout.ps1'
@@ -33,7 +33,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $stageParent = Join-Path $PSScriptRoot 'build\source'
-$stageRoot = Join-Path $stageParent 'MKOD-1.0.4'
+$stageRoot = Join-Path $stageParent 'MKOD-1.0.5'
 if (Test-Path -LiteralPath $stageParent) {
     Remove-Item -LiteralPath $stageParent -Recurse -Force
 }

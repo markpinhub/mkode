@@ -104,5 +104,6 @@ Assert-BadProject 'no_entry' '{ "output": "x.exe" }' "'entry' is required"
 Assert-BadProject 'bad_backend' '{ "entry": "src/main.mkod", "backend": "llvm" }' "unknown backend 'llvm'"
 Assert-BadProject 'missing_entry_file' '{ "entry": "src/nope.mkod" }' "does not exist"
 Assert-BadProject 'bad_json' '{ "entry": ' 'expected a value'
+Assert-BadProject 'bad_strict' '{ "entry": "src/main.mkod", "strict": "yes" }' "'strict' must be true or false"
 
 Write-Output 'templates OK: mkod.json drives build/run, CLI wins, MK6009 on bad projects'

@@ -1,0 +1,65 @@
+// async_test.mkod - MKOD 1.0.5 stage 8: `async fn` and `await`.
+//
+// Tasks are eager in this stage: an `async fn` runs its body when it is called
+// and `await` is where the value is taken, so `await f(x)` is the value of `f(x)`
+// and the program behaves the same on both backends. `await` is only allowed
+// inside an `async fn`, and a method can be async too.
+import std.io
+
+struct Counter:
+    value: i32
+
+    async fn bump(self, by: i32) -> i32:
+        self.value += by
+        return self.value
+
+async fn add(a: i32, b: i32) -> i32:
+    return a + b
+
+async fn total(n: i32) -> i32:
+    var sum = 0
+    var i = 0
+    while i < n:
+        sum = sum + await add(i, 1)
+        i = i + 1
+    return sum
+
+async fn greet(name: str) -> str:
+    return "hello, " + name
+
+async fn nothing():
+    let _ignored = 1
+
+fn main() -> i32:
+    var ok = true
+
+    let a = await add(2, 3)
+    ok = ok && a == 5
+    ok = ok && await add(1, 1) == 2
+
+    // 1 + 2 + 3 + 4
+    let t = await total(4)
+    ok = ok && t == 10
+
+    let g = await greet("mkod")
+    ok = ok && g == "hello, mkod"
+
+    var c = Counter{value = 0}
+    ok = ok && await c.bump(5) == 5
+    ok = ok && await c.bump(1) == 6
+
+    // an async function can also be called without `await`: the value is ready
+    let direct = add(4, 4)
+    ok = ok && direct == 8
+
+    // awaiting a plain value is allowed (the task is already complete)
+    ok = ok && await 7 == 7
+
+    // an async function that returns nothing is called without `await`
+    nothing()
+
+    if ok:
+        io.print_line("async_ok=true")
+        return 0
+    io.print_line("async_ok=false")
+    return 1

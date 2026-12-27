@@ -48,6 +48,10 @@ function buildOptionArgs(config, options) {
       if (dir.length > 0) args.push('-I', dir);
     }
   }
+  // MKOD 1.0.5 stage 6: `mkod.strict` passes `--strict` (MK3060-MK3062) to
+  // `markk check`, so the Problems panel and the command line agree.
+  const strict = readSetting(config, 'strict', false);
+  if (strict === true || String(strict).toLowerCase() === 'true') args.push('--strict');
   return args;
 }
 
@@ -304,6 +308,9 @@ function registerLanguageClient(context, deps) {
       executable: invocation.executable,
       argsPrefix: invocation.argsPrefix || [],
       cwd: deps.workspaceStartDir(),
+      // MKOD 1.0.5 stage 6: `mkod.strict` enables the ownership checks
+      // (MK3060-MK3062) in the language server.
+      strict: typeof deps.strictEnabled === 'function' ? deps.strictEnabled() === true : false,
       log: deps.log,
       onDiagnostics: publish,
       onError: (message) => deps.log('lsp: ' + message),
@@ -333,7 +340,13 @@ function registerLanguageClient(context, deps) {
     }
     context.subscriptions.push({ dispose() { stop(); } });
   }
-  return { start, stop, isRunning: () => Boolean(client && client.isRunning()) };
+  return {
+    start,
+    stop,
+    isRunning: () => Boolean(client && client.isRunning()),
+    // MKOD 1.0.5 stage 6: `mkod.strict` toggled while the server runs.
+    setStrict: (value) => { if (client && typeof client.setStrict === 'function') client.setStrict(value); }
+  };
 }
 
 // MKOD 1.0.3: the Test Explorer list follows `.mkod` files as they are created

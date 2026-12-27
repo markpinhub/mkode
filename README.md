@@ -1,4 +1,4 @@
-# MKOD — the Mark Kod programming language (MarkK 1.0.4 compiler)
+# MKOD — the Mark Kod programming language (MarkK 1.0.5 compiler)
 
 MKOD is a statically typed, indentation based systems language that compiles to
 native Windows x64 code. The compiler, **MarkK**, is written in C++20 and
@@ -30,20 +30,21 @@ no interpreter.
 | `markk build` / `run` (with program arguments) / `emit-cpp` / `new` / `test` / `clean` | done |
 | `markk fmt` / `format` and `markk lsp` (definition, references, rename, prepareRename, signatureHelp, workspace/symbol) | done |
 | Version dispatcher (`bin\mkod.exe`), side-by-side versions and `.mkod-version` | done |
-| VS Code extension 1.0.4 (highlighting, build/run, version selector, problem matcher, tasks, Test Explorer) | done |
-| Standard library: `core`, `io`, `math`, `fs`, `path`, `env`, `args`, `system`, `time`, `process`, `log`, `hash`, `sb`, `strings`, `collections`, `random`, `datetime`, `test`, `thread`, `sync`, `net`, `http`, `json`, `gui`, `graphics`, `browser`, `compress`, `db`, `ini`, `media`, `term`, `uuid`, `url`, `csv`, `crypto`, `encoding`, `xml`, `regex`, `zip`, `dialog`, `clipboard`, `registry`, `websocket`, `devices` | done |
+| VS Code extension 1.0.5 (highlighting, build/run, version selector, problem matcher, tasks, Test Explorer) | done |
+| Standard library: `core`, `io`, `math`, `fs`, `file`, `path`, `env`, `args`, `system`, `time`, `process`, `log`, `hash`, `sb`, `strings`, `collections`, `random`, `datetime`, `test`, `thread`, `sync`, `net`, `http`, `json`, `gui`, `graphics`, `browser`, `compress`, `db`, `ini`, `media`, `term`, `uuid`, `url`, `csv`, `crypto`, `encoding`, `xml`, `regex`, `zip`, `dialog`, `clipboard`, `registry`, `websocket`, `devices` (45 modules) | done |
 | Native runtime (`runtime/src/rt_*.cpp` + `mkod_rt.dll`) | done |
 
-MKOD 1.0.4 is usable end to end: a program is lexed, parsed, type checked and
+MKOD 1.0.5 is usable end to end: a program is lexed, parsed, type checked and
 lowered either to native x64 machine code or to a single C++20 translation
 unit compiled by MSVC. Both paths produce a native Windows executable without a
 VC++ runtime dependency (`/MT` on the MSVC path, own `mkod_rt.dll` for the
-native path). 1.0.4 is a feature and performance release: it keeps full source
-compatibility with 1.0 through 1.0.3 and adds console/keyboard/mouse input,
-the `std.devices` XInput module, a few desktop extras, and a round of native
-code generation work (inline array access, in-place string append, string
-release, 32-bit division, constant folding, inlining of tiny functions — see
-[`CHANGELOG.md`](CHANGELOG.md)).
+native path). 1.0.5 is a patch release: it keeps full source compatibility with
+1.0 through 1.0.4 and adds literal `{{` / `}}` braces, line continuation after
+a binary operator, function overloads (so `print_line` takes numbers, bool and
+char), the complete `std.math` (trigonometry, logarithms, rounding), checked
+`enum <-> number` conversions, the `std.file` module for reading and writing a
+file in parts (45th module), and a safety test for string release through
+`ptr u8` aliases — see [`CHANGELOG.md`](CHANGELOG.md).
 
 ## What ships in the box
 
@@ -64,7 +65,7 @@ release, 32-bit division, constant folding, inlining of tiny functions — see
 ## AI model reference
 
 AI coding assistants should read [`PROMPT_FOR_AI_MODELS.MD`](PROMPT_FOR_AI_MODELS.MD)
-before generating MKOD code. It is the complete MKOD 1.0.4 reference: lexical
+before generating MKOD code. It is the complete MKOD 1.0.5 reference: lexical
 and syntactic rules, the type system, the built-in array/string methods, the
 foreign function interface (including the `extern "<dll>":` form), every
 standard-library module and its public API, the diagnostic codes, idioms,
@@ -87,7 +88,7 @@ pitfalls and complete working examples. The file ships in the installer payload
 
 ## Install
 
-The release ships a console installer, `MKOD-1.0.4-Setup.exe`, built from
+The release ships a console installer, `MKOD-1.0.5-Setup.exe`, built from
 `installer/`. It installs one compiler version next to any already installed
 versions and updates a small version dispatcher:
 
@@ -95,11 +96,11 @@ versions and updates a small version dispatcher:
 %LOCALAPPDATA%\mkod\             (installation root, override with MKOD_HOME)
     bin\mkod.exe, bin\markk.exe  (version dispatcher, the only PATH entry)
     1.0\                         (older release, found automatically)
-    1.0.4\                       (this release)
+    1.0.5\                       (this release)
     config.json                  (global default version)
 ```
 
-`MKOD-1.0.4-Setup.exe` installs into `<root>\1.0.4`, copies the dispatcher to
+`MKOD-1.0.5-Setup.exe` installs into `<root>\1.0.5`, copies the dispatcher to
 `<root>\bin` and adds only `<root>\bin` to the per-user `PATH`. Without
 `--root`, the installation root is `MKOD_HOME` when set and
 `%LOCALAPPDATA%\mkod` otherwise (the same rule the dispatcher and the VS Code
@@ -108,17 +109,17 @@ extension use). Old direct version folders on `PATH` (for example
 installation keeps working without being reinstalled.
 
 ```bat
-MKOD-1.0.4-Setup.exe               :: interactive: confirm the folder and PATH
-MKOD-1.0.4-Setup.exe --yes         :: unattended: install and add <root>\bin to PATH
-MKOD-1.0.4-Setup.exe --yes --no-path
-MKOD-1.0.4-Setup.exe --yes --no-extensions   :: skip the VS Code extension
-MKOD-1.0.4-Setup.exe --extensions            :: install the VS Code extension silently
-MKOD-1.0.4-Setup.exe --dir D:\tools\mkod\1.0.2 --yes
-MKOD-1.0.4-Setup.exe --root D:\tools\mkod --yes  :: explicit installation root
-MKOD-1.0.4-Setup.exe --set-default  :: make 1.0.2 the global default
-MKOD-1.0.4-Setup.exe --list         :: list installed versions
-MKOD-1.0.4-Setup.exe --uninstall 1.0 --yes --no-extensions
-MKOD-1.0.4-Setup.exe --uninstall-all --yes --no-extensions
+MKOD-1.0.5-Setup.exe               :: interactive: confirm the folder and PATH
+MKOD-1.0.5-Setup.exe --yes         :: unattended: install and add <root>\bin to PATH
+MKOD-1.0.5-Setup.exe --yes --no-path
+MKOD-1.0.5-Setup.exe --yes --no-extensions   :: skip the VS Code extension
+MKOD-1.0.5-Setup.exe --extensions            :: install the VS Code extension silently
+MKOD-1.0.5-Setup.exe --dir D:\tools\mkod\1.0.2 --yes
+MKOD-1.0.5-Setup.exe --root D:\tools\mkod --yes  :: explicit installation root
+MKOD-1.0.5-Setup.exe --set-default  :: make 1.0.2 the global default
+MKOD-1.0.5-Setup.exe --list         :: list installed versions
+MKOD-1.0.5-Setup.exe --uninstall 1.0 --yes --no-extensions
+MKOD-1.0.5-Setup.exe --uninstall-all --yes --no-extensions
 ```
 
 Options: `--dir <path>` (version folder), `--root <path>`, `--yes` (`-y`),
@@ -155,7 +156,7 @@ writes `.mkod-version` into the new project; keep that file in version control.
 
 `mkod.cmd` / `markk.cmd` inside a version folder still set `MKOD_STD`,
 `MKOD_RUNTIME_INCLUDE` and `MKOD_RUNTIME_LIB` relative to that folder, so the
-portable `dist\mkod-1.0.4\` copy can be moved anywhere. The dispatcher does the
+portable `dist\mkod-1.0.5\` copy can be moved anywhere. The dispatcher does the
 same for every version it launches. A new terminal is needed before the updated
 `PATH` is visible:
 
@@ -169,7 +170,7 @@ mkod run examples\hello.mkod
 ## Editor support
 
 The MKOD language extension ships inside the installer payload and can be
-installed directly from `MKOD-1.0.4-Setup.exe`. The extension version always
+installed directly from `MKOD-1.0.5-Setup.exe`. The extension version always
 matches the MKOD version (currently 1.0.2).
 
 * **Visual Studio Code** (`mkod.mkod` 1.0.2) - TextMate syntax highlighting for
@@ -216,16 +217,16 @@ matches the MKOD version (currently 1.0.2).
 ### Reinstalling the VS Code extension
 
 The extension version equals the MKOD version (`mkod.mkod` 1.0.2, package
-`mkod-1.0.4.vsix`). To replace an existing copy with the same version:
+`mkod-1.0.5.vsix`). To replace an existing copy with the same version:
 
 ```bat
 code --uninstall-extension mkod.mkod
 :: close every VS Code window and start VS Code again
-code --install-extension "<path>\mkod-1.0.4.vsix" --force
+code --install-extension "<path>\mkod-1.0.5.vsix" --force
 ```
 
-`<path>` is for example `dist\mkod-1.0.4\extensions\vscode\mkod-1.0.4.vsix`
-or `%LOCALAPPDATA%\mkod\1.0.4\extensions\vscode\mkod-1.0.4.vsix`. The MKOD
+`<path>` is for example `dist\mkod-1.0.5\extensions\vscode\mkod-1.0.5.vsix`
+or `%LOCALAPPDATA%\mkod\1.0.5\extensions\vscode\mkod-1.0.5.vsix`. The MKOD
 setup executable performs the same update: it deletes the previous
 `mkod.mkod-*` extension folder and runs `code --install-extension <vsix>
 --force`.
@@ -311,6 +312,7 @@ Options:
   --std <dir>           Location of the MKOD standard library
   -I, --lib <dir>       Additional module search directory
   --backend <mode>      Backend: auto (default), native, msvc
+  --strict              Ownership and borrow checks (MK3060-MK3062, opt-in)
   --link <mode>         MSVC runtime linking: static (default) or dll
   --diagnostics-format <text|colon>
                         Diagnostic layout: text (default) or one
@@ -592,7 +594,7 @@ runtime/src/            runtime library / mkod_rt.dll implementation
 runtime/lib/            mkod_rtlib.lib (static) and mkod_rt.lib (DLL import)
 std/                    MKOD standard library sources (44 modules)
 examples/               example MKOD programs (20)
-installer/              console installer sources (MKOD-1.0.4-Setup.exe)
+installer/              console installer sources (MKOD-1.0.5-Setup.exe)
 extensions/             VS Code language extension (mkod.mkod 1.0.2)
 tests/                  unit tests, CLI/e2e/native tests, perf benchmarks, std tests
 CHANGELOG.md            release notes (1.0.2)
@@ -634,20 +636,38 @@ output parity for every test program), `scripts/check_dependencies.ps1` (rejects
 (optional Authenticode signing when `MKOD_SIGN_CERT` is set) and
 `scripts/verify_clean_machine.ps1` (Windows Sandbox verification).
 
-## Language limitations (MKOD 1.0.2)
+## Language limitations (MKOD 1.0.5)
 
-The current implementation is deliberately small. Not yet supported:
+What 1.0.5 adds on top of the 1.0.x language: generic functions, interfaces with
+`impl` blocks and dynamic dispatch, `match` as an expression, enums with payloads
+and payload patterns, `defer`, `Option<T>` / `Result<T, E>` with `?`, lambdas and
+capturing closures, the opt-in `--strict` ownership checks (MK3060-MK3062, also
+`"strict": true` in `mkod.json` and the `mkod.strict` editor setting), separate
+compilation with a per-module object cache on the MSVC backend, and
+`async fn` / `await` with *eager* tasks.
 
-* generics, interfaces, `impl` blocks, inheritance, closures (function values
-  are supported and used by `std.gui` callbacks);
+Still not supported:
+
+* inheritance and subtyping - compose structs, or use an `interface` + `impl` block
+  for dynamic dispatch;
+* generic structs and enums (`struct Pair<T>`, `enum Tree<T>`) - generic
+  *functions* (`fn max_of<T>(a: T, b: T) -> T`) exist;
+* interface bounds (`<T: Shape>`) and interfaces implemented by enums;
 * empty array literals: declare `var xs: [T]` instead of `var xs = []`;
-* multi-line expressions: an operator at the end of a line does not continue it;
-* `str` parameters in `extern "C"` blocks: use `ptr u8` (MKOD inserts `.c_str()`);
-* overloading (every module has one function per name);
+* exclusive ranges: `0..3` is 0, 1, 2, 3 (`..=` is MK2037);
+* pattern matching on `Option` / `Result` (`case Some(x):`) - use `is_some()`,
+  `is_none()`, `unwrap()`, `unwrap_or()` and `?`;
+* payload *value* patterns (`case Circle(2.0):`) - bind the value and compare it in
+  the arm (MK2041);
 * constructors and destructors - use `new T{...}` and `delete`;
-* `match` as an expression (it is a statement; use `return` inside cases);
-* shadowing inside the same block (MK3014) and uninitialised `let` bindings;
-* separate compilation: the whole program is emitted as one translation unit.
+* shadowing inside the same block (MK3014);
+* `str` parameters in `extern "C"` blocks: declare `ptr u8` in the extern block;
+* suspension points and an event loop for `async` / `await`: tasks are eager, so
+  `await f(x)` is simply the value of `f(x)`; use `std.thread` for real
+  concurrency;
+* the native backend leaks a string temporary that is never bound to a local
+  (`("a" + "b").len()`); bound locals are released, and `Option` / `Result` /
+  payload-enum blocks are not freed.
 
 Native backend: the default `--backend=auto` compiles the complete MKOD language
 directly to x64 machine code and PE32+ — scalar and floating-point arithmetic,

@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 // Validates the VS Code extension package before/after VSIX creation.
 // Run with:
@@ -13,7 +13,7 @@ function parseArgs(argv) {
   const result = {
     packageDir: path.resolve(__dirname, '..'),
     vsix: '',
-    expectedVersion: '1.0.4'
+    expectedVersion: '1.0.5'
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

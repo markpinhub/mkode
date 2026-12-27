@@ -91,7 +91,7 @@ Assert ($text.Contains('8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a')) "manifest missin
 $vi = (Get-Item $exe).VersionInfo
 Assert ($vi.ProductName -eq 'MKOD') "default ProductName should be MKOD, got '$($vi.ProductName)'"
 Assert ($vi.CompanyName -eq 'MKOD') "default CompanyName should be MKOD, got '$($vi.CompanyName)'"
-Assert ($vi.FileVersion.StartsWith('1.0.4')) "default FileVersion should start with 1.0.4, got '$($vi.FileVersion)'"
+Assert ($vi.FileVersion.StartsWith('1.0.5')) "default FileVersion should start with 1.0.5, got '$($vi.FileVersion)'"
 
 # --- 2. Options: subsystem, version metadata -------------------------------
 $optExe = Join-Path $WorkDir 'options.exe'

@@ -1,4 +1,4 @@
-# check_repo_layout.ps1 - validates the source tree, installer payload and
+﻿# check_repo_layout.ps1 - validates the source tree, installer payload and
 # release archives for MKOD.
 #
 # Modes (can be combined):

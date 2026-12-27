@@ -78,5 +78,41 @@ Assert ($results['native'].Code -eq $results['msvc'].Code) `
 Assert ($results['native'].Err -eq $results['msvc'].Err) `
     "diagnostics differ:`n--- native ---`n$($results['native'].Err)`n--- msvc ---`n$($results['msvc'].Err)"
 
+# MKOD 1.0.5 stage 5: calling an uninitialised `fn` variable panics with the
+# call site instead of jumping to address 0. Both backends print the same
+# message and the same location line.
+$nullProgram = @(
+    'fn main() -> i32:',
+    '    var f: fn(i32) -> i32',
+    '    return f(1)'
+)
+$nullSource = Join-Path $WorkDir 'nullfn.mkod'
+Set-Content -Path $nullSource -Encoding ASCII -Value $nullProgram
+
+$nullResults = @{}
+foreach ($backend in $backends) {
+    $exe = Join-Path $WorkDir ("nullfn_" + $backend + ".exe")
+    & $Markk build $nullSource -o $exe --cache-dir $cache --backend=$backend --link=static --force -q
+    if ($LASTEXITCODE -ne 0) {
+        if ($backend -eq 'msvc' -and -not (Test-Path $exe)) {
+            Write-Output "panic_location SKIP: msvc backend unavailable"
+            exit 0
+        }
+        throw "$backend nullfn build failed with exit code $LASTEXITCODE"
+    }
+    $r = Invoke-Captured $exe $WorkDir
+    $nullResults[$backend] = $r
+    $err = $r.Err
+    Assert ($err.Contains('MKOD panic: call of a null function value')) `
+        "${backend}: null call missing 'MKOD panic: call of a null function value': [$err]"
+    Assert ($err -match '  at .*nullfn\.mkod:3:12 in fn main') `
+        "${backend}: null call missing '  at <file>:3:12 in fn main': [$err]"
+}
+
+Assert ($nullResults['native'].Code -eq $nullResults['msvc'].Code) `
+    "null call exit codes differ: native=$($nullResults['native'].Code) msvc=$($nullResults['msvc'].Code)"
+Assert ($nullResults['native'].Err -eq $nullResults['msvc'].Err) `
+    "null call diagnostics differ:`n--- native ---`n$($nullResults['native'].Err)`n--- msvc ---`n$($nullResults['msvc'].Err)"
+
 Write-Output "panic_location OK: both backends print the location line and match"
 exit 0

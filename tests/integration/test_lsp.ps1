@@ -26,12 +26,23 @@ function Send-Lsp([string]$json) {
     $stdin.Flush()
 }
 
+# MKOD 1.0.5: a missing message must fail the test instead of blocking it
+# forever, so every byte is read with a timeout.
+function Read-LspByte([int]$timeoutMs = 20000) {
+    $buffer = New-Object byte[] 1
+    $task = $stdout.ReadAsync($buffer, 0, 1)
+    if (-not $task.Wait($timeoutMs)) { throw 'markk lsp did not answer within the timeout' }
+    if ($task.Result -le 0) { return -1 }
+    return [int]$buffer[0]
+}
+
 function Read-Lsp {
     $length = 0
     $line = ''
     while ($true) {
-        $b = $stdout.ReadByte()
+        $b = Read-LspByte
         if ($b -lt 0) { return $null }
+
         if ($b -eq 10) {
             if ($line -match 'Content-Length:\s*(\d+)') { $length = [int]$Matches[1] }
             if ($line -eq '') { break }
@@ -215,6 +226,44 @@ try {
     $closeDiag = Read-Lsp
     if ($null -eq $closeDiag -or $closeDiag -notmatch 'publishDiagnostics') { throw "didClose did not publish diagnostics: $closeDiag" }
 
+    # MKOD 1.0.5 stage 6: the ownership / borrow checks (MK3060-MK3062) are off by
+    # default in the language server and turn on with `workspace/didChangeConfiguration`
+    # (`settings.markk.strict`). Open documents at that point: main.mkod, unsaved.mkod.
+    $strictSource = @(
+        'fn bad() -> ptr i32:',
+        '    let x = 1',
+        '    return &x',
+        '',
+        'fn main() -> i32:',
+        '    return 0'
+    ) -join "`n"
+    $strictUri = 'file:///C:/mkod-lsp-test/strict.mkod'
+    $didOpenStrict = '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"' + $strictUri + '","languageId":"mkod","version":1,"text":' + (ConvertTo-Json -InputObject $strictSource -Compress) + '}}}'
+    Send-Lsp $didOpenStrict
+    $strictOff = Read-Lsp
+    if ($null -eq $strictOff -or $strictOff -notmatch 'publishDiagnostics') { throw "strict buffer did not publish diagnostics: $strictOff" }
+    if ($strictOff -match 'MK3060') { throw "MK3060 must only be reported in strict mode: $strictOff" }
+
+    Send-Lsp '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"markk":{"strict":true}}}}'
+    $strictSeen = $false
+    for ($i = 0; $i -lt 3; $i++) {
+        $msg = Read-Lsp
+        if ($null -eq $msg) { throw "didChangeConfiguration published nothing (iteration $i)" }
+        if ($msg -match 'publishDiagnostics' -and $msg -match 'MK3060') { $strictSeen = $true }
+    }
+    if (-not $strictSeen) { throw 'settings.markk.strict=true must publish MK3060 for the open strict buffer' }
+
+    Send-Lsp '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"markk":{"strict":false}}}}'
+    for ($i = 0; $i -lt 3; $i++) {
+        $msg = Read-Lsp
+        if ($null -eq $msg) { throw "didChangeConfiguration strict=false published nothing (iteration $i)" }
+        if ($msg -match 'MK3060') { throw "MK3060 must disappear after strict=false: $msg" }
+    }
+
+    Send-Lsp ('{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"' + $strictUri + '"}}}')
+    $strictClose = Read-Lsp
+    if ($null -eq $strictClose -or $strictClose -notmatch 'publishDiagnostics') { throw "didClose of the strict buffer did not publish: $strictClose" }
+
     Send-Lsp '{"jsonrpc":"2.0","id":15,"method":"shutdown","params":null}'
     $shutdown = Read-Lsp
     if ($null -eq $shutdown -or $shutdown -notmatch '"id":15' -or $shutdown -notmatch '"result":null') {
@@ -224,7 +273,7 @@ try {
     $stdin.Close()
     if (-not $process.WaitForExit(5000)) { throw 'markk lsp did not exit' }
     if ($process.ExitCode -ne 0) { throw "markk lsp exit code $($process.ExitCode)" }
-    Write-Output 'lsp OK: initialize + diagnostics + definition + references + rename + prepareRename + signatureHelp + workspace/symbol + unsaved sema + shutdown'
+    Write-Output 'lsp OK: initialize + diagnostics + definition + references + rename + prepareRename + signatureHelp + workspace/symbol + unsaved sema + strict + shutdown'
     exit 0
 } finally {
     if (-not $process.HasExited) { $process.Kill() }

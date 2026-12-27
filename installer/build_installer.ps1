@@ -1,6 +1,6 @@
-# Builds dist\MKOD-1.0.4-Setup.exe: a self-contained console installer.
+# Builds dist\MKOD-1.0.5-Setup.exe: a self-contained console installer.
 #
-#   1. packs the portable distribution (default dist\mkod-1.0.4) into a stored
+#   1. packs the portable distribution (default dist\mkod-1.0.5) into a stored
 #      (uncompressed) ZIP archive and embeds it as an RCDATA resource;
 #   2. compiles installer\main.cpp with MSVC (/MT static CRT) and links the
 #      resource, producing the setup executable.
@@ -25,8 +25,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $DistDir) { $DistDir = Join-Path $root 'dist\mkod-1.0.4' }
-if (-not $OutFile) { $OutFile = Join-Path $root 'dist\MKOD-1.0.4-Setup.exe' }
+if (-not $DistDir) { $DistDir = Join-Path $root 'dist\mkod-1.0.5' }
+if (-not $OutFile) { $OutFile = Join-Path $root 'dist\MKOD-1.0.5-Setup.exe' }
 $OutFile = [System.IO.Path]::GetFullPath($OutFile)
 
 $DistDir = (Resolve-Path -LiteralPath $DistDir).Path
@@ -99,7 +99,7 @@ $required = @(
     'std\clipboard.mkod',
     'std\registry.mkod',
     'std\websocket.mkod',
-    'extensions\vscode\mkod-1.0.4.vsix'
+    'extensions\vscode\mkod-1.0.5.vsix'
 )
 foreach ($item in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $DistDir $item))) {
@@ -263,12 +263,12 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "MKOD"
-            VALUE "FileDescription", "MKOD 1.0.4 Setup"
-            VALUE "FileVersion", "1.0.4.0"
-            VALUE "InternalName", "MKOD-1.0.4-Setup"
-            VALUE "OriginalFilename", "MKOD-1.0.4-Setup.exe"
-            VALUE "ProductName", "MKOD 1.0.4"
-            VALUE "ProductVersion", "1.0.4.0"
+            VALUE "FileDescription", "MKOD 1.0.5 Setup"
+            VALUE "FileVersion", "1.0.5.0"
+            VALUE "InternalName", "MKOD-1.0.5-Setup"
+            VALUE "OriginalFilename", "MKOD-1.0.5-Setup.exe"
+            VALUE "ProductName", "MKOD 1.0.5"
+            VALUE "ProductVersion", "1.0.5.0"
         END
     END
     BLOCK "VarFileInfo"

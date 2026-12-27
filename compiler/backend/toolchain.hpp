@@ -51,6 +51,30 @@ struct CompileRequest {
 ProcessResult compileWithMsvc(const CompileRequest& request, const ToolchainPaths& toolchain,
                               std::string& commandLine);
 
+// MKOD 1.0.5 stage 7: separate compilation. One module translation unit is
+// compiled to an object file with `cl /c`, and the objects are linked in a
+// second step, so an unchanged module object can be reused from the build cache.
+struct ObjectRequest {
+    std::string cppFile;
+    std::string objectFile;
+    std::vector<std::string> includeDirs;
+    bool debug = false;
+};
+
+ProcessResult compileObjectWithMsvc(const ObjectRequest& request, const ToolchainPaths& toolchain,
+                                    std::string& commandLine);
+
+struct LinkRequest {
+    std::vector<std::string> objectFiles;
+    std::string outputExe;
+    std::vector<std::string> libraries;    // "user32" -> user32.lib
+    std::vector<std::string> linkInputs;   // verbatim, e.g. mkod_rtlib.lib
+    bool debug = false;
+};
+
+ProcessResult linkObjectsWithMsvc(const LinkRequest& request, const ToolchainPaths& toolchain,
+                                  std::string& commandLine);
+
 // Runs a produced executable and captures its combined output.
 ProcessResult runProgram(const std::string& exePath, const std::vector<std::string>& args,
                          size_t maxOutputBytes = 1024 * 1024);

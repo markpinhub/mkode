@@ -182,6 +182,9 @@ class LspClient {
       this.ready = false;
     });
     const params = {
+      // MKOD 1.0.5 stage 6: `mkod.strict` turns the ownership / borrow checks
+      // (MK3060-MK3062) on in the language server, exactly like `markk --strict`.
+      initializationOptions: { strict: this.options.strict === true },
       processId: process.pid,
       rootUri: rootPath ? fileUri(rootPath) : null,
       rootPath: rootPath || null,
@@ -229,6 +232,16 @@ class LspClient {
   didClose(document) {
     if (!this.child || !document) return;
     this.notify('textDocument/didClose', { textDocument: { uri: fileUri(document.uri.fsPath) } });
+  }
+
+  // MKOD 1.0.5 stage 6: `mkod.strict` changed - the server re-publishes the
+  // diagnostics of every open buffer with the ownership checks on or off.
+  setStrict(value) {
+    this.options.strict = value === true;
+    if (!this.child || !this.ready) return;
+    this.notify('workspace/didChangeConfiguration', {
+      settings: { markk: { strict: this.options.strict } }
+    });
   }
 
   stop() {

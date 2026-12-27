@@ -24,4 +24,14 @@ struct CodegenResult {
 CodegenResult generateCpp(const Program& program, const SemaResult& sema,
                           const CodegenOptions& options = {});
 
+// MKOD 1.0.5 stage 7: the translation unit of one module. It carries the shared
+// declarations (types, prototypes, global declarations) of the whole program
+// plus the *definitions* of that module's own functions, methods, lambdas and
+// globals, so that each module can be compiled to its own object file and the
+// object reused until the module (or one of its imports) changes. The interface
+// dispatchers and the entry point live in the root module's unit; a monomorphized
+// generic instance lives in the unit of the module that declares it.
+CodegenResult generateCppUnit(const Program& program, const SemaResult& sema,
+                              const CodegenOptions& options, const std::string& moduleName);
+
 } // namespace mkod

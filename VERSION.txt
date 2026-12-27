@@ -1,25 +1,35 @@
-MKOD 1.0.4 - release build (MarkK 1.0.4 compiler)
+MKOD 1.0.5 - release build (MarkK 1.0.5 compiler)
 ================================================
 
 Compiler   : markk.exe (x64, Release, static CRT, no VC++ redistributable)
 Dispatcher : bin\mkod.exe, bin\markk.exe (selects an installed version;
              the only folder added to PATH)
-Layout     : <root>\1.0.4\markk.exe, <root>\1.0.3\ (older), config.json
+Layout     : <root>\1.0.5\markk.exe, <root>\1.0.3\ (older), config.json
              (<root> = %LOCALAPPDATA%\mkod or MKOD_HOME)
-Launchers  : 1.0.4\mkod.cmd, 1.0.4\markk.cmd
+Launchers  : 1.0.5\mkod.cmd, 1.0.5\markk.cmd
              (set MKOD_STD / MKOD_RUNTIME_INCLUDE / MKOD_RUNTIME_LIB)
-Standard   : std\*.mkod        (44 modules)
+Standard   : std\*.mkod        (45 modules)
 Runtime    : runtime\include\mkod\*.hpp, runtime\lib\mkod_rtlib.lib,
              runtime\lib\mkod_rt.lib, mkod_rt.dll
 Examples   : examples\hello.mkod, examples\fibonacci.mkod and 20 more
-IDE support: extensions\vscode (mkod.mkod 1.0.4: highlighting, snippets, language
+IDE support: extensions\vscode (mkod.mkod 1.0.5: highlighting, snippets, language
              client with diagnostics/definition/references/rename/signature help,
              quick fixes, CodeLens, terminal links, problem matcher, tasks, Test
              Explorer, version status bar, Select Version, New Project
              walkthrough, Build/Run commands, mkod.backend / mkod.link /
              mkod.subsystem / mkod.formatOnSave / mkod.includeDirs /
-             mkod.lsp.enabled settings) installed by setup when Visual Studio
-             Code is detected (--extensions / --no-extensions control this).
+             mkod.lsp.enabled / mkod.strict settings) installed by setup when
+             Visual Studio Code is detected (--extensions / --no-extensions
+             control this).
+Language   : 1.0.5 adds generic functions, interfaces + impl blocks, match as
+             an expression, enums with payloads, defer, Option<T>/Result<T,E>
+             with ?, lambdas and capturing closures, the opt-in --strict
+             ownership checks (MK3060-MK3062), separate compilation with a
+             per-module object cache (MSVC backend) and async fn / await
+             (eager tasks).
+Builds     : unchanged programs are reported "up to date"; with --backend msvc
+             each module is compiled to its own cached object under
+             .mkod-cache\mods (std modules share %LOCALAPPDATA%\mkod\cache).
 Encoding   : sources in UTF-8 (with or without BOM), UTF-16 and ANSI/Windows
              (Windows-1251) are accepted; console output is rendered correctly
              in cmd.exe, Windows PowerShell, Windows Terminal and VS Code.
@@ -34,12 +44,12 @@ Usage
   mkod fmt   examples\hello.mkod
   mkod doctor
   mkod versions
-  mkod use 1.0.4
+  mkod use 1.0.5
   mkod --use 1.0 build examples\hello.mkod
   mkod --version / --help
 
-The same commands work with markk.cmd. The installer (MKOD-1.0.4-Setup.exe)
-copies this tree to %LOCALAPPDATA%\mkod\1.0.4, installs the dispatcher into
+The same commands work with markk.cmd. The installer (MKOD-1.0.5-Setup.exe)
+copies this tree to %LOCALAPPDATA%\mkod\1.0.5, installs the dispatcher into
 %LOCALAPPDATA%\mkod\bin and adds only that bin folder to the user PATH, so
 "mkod" works from cmd.exe, PowerShell and other shells. Older versions
 (for example %LOCALAPPDATA%\mkod\1.0.3) are detected automatically and can be
@@ -55,6 +65,6 @@ for the optional MSVC backend (--backend=msvc), for example to consume legacy
 `lsp` commands are built into markk.exe.
 
 See README.md for the full language tour, the command line reference and more.
-AI reference: PROMPT_FOR_AI_MODELS.MD is the complete MKOD 1.0.4 guide for AI
+AI reference: PROMPT_FOR_AI_MODELS.MD is the complete MKOD 1.0.5 guide for AI
 coding models (language, standard library API, diagnostics and examples).
 Release notes: CHANGELOG.md.

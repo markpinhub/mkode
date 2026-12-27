@@ -16,6 +16,7 @@
 #include "ast/ast.hpp"
 #include "diagnostics/diagnostics.hpp"
 #include "modules/module_loader.hpp"
+#include "modules/module_graph.hpp"
 #include "sema/sema.hpp"
 #include "codegen/codegen.hpp"
 #include "backend/toolchain.hpp"
@@ -31,6 +32,7 @@
 // without the dispatcher.
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -43,7 +45,7 @@
 #include <windows.h>
 
 #ifndef MKOD_VERSION
-#define MKOD_VERSION "1.0.4"
+#define MKOD_VERSION "1.0.5"
 #endif
 #ifndef MKOD_STD_DIR
 #define MKOD_STD_DIR ""
@@ -98,6 +100,8 @@ struct Options {
     // remember which build options came from the command line so mkod.json
     // only fills the gaps (explicit arguments always win).
     bool warningsAsErrors = false;
+    // MKOD 1.0.5 stage 6: `--strict` turns on the ownership / borrow checks.
+    bool strict = false;
     std::string templateName = "console";
     bool backendSet = false;
     bool linkSet = false;
@@ -275,6 +279,7 @@ void usage() {
         "  --emit-cpp            Keep the generated C++ (build)\n"
         "  --check               fmt: check formatting without modifying the file\n"
         "  --warnings-as-errors  Treat MK7xxx warnings as errors\n"
+        "  --strict              Ownership and borrow checks (MK3060-MK3062)\n"
         "  --template <name>     new: project template console (default), gui, http or lib\n"
         "  -f, --force           Rebuild even when nothing changed\n"
         "  -g, --debug           Build with debug information\n"
@@ -362,6 +367,54 @@ std::string baseName(const std::string& path) {
     return (dot == std::string::npos) ? name : name.substr(0, dot);
 }
 
+// MKOD 1.0.5 stage 7: a module name is a dotted path (`std.io`). The cache file
+// name of a module unit keeps letters, digits and `_` and turns the rest into
+// `_`, so the file name is safe on every file system.
+std::string moduleFileStem(const std::string& moduleName) {
+    std::string out;
+    for (char c : moduleName) {
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_') out.push_back(c);
+        else out.push_back('_');
+    }
+    if (out.empty()) out = "module";
+    return out;
+}
+
+// Drops the cached units of earlier fingerprints of this program's modules, so
+// `.mkod-cache/mods` keeps one .cpp/.obj pair per module instead of growing with
+// every edit. Units of other programs that share the cache directory are left
+// alone.
+void pruneModuleCache(const std::string& modsDir, const std::vector<std::string>& liveStems,
+                      const std::vector<std::string>& modulePrefixes) {
+    std::error_code ec;
+    fs::directory_iterator it(fs::path(modsDir), ec);
+    if (ec) return;
+    std::vector<std::string> doomed;
+    for (const fs::directory_entry& entry : it) {
+        std::string path = entry.path().string();
+        const size_t dot = path.find_last_of('.');
+        if (dot == std::string::npos) continue;
+        const std::string ext = path.substr(dot);
+        if (ext != ".cpp" && ext != ".obj") continue;
+        const std::string stem = path.substr(0, dot);
+        const std::string fileName = fs::path(stem).filename().string();
+        bool live = false;
+        for (const std::string& kept : liveStems) {
+            if (fs::path(kept).filename().string() == fileName) { live = true; break; }
+        }
+        if (live) continue;
+        bool mine = false;
+        for (const std::string& prefix : modulePrefixes) {
+            if (fileName.rfind(prefix, 0) == 0) { mine = true; break; }
+        }
+        if (mine) doomed.push_back(path);
+    }
+    for (const std::string& path : doomed) {
+        std::error_code removeError;
+        fs::remove(fs::path(path), removeError);
+    }
+}
+
 std::string hashText(const std::string& text) {
     unsigned long long hash = 1469598103934665603ull;
     for (unsigned char c : text) {
@@ -425,6 +478,13 @@ void dumpStmtSummary(const StmtPtr& s, int depth) {
         case StmtKind::Continue:
             std::cout << pad << "continue\n";
             return;
+        case StmtKind::Defer: {
+            auto d = std::static_pointer_cast<DeferStmt>(s);
+            std::cout << pad << "defer"
+                      << (d->stmt && d->stmt->kind == StmtKind::Assign ? " (assign)" : " (call)")
+                      << "\n";
+            return;
+        }
         case StmtKind::If: {
             auto i = std::static_pointer_cast<IfStmt>(s);
             std::cout << pad << "if (elif: " << i->elifs.size()
@@ -589,6 +649,19 @@ std::string locateRuntimeDll() {
     return std::string();
 }
 
+// MKOD 1.0.5 stage 7: the standard library modules are byte-identical for every
+// program (their fingerprint does not depend on the program either), so their
+// object files live in one shared cache instead of being recompiled into every
+// project's `.mkod-cache`. `MKOD_CACHE_DIR` overrides the location; the default
+// is `%LOCALAPPDATA%\mkod\cache`. An empty result means "use the project cache".
+std::string sharedStdCacheDir() {
+    const char* env = std::getenv("MKOD_CACHE_DIR");
+    if (env != nullptr && *env != '\0') return std::string(env) + "/mods";
+    const char* local = std::getenv("LOCALAPPDATA");
+    if (local != nullptr && *local != '\0') return std::string(local) + "\\mkod\\cache\\mods";
+    return std::string();
+}
+
 bool copyRuntimeDllNextTo(const std::string& exePath, std::string& errorText) {
     const std::string dllPath = locateRuntimeDll();
     if (dllPath.empty()) {
@@ -627,6 +700,7 @@ FrontEnd runFrontEnd(const Options& opts, Diagnostics& diags, bool requireMain) 
     if (!loader.load(opts.input, baseName(opts.input), result.program)) return result;
     SemaOptions semaOptions;
     semaOptions.requireMain = requireMain;
+    semaOptions.strict = opts.strict;
     result.sema = analyzeProgram(result.program, diags, semaOptions);
     // MKOD 1.0.3: `--warnings-as-errors` escalates MK7xxx warnings so the build
     // and check paths fail on them like any other error.
@@ -661,6 +735,10 @@ bool applyProjectFile(Options& opts, int& exitCode) {
     if (!opts.backendSet && !project.backend.empty()) opts.backend = project.backend;
     if (!opts.linkSet && !project.link.empty()) opts.linkMode = project.link;
     if (!opts.subsystemSet && !project.subsystem.empty()) opts.subsystem = project.subsystem;
+    // MKOD 1.0.5 stage 6: the project file can turn the ownership checks on;
+    // the command line `--strict` is additive (there is no way to switch them
+    // off from the command line once the project enables them).
+    if (project.strict) opts.strict = true;
     if (!opts.iconSet && !project.icon.empty()) {
         opts.icon = joinProjectPath(project.dir, project.icon);
     }
@@ -702,7 +780,6 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
     const std::string name = baseName(opts.input);
     const std::string cacheDir = opts.cacheDir;
     const std::string cppPath = cacheDir + "/" + name + ".gen.cpp";
-    const std::string objPath = cacheDir + "/" + name + ".obj";
     const std::string hashPath = cacheDir + "/" + name + ".hash";
     outcome.exePath = opts.output.empty() ? (name + ".exe") : opts.output;
 
@@ -718,18 +795,29 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
     nativeOptions.debug = opts.debug;
 
     std::string nativeReason;
+    // MKOD 1.0.5 stage 7: the module dependency graph. Every module carries a
+    // fingerprint of its own source plus the dependency closure, so both the
+    // whole-program cache (native) and the per-module object cache (MSVC) key on
+    // the modules that actually changed.
+    const std::string buildContext = std::string("mkod") + MKOD_VERSION + "|" +
+                                     (opts.debug ? "debug" : "release");
+    const ModuleGraph graph = buildModuleGraph(frontEnd.program, buildContext);
+    if (opts.verbose) {
+        std::string line = "modules:";
+        for (const ModuleNode& node : graph.nodes) line += " " + node.name + "@" + node.fingerprint;
+        std::cout << line << "\n";
+    }
     if (!opts.codeOnly && !opts.emitCpp && opts.backend != "msvc") {
         // 1.0.2 cache key: sources, standard library, options, compiler version
         // and the mkod_rt.dll hash, so any input change forces a rebuild.
+        // 1.0.5 stage 7: the source part is the module graph's program key.
         std::string nativeKey = std::string("native|") + MKOD_VERSION + "|" +
                                 (opts.debug ? "debug|" : "release|") + opts.linkMode + "|" +
                                 opts.subsystem + "|" + opts.icon + "|" + opts.manifest + "|" +
                                 opts.productName + "|" + opts.company + "|" + opts.description +
-                                "|" + opts.fileVersion;
-        for (const auto& module : frontEnd.program.modules) {
-            std::string text;
-            if (!module || module->file.empty() || !readFile(module->file, text)) continue;
-            nativeKey += "|" + module->name + ":" + hashText(text);
+                                "|" + opts.fileVersion + "|" + graph.programKey;
+        for (const ModuleNode& node : graph.nodes) {
+            nativeKey += "|" + node.name + ":" + node.fingerprint;
         }
         std::string runtimeDllBytes;
         if (readFile(locateRuntimeDll(), runtimeDllBytes)) {
@@ -776,17 +864,18 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
 
     CodegenOptions codegenOptions;
     codegenOptions.sourceName = opts.input;
-    CodegenResult code = generateCpp(frontEnd.program, frontEnd.sema, codegenOptions);
-
-    if (!writeFile(cppPath, code.cpp)) {
-        std::cerr << "error MK6008: cannot write '" << cppPath << "'.\n";
-        outcome.exitCode = 2;
-        return outcome;
-    }
-    if (opts.emitCpp) std::cout << cppPath << "\n";
-    if (opts.codeOnly) {
-        outcome.ok = true;
-        return outcome;
+    if (opts.emitCpp || opts.codeOnly) {
+        CodegenResult code = generateCpp(frontEnd.program, frontEnd.sema, codegenOptions);
+        if (!writeFile(cppPath, code.cpp)) {
+            std::cerr << "error MK6008: cannot write '" << cppPath << "'.\n";
+            outcome.exitCode = 2;
+            return outcome;
+        }
+        if (opts.emitCpp) std::cout << cppPath << "\n";
+        if (opts.codeOnly) {
+            outcome.ok = true;
+            return outcome;
+        }
     }
 
     ToolchainPaths toolchain = locateToolchain();
@@ -863,36 +952,105 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
         }
     }
 
-    const std::string hash = hashText(std::string(opts.debug ? "debug|" : "release|") +
-                                      opts.backend + "|" + opts.linkMode + "|" + code.cpp);
+    // MKOD 1.0.5 stage 7: separate compilation with a cache. Every module of the
+    // dependency graph becomes its own translation unit and object file, named
+    // after the module fingerprint; an unchanged module keeps its object and only
+    // the changed modules go through cl.exe again. The link step joins the
+    // objects. The whole-program cache string is still checked first so an
+    // untouched program builds nothing at all.
+    const std::string incrementalKey = hashText(std::string("msvc|") + MKOD_VERSION + "|" +
+                                                (opts.debug ? "debug|" : "release|") +
+                                                opts.backend + "|" + opts.linkMode + "|" +
+                                                graph.programKey);
     std::string previous;
     const bool haveHash = readFile(hashPath, previous);
     const bool exeExists = fs::is_regular_file(fs::path(outcome.exePath), ec);
-    if (!opts.force && haveHash && exeExists && previous == hash) {
+    if (!opts.force && haveHash && exeExists && previous == incrementalKey) {
         if (!opts.quiet) std::cout << outcome.exePath << " up to date\n";
         outcome.ok = true;
         return outcome;
     }
 
-    CompileRequest request;
-    request.cppFile = cppPath;
-    request.objectFile = objPath;
-    request.outputExe = outcome.exePath;
-    request.debug = opts.debug;
-    if (!toolchain.runtimeInclude.empty()) request.includeDirs.push_back(toolchain.runtimeInclude);
-    for (const std::string& lib : frontEnd.sema.libraries) request.libraries.push_back(lib);
-    if (!runtimeInput.empty()) request.linkInputs.push_back(runtimeInput);
+    const std::string modsDir = cacheDir + "/mods";
+    const std::string stdModsDir = sharedStdCacheDir();
+    {
+        std::error_code dirError;
+        fs::create_directories(fs::path(modsDir), dirError);
+        if (!stdModsDir.empty()) fs::create_directories(fs::path(stdModsDir), dirError);
+    }
 
-    std::string commandLine;
-    ProcessResult compile = compileWithMsvc(request, toolchain, commandLine);
-    if (opts.verbose) std::cout << commandLine << "\n";
-    if (compile.exitCode != 0) {
-        std::cerr << compile.output;
-        std::cerr << "error MK6006: the C++ backend failed (cl.exe exit code " << compile.exitCode
-                  << ").\n";
+    std::vector<std::string> objects;
+    size_t compiledUnits = 0;
+    size_t reusedUnits = 0;
+    std::vector<std::string> liveStems;
+    std::vector<std::string> modulePrefixes;
+    for (const ModuleNode& node : graph.nodes) {
+        const std::string prefix = moduleFileStem(node.name) + "@";
+        modulePrefixes.push_back(prefix);
+        // The standard library modules share one cache across all programs;
+        // a project module lives in the project's own cache.
+        const bool stdModule = node.name.rfind("std.", 0) == 0 && !stdModsDir.empty();
+        const std::string unitDir = stdModule ? stdModsDir : modsDir;
+        const std::string stem = unitDir + "/" + prefix + node.fingerprint.substr(0, 16);
+        const std::string unitCpp = stem + ".cpp";
+        const std::string unitObj = stem + ".obj";
+        if (!stdModule) liveStems.push_back(stem);
+        objects.push_back(unitObj);
+        std::error_code objectError;
+        // `--force` recompiles the program's own modules; a standard library
+        // object is keyed by its fingerprint (which already carries the
+        // compiler version and the build mode), so it is still reusable.
+        if ((!opts.force || stdModule) && fs::is_regular_file(fs::path(unitObj), objectError)) {
+            ++reusedUnits;
+            continue;
+        }
+        CodegenResult unit =
+            generateCppUnit(frontEnd.program, frontEnd.sema, codegenOptions, node.name);
+        if (!writeFile(unitCpp, unit.cpp)) {
+            std::cerr << "error MK6008: cannot write '" << unitCpp << "'.\n";
+            outcome.exitCode = 2;
+            return outcome;
+        }
+        ObjectRequest objectRequest;
+        objectRequest.cppFile = unitCpp;
+        objectRequest.objectFile = unitObj;
+        objectRequest.debug = opts.debug;
+        if (!toolchain.runtimeInclude.empty())
+            objectRequest.includeDirs.push_back(toolchain.runtimeInclude);
+        std::string objectCommand;
+        ProcessResult compile = compileObjectWithMsvc(objectRequest, toolchain, objectCommand);
+        if (opts.verbose) std::cout << objectCommand << "\n";
+        if (compile.exitCode != 0) {
+            std::cerr << compile.output;
+            std::cerr << "error MK6006: the C++ backend failed to compile module '" << node.name
+                      << "' (cl.exe exit code " << compile.exitCode << ").\n";
+            outcome.exitCode = 2;
+            return outcome;
+        }
+        ++compiledUnits;
+    }
+    if (opts.verbose) {
+        std::cout << "incremental: compiled " << compiledUnits << " of " << graph.nodes.size()
+                  << " module unit(s), reused " << reusedUnits << " cached object(s)\n";
+    }
+
+    LinkRequest linkRequest;
+    linkRequest.outputExe = outcome.exePath;
+    linkRequest.objectFiles = objects;
+    linkRequest.debug = opts.debug;
+    for (const std::string& lib : frontEnd.sema.libraries) linkRequest.libraries.push_back(lib);
+    if (!runtimeInput.empty()) linkRequest.linkInputs.push_back(runtimeInput);
+    std::string linkCommand;
+    ProcessResult link = linkObjectsWithMsvc(linkRequest, toolchain, linkCommand);
+    if (opts.verbose) std::cout << linkCommand << "\n";
+    if (link.exitCode != 0) {
+        std::cerr << link.output;
+        std::cerr << "error MK6006: the C++ backend failed to link (link.exe exit code "
+                  << link.exitCode << ").\n";
         outcome.exitCode = 2;
         return outcome;
     }
+    pruneModuleCache(modsDir, liveStems, modulePrefixes);
     if (linkDll) {
         const std::string dllPath = locateRuntimeDll();
         std::error_code copyError;
@@ -907,7 +1065,7 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
                       << outcome.exePath << "': " << copyError.message() << "\n";
         }
     }
-    writeFile(hashPath, hash);
+    writeFile(hashPath, incrementalKey);
     if (!opts.quiet) std::cout << "built " << outcome.exePath << "\n";
     outcome.ok = true;
     return outcome;
@@ -1667,6 +1825,8 @@ bool parseArgs(const std::vector<std::string>& args, Options& opts, int& exitCod
             opts.emitCpp = true;
         } else if (a == "--warnings-as-errors") {
             opts.warningsAsErrors = true;
+        } else if (a == "--strict") {
+            opts.strict = true;
         } else if (a == "--template") {
             opts.templateName = value("--template");
         } else if (a.rfind("--template=", 0) == 0) {
@@ -1785,7 +1945,10 @@ int main(int argc, char** argv) {
         opts.quiet = true;
         return commandBuild(opts, false);
     }
-    if (command == "check") return commandCheck(opts);
+    if (command == "check") {
+        if (!applyProjectFile(opts, exitCode)) return exitCode;
+        return commandCheck(opts);
+    }
     if (command == "tokens") return commandTokens(opts);
     if (command == "ast") return commandAst(opts);
     if (command == "clean") return commandClean(opts);

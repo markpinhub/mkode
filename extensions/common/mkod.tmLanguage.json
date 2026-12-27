@@ -92,8 +92,9 @@
     },
     "keywords": {
       "patterns": [
-        { "name": "keyword.control.mkod", "match": "\\b(?:if|elif|else|while|for|in|match|case|default|return|break|continue)\\b" },
+        { "name": "keyword.control.mkod", "match": "\\b(?:if|elif|else|while|for|in|match|case|default|return|break|continue|defer)\\b" },
         { "name": "keyword.other.declaration.mkod", "match": "\\b(?:fn|let|var|const|struct|class|enum|interface|impl|extern|import|as|from|pub|new|delete|void)\\b" },
+        { "name": "keyword.other.async.mkod", "match": "\\b(?:async|await)\\b" },
         { "name": "keyword.operator.word.mkod", "match": "\\b(?:and|or|not|is)\\b" },
         { "name": "variable.language.self.mkod", "match": "\\bself\\b" }
       ]

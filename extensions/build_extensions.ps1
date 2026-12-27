@@ -1,6 +1,6 @@
-﻿# Builds the MKOD VS Code language extension as a hand-crafted VSIX package.
+# Builds the MKOD VS Code language extension as a hand-crafted VSIX package.
 #
-#   * Visual Studio Code : dist\mkod-1.0.4\extensions\vscode\mkod-1.0.4.vsix
+#   * Visual Studio Code : dist\mkod-1.0.5\extensions\vscode\mkod-1.0.5.vsix
 #
 # The package is a standard ZIP archive written with method 0 (store), so it can
 # be embedded in the MKOD installer payload without recompression.
@@ -18,7 +18,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $OutDir) { $OutDir = Join-Path $root 'dist\mkod-1.0.4\extensions' }
+if (-not $OutDir) { $OutDir = Join-Path $root 'dist\mkod-1.0.5\extensions' }
 
 $commonDir = Join-Path $PSScriptRoot 'common'
 $vscodeSrc = Join-Path $PSScriptRoot 'vscode'
@@ -270,7 +270,7 @@ if (Test-Path -LiteralPath $vsOutDir) {
     Remove-Item -LiteralPath $vsOutDir -Recurse -Force
 }
 
-$vscodeVsix = Join-Path $vscodeOutDir 'mkod-1.0.4.vsix'
+$vscodeVsix = Join-Path $vscodeOutDir 'mkod-1.0.5.vsix'
 # Remove VSIX packages left over from earlier versions so only the current
 # package is shipped in the payload and found by the installer.
 foreach ($old in (Get-ChildItem -LiteralPath $vscodeOutDir -Filter '*.vsix' -File)) {

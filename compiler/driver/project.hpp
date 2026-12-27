@@ -22,6 +22,7 @@ struct ProjectConfig {
     std::string link;              // static | dll
     std::string subsystem;         // console | windows
     std::string icon;              // .ico path, relative to `dir`
+    bool strict = false;           // MKOD 1.0.5 stage 6: ownership checks (MK3060-MK3062)
 };
 
 // Looks for mkod.json in `startDir` and then in its parents. Returns true and

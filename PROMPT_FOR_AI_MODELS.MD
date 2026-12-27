@@ -1,15 +1,41 @@
-# MKOD 1.0.4 - Complete Reference for AI Models
+# MKOD 1.0.5 - Complete Reference for AI Models
 
-This document is the authoritative, self-contained description of **MKOD 1.0.4**
-(the Mark Kod programming language) and the **MarkK 1.0.4** compiler. It is
+This document is the authoritative, self-contained description of **MKOD 1.0.5**
+(the Mark Kod programming language) and the **MarkK 1.0.5** compiler. It is
 written for AI models that must read, write, review, explain or port MKOD code
 without access to the compiler source. Everything below was verified against the
-MarkK 1.0.4 sources, the MKOD runtime headers and the 44 modules of the shipped
+MarkK 1.0.5 sources, the MKOD runtime headers and the 45 modules of the shipped
 standard library.
 
 Read this file completely before generating MKOD code. Do not invent syntax,
 functions, modules, methods or flags: only the surface described here exists.
-When something is not listed, it is not available in MKOD 1.0.4.
+When something is not listed, it is not available in MKOD 1.0.5.
+
+> **New in 1.0.5:** `{{` and `}}` in a string literal always produce literal
+> braces (`"a{{3}}"` is the regex `a{3}`, `"{x} {{y}}"` interpolates only `x`);
+> a newline right after a binary operator, `=`, `,`, `->` or `.` continues
+> the expression on the next line (the continuation line's indentation is
+> ignored); **function overloads** (one name, several parameter lists, the best
+> match by argument type wins; unmatched/ambiguous = MK3012, identical
+> signatures = MK3014, an overloaded name is not a function value);
+> `std.io.print_line` also takes `i32`, `i64`, `f32`, `f64`, `bool`, `char` and
+> no argument; `std.math` is complete (`sin cos tan asin acos atan atan2 sinh
+> cosh tanh deg2rad rad2deg sqrt cbrt pow exp log log2 log10 hypot floor ceil
+> round trunc fmod is_nan is_inf`, `abs`/`min`/`max` for i32/i64/f64, `TAU`);
+> checked `enum <-> number` casts (`e as i32` gives the variant value, `n as
+> Color` panics on a number that is not a variant value); the new module
+> **`std.file`** reads and writes a file in parts (`File`, `open`, `open_read`,
+> `open_write`, `open_append`, `copy_parts`). No new keywords; every MKOD
+> 1.0-1.0.4 program compiles to the same output. Language work shipped in
+> 1.0.5: generic functions (§5.3.1), interfaces with `impl` blocks and dynamic
+> dispatch (§8.7), `match` as an expression (§8.4.1), `defer` (§9.6.1),
+> `Option<T>` / `Result<T, E>` with `?` (§9.6.2), enums with payloads plus
+> payload patterns (§8.4.2), lambdas and capturing closures
+> (`fn(a: i32) -> i32: a * 2`, §7.5.1) and the opt-in ownership checks of
+> `markk --strict` (MK3060-MK3062, §12.1), separate compilation with a per-module
+> object cache (§3) and `async fn` / `await` (§7.5.2, eager tasks). Generic
+> structs/enums do **not** exist in 1.0.5.
+>
 
 > **New in 1.0.4:** console, keyboard and mouse input — `std.io.read_line`,
 > `input(prompt)`, `input_closed`, `try_read_i32`/`try_read_i64`/`try_read_f64`,
@@ -166,7 +192,7 @@ mkod.cmd, markk.cmd           launchers that set MKOD_STD,
                               MKOD_RUNTIME_INCLUDE and MKOD_RUNTIME_LIB
                               relative to their own location
 mkod_rt.dll                   own MKOD runtime DLL (static CRT, no VC runtime)
-std\                          44 standard-library modules (*.mkod)
+std\                          45 standard-library modules (*.mkod)
 runtime\include\mkod\*.hpp    runtime headers used by generated C++
 runtime\lib\mkod_rtlib.lib    runtime static library (--link=static)
 runtime\lib\mkod_rt.lib       runtime DLL import library (--link=dll)
@@ -238,6 +264,7 @@ Options:
 | `--std <dir>` | Location of the MKOD standard library. |
 | `-I, --lib <dir>` | Additional module search directory (repeatable). |
 | `--backend <mode>` | `auto` (default), `native` or `msvc`. |
+| `--strict` | Enable the ownership / borrowing checks MK3060-MK3062 (§12.1). Off by default; the flag also exists in `mkod.json` as `"strict": true` (1.0.5). |
 | `--link <mode>` | MSVC runtime linking: `static` (default) or `dll`. |
 | `--emit-cpp` | Keep the generated C++ next to the cache (`<name>.gen.cpp`). |
 | `--check` | With `fmt`: report whether the file is already formatted (exit 1 if not). |
@@ -280,9 +307,23 @@ mkod versions
 mkod --use 1.0 run examples\hello.mkod
 ```
 
-`markk build` caches the generated `<name>.gen.cpp`, the object file and a
-content hash in `.mkod-cache\`; an unchanged build reports `<name>.exe up to
-date` instead of re-running MSVC.
+`markk build` caches everything it produces in `.mkod-cache\`: an unchanged
+build reports `<name>.exe up to date` instead of re-running the backend, and
+`--force` rebuilds from scratch.
+
+**Incremental module compilation (MKOD 1.0.5, stage 7).** Every module of the
+program gets a *fingerprint*: a hash of its own source plus the fingerprints of
+the modules it imports (mixed with the compiler version, the backend and the
+debug/release mode). With `--backend msvc` each module is compiled as its own
+translation unit into `.mkod-cache\mods\<module>@<fingerprint>.obj` and the
+objects are linked; the cached object of a module whose fingerprint did not
+change is reused, so editing one module recompiles only that module (and the
+modules that import it). The native backend compiles the program in one pass and
+keys its whole-program cache on the same graph. `markk build -v` prints the
+module fingerprints and
+`incremental: compiled N of M module unit(s), reused K cached object(s)`; there
+is nothing to configure, and a `.mkod-cache` directory is safe to delete at any
+time (`markk clean`).
 
 `markk new demo` produces a project that already builds:
 
@@ -364,9 +405,11 @@ return if elif else while for in match case default break continue
 true false null and or not is void pub self new delete
 ```
 
-`interface` and `impl` are reserved but **not implemented**: using them reports
-MK2011. `from` is reserved but has no syntax. `is` is an equality operator
-(see 7.3). `class` is accepted but compiles exactly like `struct` (see 8.5).
+`interface` and `impl` are implemented since 1.0.5 (see 8.7). `from` is reserved
+but has no syntax. `is` is an equality operator (see 7.3). `class` is accepted
+but compiles exactly like `struct` (see 8.5). `defer` is contextual (it is only
+a keyword at the start of a statement) and `Some` / `None` / `Ok` / `Err` are
+ordinary identifiers unless no user symbol of that name is visible (see 9.6).
 
 ### 4.4 Numeric literals
 
@@ -518,8 +561,44 @@ fn main() -> i32:
   emitted and the backend appends `return {};` so the C++ still compiles.
 * Functions are values: writing the name of a function without `()` produces a
   function value of type `fn(params) -> ret` (see 7.5).
-* There is no overloading: one function per name per module. Methods are keyed
-  by `Type.method`.
+* One name may be declared several times in a module with different parameter
+  types (overloads, MKOD 1.0.5). A call picks the best match by argument type;
+  an unmatched or ambiguous call is MK3012 with the candidate list, two
+  identical signatures are MK3014, and an overloaded name cannot be used as a
+  function value. Methods are keyed by `Type.method`.
+
+#### 5.3.1 Generic functions (MKOD 1.0.5, stage 1)
+
+```mkod
+fn max_of<T>(a: T, b: T) -> T:
+    if a > b:
+        return a
+    return b
+
+fn main() -> i32:
+    let i = max_of(3, 9)             // T = i32
+    let f = max_of(2.5, 1.5)         // T = f64
+    let s = max_of("a", "b")         // T = str
+    return i
+```
+
+* A type parameter list `<T, U>` follows the function name. Inside the
+  declaration `T` is a type: it may be used for parameters, the return type,
+  locals (`var total: T = 0`) and nested types (`[T]`, `ptr T`).
+* There is no explicit instantiation syntax: the type arguments are inferred
+  from the call arguments. A type parameter that no argument mentions is MK3019
+  ("cannot infer type parameter 'T' of 'f'").
+* Every distinct set of type arguments is monomorphized once: the compiler
+  clones the body, substitutes the types and emits an ordinary function with a
+  mangled name (`mkod_main_max_of__g__i32`). Both backends emit the instances;
+  the template itself is never emitted.
+* A generic function can call other generics and recurse; recursion inside an
+  instance resolves to the same instance.
+* A generic function is not a first class value (MK3020) and cannot share its
+  name with another declaration in the module (MK3014).
+* Generic structs/enums and interface bounds are not part of 1.0.5; see
+  DESIGN.md for the planned stages.
+
 
 ### 5.4 Entry point
 
@@ -745,8 +824,104 @@ fn main() -> i32:
 ```
 
 Function values are used for GUI callbacks, thread entry points and anything
-that needs a callback. There are no closures or lambdas: a function value can
-only be a top-level function or a function-typed parameter/variable.
+that needs a callback. A function value is the fat closure value `{code, env}`;
+a named function is simply a closure with no environment (see 7.5.1 for
+lambdas, which carry one).
+
+Calling a null function value panics with the source location. Any expression of
+function type can be called: a variable, an array element (`fs[0](9)`), a struct
+field (`holder.cb(43)`) or the result of another call (`make_adder(5)(1)`).
+
+#### 7.5.1 Lambdas and capturing closures (MKOD 1.0.5, stage 5)
+
+A lambda is written with `fn` and a parameter list, followed by either an
+expression body or an indented block body:
+
+```mkod
+let double = fn(x: i32) -> i32: x * 2          // expression body
+let add = fn(a: i32, b: i32) -> i32: a + b
+let greet = fn(name: str) -> str:               // block body (indented)
+    let text = "hello, " + name
+    return text
+let run = fn():                                 // no parameters, unit body
+    print_line("tick")
+```
+
+* The type of a lambda is the ordinary function type `fn(i32) -> i32`, so it
+  fits a `fn(...) -> ...` parameter, a struct field, an array of functions or a
+  `let` binding with an explicit annotation.
+* A malformed lambda (missing parameter name, missing `:` or body) is `MK2013`.
+* **Captures are by value.** A lambda that mentions a local or a parameter of
+  the enclosing function copies the value into its own environment block when
+  the lambda is created, so the closure keeps working after the enclosing call
+  returns. A nested lambda forwards the captures of the outer lambda; a lambda
+  written inside a method also captures `self`. A captured variable is still
+  writable inside the lambda, but the write lands in the closure's own copy
+  (the enclosing binding is unchanged). There is no borrow analysis: captures
+  are values.
+
+```mkod
+fn make_adder(k: i32) -> fn(i32) -> i32:
+    return fn(x: i32) -> i32: x + k             // k is captured by value
+
+fn main() -> i32:
+    let plus5 = make_adder(5)
+    print_line(plus5(1))                        // 6
+    print_line(make_adder(10)(1))               // 11 - called directly
+    var count = 0
+    let bump = fn() -> i32:
+        count = count + 1                       // writes the closure's copy
+        return count
+    print_line(bump())                          // 1
+    print_line(bump())                          // 2
+    print_line(count)                           // 0
+    return 0
+```
+
+* **`extern "C"` boundaries take a named function only.** A parameter of
+  function type in an `extern "C"` / `extern "<dll>"` declaration keeps the
+  plain C function-pointer ABI: pass a top-level function (`Thread.spawn(serve, &job)`
+  still works). A lambda written directly as that argument is `MK3050`; a closure
+  with captures that reaches the boundary panics at run time with
+  `this function value cannot be passed to an extern "C" function; pass a named
+  function` (same message in both backends).
+* Not in 1.0.5: closures passed to `Thread.spawn`, and LSP hover/completion
+  entries for lambdas.
+
+#### 7.5.2 `async fn` and `await` (MKOD 1.0.5, stage 8)
+
+A function or method can be declared `async fn`; inside it (and inside `main`)
+`await <expr>` takes the value of a task.
+
+```mkod
+async fn add(a: i32, b: i32) -> i32:
+    return a + b
+
+fn main() -> i32:
+    let sum = await add(2, 3)          // 5
+    print_line(sum)
+    return 0
+```
+
+* **Tasks are eager in 1.0.5.** Calling an `async fn` runs its body right away and
+  `await` is the place where the result is taken, so `await f(x)` has the type of
+  `f(x)` and behaves exactly like `f(x)`; `await` compiles to its operand. There
+  is no suspension point, no task handle and no event loop yet - do not write
+  code that depends on concurrency, `async` is a declaration marker that keeps
+  the code ready for a later scheduler.
+* `async` and `await` stay **contextual**: `async` is a modifier only in front of
+  `fn`, and `await` is the operator only when a value starts right after it
+  (`await x`, `await f()`, `await (a + b)`, `await c.m()`). A variable or function
+  named `await` keeps working anywhere else - but not as `await(...)`, which
+  always parses as the operator applied to `(...)`; name such a function
+  differently.
+* Diagnostics: `await` outside an `async fn` / `main` is `MK3070`; awaiting an
+  expression that returns nothing is `MK3071`; `async fn main` is `MK4008`.
+* Calling an `async fn` without `await` is allowed and yields the value
+  (`let v = add(1, 2)`).
+* Not in 1.0.5: a real coroutine lowering, `Task<T>` as a distinct type, task
+  cancellation and `std.async` scheduling (`std.thread` covers real concurrency:
+  `spawn` / `join`).
 
 ### 7.6 String interpolation and concatenation
 
@@ -847,9 +1022,12 @@ enum Color: i32
   integer type (MK3017). Variants auto-increment from 0 unless an explicit
   value is given; `Green = 5`, then `Blue` becomes 6.
 * Enumerators are scoped: `Color.Red`, `Color.Green`.
-* Enums are comparable with `==` / `!=`, usable in `match`, and passed around as
-  their own enum type. They are not implicitly or explicitly convertible to an
-  integer with `as` (MK3022).
+* A plain enum (no payload) is comparable with `==` / `!=`, usable in `match`,
+  and passed around as its own enum type. `c as i32` / `c as i64` yields the
+  variant value; `n as Color` is a **checked** cast that panics with
+  `invalid value <n> for enum '<Name>'` when the number is not a variant value
+  (MK3022 for any other cast). Enums with payloads are described in §8.4.2 and
+  reject `==`, `is` and `as` (MK3049).
 
 ### 8.4 `match` support for enums
 
@@ -870,6 +1048,83 @@ fn describe(c: Color) -> i32:
 
 (Here `return 0` after the `match` satisfies MK7001 even though every variant
 is covered; a `default:` block would also work.)
+
+#### 8.4.1 `match` as an expression (MKOD 1.0.5, stage 3)
+
+```mkod
+fn name_of(code: i32) -> str:
+    return match code:
+        case 1: "one"
+        case 3..5: "few"
+        default: "many"
+
+let n = match x:
+    case 0: 0
+    default: x * 2
+```
+
+* Same `case` / `default` syntax as the statement form, but every arm is a
+  single expression on the same line and the whole `match` is a value.
+* All arms must have one type: the first arm's type is the result type and the
+  other arms convert to it (MK3006 when an arm does not fit).
+* Exhaustiveness works like the statement form (MK3026). A binding arm
+  (`case x:`) binds the matched value inside its arm.
+* A `match` expression may be the initialiser of `let`/`var` or the value of a
+  `return`; it consumes the dedent of its own block, so no statement newline
+  follows it.
+
+#### 8.4.2 Enums with payloads (MKOD 1.0.5, stage 3b)
+
+A variant may carry values. An enum with at least one payload variant is a
+*payload enum*; its other variants stay payloadless.
+
+```mkod
+enum Shape:
+    Point
+    Circle(f64)
+    Rect(w: f64, h: f64)
+
+fn area(s: Shape) -> f64:
+    return match s:
+        case Shape.Point: 0.0
+        case Shape.Circle(r): 3.0 * r * r
+        case Shape.Rect(w, h): w * h
+
+let p = Shape.Point            // payloadless variant of a payload enum
+let c = Shape.Circle(2.0)      // constructor: the variant name is called
+```
+
+* **Declaration.** `Variant`, `Variant(T1, T2)` or `Variant(name: T1, ...)`.
+  Field names are optional and only used in diagnostic hints. A payload variant
+  has no `= value` initialiser.
+* **Construction.** `Shape.Circle(2.0)` is a call on a variant; the argument
+  count and types must match the declaration (MK3047). A payloadless variant of
+  a payload enum is still written `Shape.Point`; using a payload variant without
+  arguments, or calling a payloadless one, is MK3047.
+* **Patterns.** A payload variant is matched with its values in parentheses:
+
+  | Pattern | Meaning |
+  | --- | --- |
+  | `case Shape.Circle(r):` | qualified form; binds `r` |
+  | `case Circle(r):` | the enum is inferred from the matched value |
+  | `case Rect(w, h):` | one binding per payload value, in declaration order |
+  | `case Rect(_, h):` | `_` ignores a value |
+  | `case Shape.Point:` | a payloadless variant keeps the qualified form |
+
+  * A bare name **without** parentheses is always a binding (`case Point:` binds
+    the matched value to `Point`), so a payloadless variant of a payload enum
+    must be qualified.
+  * Bindings live in the arm's own scope and work in both the `match` statement
+    and the `match` expression; the binding count must equal the variant's
+    payload count (MK3048). Inside a payload pattern only a name or `_` is
+    accepted (MK2041); literals such as `case Circle(2.0):` are not supported.
+* **Exhaustiveness.** MK3026 counts every variant, payload or not.
+* **Not available on payload enums:** `==` / `!=` (use `match`), `is`, and
+  `as` (MK3049) - there is no total order or value equality for data. `e as i32`
+  only works on a plain enum.
+* **Value semantics.** A payload enum value is copied on assignment, so a local,
+  a struct field, an array element and an `Option<T>` payload each own their
+  copy. A `str` payload is a normal `str` value.
 
 ### 8.5 Classes
 
@@ -896,6 +1151,49 @@ Do not rely on `class` differing from `struct` in any way.
 Fields and methods may be prefixed with `pub`. Public types, functions, globals
 and methods form the module's API; non-public top-level declarations are
 module-private (MK4006 when an importer tries to use them).
+
+### 8.7 Interfaces and `impl` blocks (MKOD 1.0.5, stage 2)
+
+```mkod
+interface Shape:
+    fn area() -> f64
+    fn name() -> str
+
+struct Circle:
+    r: f64
+
+impl Shape for Circle:
+    fn area(self) -> f64:
+        return 3.0 * self.r * self.r
+    fn name(self) -> str:
+        return "circle"
+
+fn measure(s: Shape) -> f64:
+    return s.area()
+
+fn main() -> i32:
+    let c = Circle{r = 2.0}
+    let s: Shape = c          // Circle -> Shape (it implements Shape)
+    print_line(measure(s))    // dynamic dispatch on the runtime type
+    return 0
+```
+
+* `interface Name:` declares a set of method signatures (`self` is optional in
+  the declaration; an interface method never has a body).
+* `impl Interface for Type:` defines the interface methods on a struct. The
+  methods are ordinary methods of the struct (`fn area(self) -> f64`), so they
+  can be called directly on a `Circle` value as well.
+* A struct converts implicitly to an interface it implements; the value becomes
+  a `{data, tag}` pair. A method call on an interface value dispatches on the
+  tag to the implementing struct's method. Both backends produce the same
+  result.
+* Diagnostics: MK3036 a required method is missing, MK3038 the method signature
+  does not match the interface, MK3039 the name is not an interface, MK3040 the
+  implementing type is not a struct, MK3006 a struct that does not implement
+  the interface is used where the interface is expected, MK3018 unknown method
+  of the interface.
+* Not in 1.0.5: generic bounds (`<T: Shape>`) and interfaces implemented by enums
+  or by generic structs.
 
 ## 9. Statements and control flow
 
@@ -1028,6 +1326,72 @@ print_line("hello")
 numbers.push(4)
 config.set("app", "name", "demo")
 ```
+
+### 9.6.1 `defer` (MKOD 1.0.5, stage 4)
+
+```mkod
+fn copy(src: str, dst: str) -> bool:
+    let input = open_file(src)
+    defer close_file(input)
+    let output = open_file(dst)
+    defer close_file(output)
+    ...
+```
+
+* `defer <statement>` schedules a simple statement (a call or an assignment) to
+  run when the **enclosing block** is left: at its end, on `return`, and on
+  `break`/`continue` that leave the block.
+* Several `defer`s in one block run in reverse order (last deferred first);
+  an inner block's defers run before the outer block's.
+* `defer` is a contextual word: it is only special at the start of a statement
+  and only when it is not used as a value, so `let defer = 3` and `defer.x`
+  still work.
+* The deferred statement is type checked where it is written; the native
+  backend runs it inline on each exit path and the C++ backend uses a RAII
+  guard (`mkod::DeferGuard`).
+* Not in 1.0.5: deferred statements cannot contain `return`/`break`, and a
+  `defer` inside a loop body runs once per iteration.
+
+### 9.6.2 `Option<T>` / `Result<T, E>` and `?` (MKOD 1.0.5, stage 4)
+
+```mkod
+fn find(xs: [i32], needle: i32) -> Option<i32>:
+    for x in xs:
+        if x == needle:
+            return Some(x)
+    return None
+
+fn parse(text: str) -> Result<i32, str>:
+    if !text.is_int():
+        return Err("not a number")
+    return Ok(text.to_i32())
+
+fn sum(a: str, b: str) -> Result<i32, str>:
+    let x = parse(a)?          // Err("...") returns here
+    let y = parse(b)?
+    return Ok(x + y)
+```
+
+* `Option<T>` is `Some(value)` or `None`; `Result<T, E>` is `Ok(value)` or
+  `Err(error)`. Both are built-in generic value types - the only generic types
+  in 1.0.5 - and are written `Option<i32>` / `Result<i32, str>` in a type
+  position. `None`, `Ok` and `Err` take the open side of their type from the
+  context (`let o: Option<i32> = None`, `return Err("x")` in a function that
+  returns `Result<i32, str>`).
+* Methods - `Option`: `is_some()`, `is_none()`, `unwrap()`, `unwrap_or(value)`;
+  `Result`: `is_ok()`, `is_err()`, `unwrap()`, `unwrap_err()`,
+  `unwrap_or(value)`. `unwrap()` on `None` / `Err` panics with
+  `unwrap() on None` / `unwrap() on Err`.
+* `expr?` unwraps the payload of an `Option<T>` / `Result<T, E>` and, when
+  there is nothing to unwrap, returns the enclosing function's own `None` /
+  `Err(...)` (the error value is carried along). The function must return the
+  same family (MK3043) and, for a `Result`, the same error type (MK3044);
+  `?` on anything else is MK3042.
+* `?` is not allowed inside a loop condition or a match expression arm (MK3046)
+  - assign to a local first.
+* Not in 1.0.5: pattern matching on `Option` / `Result` (`case Some(x):`),
+  `==` on them, generic user types (`struct Pair<T>`), and combining `?` with
+  a different error type (`map_err`-style conversions).
 
 ## 10. Foreign function interface (`extern "C"`)
 
@@ -1258,25 +1622,69 @@ print(len("hello"))
   `new` are released with `delete`; library handles are released with their
   `close`/`free` method.
 
+### 12.1 Strict ownership mode (`markk --strict`, MKOD 1.0.5, stage 6)
+
+By default MKOD reports nothing about pointer lifetimes: value semantics and
+bounds checks keep a program safe. `markk --strict` (on `check`, `build` and
+`run`) adds three diagnostics for programs that name raw memory. The checks
+never change what a program means - they only reject patterns that are mistakes
+in every language that lets a program name memory - and without the flag nothing
+is reported.
+
+The checks are also switched on by `"strict": true` in `mkod.json` (the project
+file; `markk check` without a file uses the project file too) and in the
+language server by `initializationOptions.strict` or the
+`workspace/didChangeConfiguration` setting `settings.markk.strict`; a buffer whose
+project `mkod.json` has `"strict": true` gets the diagnostics as well.
+
+| Code | What `--strict` reports |
+| --- | --- |
+| MK3060 | The address of a local escapes the function: `return &x`, storing `&x` into a global, a field/element reached through a pointer or a `new` object, or capturing `&x` in a closure (the closure environment outlives the frame). |
+| MK3061 | Use after `delete`: reading a deleted name, deleting it twice, or a compound assignment (`x += 1`). Assigning to the name clears the mark. |
+| MK3062 | One call borrowing the same variable twice: `merge(x, x)` when two parameters of the callee are `ref T` (`baseName` ignores `&`, indexing and member access). |
+
+```mkod
+fn bad() -> ptr i32:
+    var x = 1
+    return &x                  // MK3060 under --strict
+
+fn use_after_delete() -> i32:
+    let n = new Node{v = 1}
+    delete n
+    return n.v                 // MK3061 under --strict
+```
+
+* A branch (`if` / `match`) only counts as deleting a name when every path did;
+  a loop body may run zero times, so the state before a loop is what holds after
+  it.
+* `defer delete n` runs when the frame ends, so it does not hide the uses of `n`
+  in the body: `defer delete n` followed by `return n.v` is clean under
+  `--strict`.
+* Not covered: lifetimes and non-lexical scopes (an address stored in a local
+  struct field is not tracked), move semantics and use-after-move.
+
 ## 13. Idioms and pitfalls
 
-### 13.1 Things that do not exist in MKOD 1.0.3
+### 13.1 Things that do not exist in MKOD 1.0.5
 
 | Missing feature | What to do instead |
 | --- | --- |
-| Generics, templates | Use concrete element types; `[T]` methods are built in. |
-| Interfaces, `impl`, traits | Plain structs + functions; `interface`/`impl` report MK2011. |
+| Generic user types (`struct Pair<T>`) | Generic *functions* exist (§5.3.1); use concrete types for structs and enums. |
+| Interface bounds (`<T: Shape>`), interfaces on enums | `interface` + `impl Interface for Type` exist (§8.7); bounds do not. |
 | Inheritance / subtyping | Compose structs; use `ptr` handles for OS objects. |
-| Closures / lambdas | Top-level functions and function values (`fn(...) -> ...`). |
 | Method/function overloading | One function per name per module. |
 | Constructors / destructors | Static factory `Type.create(...)` + `Type{...}` + `delete`. |
-| `match` as an expression | It is a statement; `return` from cases. |
+| Payload *value* patterns (`case Circle(2.0):`) | Bind the value and compare it in the arm body (`case Circle(r): if r == 2.0 ...`); only a name or `_` is allowed in a payload pattern (MK2041). |
+| `==` / `is` / `as` on an enum with payloads | `match` on the variant (MK3049). |
+| Generic payloads (`enum Tree<T>`) | Use a concrete payload type. |
+| `Option` / `Result` patterns (`case Some(x):`) | `is_some()` / `is_none()` / `unwrap()` / `unwrap_or()` and `?` (§9.6.2). |
 | Empty array literal `[]` | `var xs: [T]` (MK3030). |
+| Ownership / lifetime errors reported by default | `markk --strict` enables MK3060-MK3062 (§12.1); without it MKOD reports nothing about pointer lifetimes. |
 | Exclusive ranges `..=` | Use inclusive `..` (MK2037). |
 | Shadowing in one block | Rename the binding (MK3014). |
 | Multi-line infix expressions | Keep on one line, or wrap in `(...)`. |
 | `str` parameters in `extern "C"` | Declare `ptr u8`; the call converts. |
-| Separate compilation | One program = one translation unit. |
+| Separate compilation | The MSVC backend compiles one translation unit per module with a cached object per module (see §3, "Incremental module compilation"); there is no `import`-level interface file to edit by hand. |
 | Formatter / language server | `markk fmt <file>` normalises formatting; `markk lsp` speaks LSP (diagnostics including semantic checks on unsaved buffers, completion, hover, symbols, formatting, definition, references, rename + prepareRename, signatureHelp, workspace/symbol). |
 | Legacy `extern "C": include ... link ...` on native | Use `extern "<dll>":` (both backends) or build with `--backend=msvc`. |
 | Deflate-compressed ZIP entries in `std.zip` | `std.zip` reads and writes stored (method 0) and DEFLATE (method 8) entries: `add_text_deflated`, `add_bytes_deflated`, `entry_method`, `set_limits`. |
@@ -1343,7 +1751,7 @@ fn first_negative(values: [i32]) -> i32:
 
 ## 14. Standard library
 
-The shipped standard library contains 44 modules under `std\`. Each is imported
+The shipped standard library contains 45 modules under `std\`. Each is imported
 with `import std.<name>` (optionally `as <alias>`). All signatures below are
 public (`pub`) and are the complete module API.
 
@@ -1353,6 +1761,7 @@ public (`pub`) and are the complete module API.
 | `std.io` | console input/output |
 | `std.math` | constants and math functions |
 | `std.fs` | files, directories, paths on disk |
+| `std.file` | streaming file handles: read/write a file in parts (1.0.5) |
 | `std.path` | string path manipulation |
 | `std.env` | environment variables |
 | `std.args` | command-line arguments |
@@ -1411,11 +1820,21 @@ pub fn print_i64(value: i64) -> void           // prints i64 + newline
 pub fn print_f32(value: f32) -> void           // prints f32 + newline
 pub fn print_f64(value: f64) -> void           // prints f64 + newline
 pub fn print_line(text: ptr u8) -> void        // prints a string + newline
+pub fn print_line() -> void                    // empty line (1.0.5)
+pub fn print_line(value: i32) -> void          // 1.0.5 overloads:
+pub fn print_line(value: i64) -> void          //   i32, i64, f32, f64, bool, char
+pub fn print_line(value: f32) -> void
+pub fn print_line(value: f64) -> void
+pub fn print_line(value: bool) -> void         // prints true / false
+pub fn print_line(value: char) -> void         // prints the UTF-8 character
 pub fn write(text: ptr u8) -> void             // prints a string, no newline
 ```
 
 `print_line` / `write` accept a `str` argument through the implicit `str ->
-ptr u8` conversion (`.c_str()`).
+ptr u8` conversion (`.c_str()`). `print_line` is overloaded (MKOD 1.0.5): the
+compiler picks the overload by the argument type, so `print_line(42)`,
+`print_line(3.5)`, `print_line(true)` and `print_line('A')` all work without a
+manual conversion.
 
 Console and keyboard input (MKOD 1.0.4):
 
@@ -1449,14 +1868,50 @@ if io.try_read_i32(&age):
 ```mkod
 pub const PI: f64 = 3.141592653589793
 pub const E: f64  = 2.718281828459045
+pub const TAU: f64 = 6.283185307179586        // 1.0.5
 
 pub fn abs(value: i32) -> i32
 pub fn min(a: i32, b: i32) -> i32
 pub fn max(a: i32, b: i32) -> i32
 pub fn sign(value: i32) -> i32                 // -1, 0 or 1
-pub fn sqrt(x: f64) -> f64                     // links math.h
+
+// MKOD 1.0.5 overloads: i64 and f64
+pub fn abs(value: i64) -> i64
+pub fn abs(value: f64) -> f64
+pub fn min(a: i64, b: i64) -> i64
+pub fn max(a: i64, b: i64) -> i64
+pub fn min(a: f64, b: f64) -> f64
+pub fn max(a: f64, b: f64) -> f64
+
+// MKOD 1.0.5: trigonometry (radians), powers, logarithms, rounding.
+// Implemented in the runtime (rt_math.cpp), so both backends support them.
+pub fn sin(x: f64) -> f64
+pub fn cos(x: f64) -> f64
+pub fn tan(x: f64) -> f64
+pub fn asin(x: f64) -> f64
+pub fn acos(x: f64) -> f64
+pub fn atan(x: f64) -> f64
+pub fn atan2(y: f64, x: f64) -> f64
+pub fn sinh(x: f64) -> f64
+pub fn cosh(x: f64) -> f64
+pub fn tanh(x: f64) -> f64
+pub fn deg2rad(degrees: f64) -> f64
+pub fn rad2deg(radians: f64) -> f64
+pub fn sqrt(x: f64) -> f64
+pub fn cbrt(x: f64) -> f64
 pub fn pow(base: f64, exponent: f64) -> f64
+pub fn exp(x: f64) -> f64
+pub fn log(x: f64) -> f64                      // natural logarithm
+pub fn log2(x: f64) -> f64
+pub fn log10(x: f64) -> f64
+pub fn hypot(x: f64, y: f64) -> f64
 pub fn floor(x: f64) -> f64
+pub fn ceil(x: f64) -> f64
+pub fn round(x: f64) -> f64                    // halves away from zero
+pub fn trunc(x: f64) -> f64
+pub fn fmod(x: f64, y: f64) -> f64
+pub fn is_nan(x: f64) -> bool
+pub fn is_inf(x: f64) -> bool
 ```
 
 ### 14.4 `std.fs`
@@ -3031,6 +3486,54 @@ if pad.connected && pad.pressed(devices.BUTTON_A):
     devices.gamepad_vibrate(0, 40000, 20000)
 ```
 
+### 14.45 `std.file` (MKOD 1.0.5)
+
+Streaming file access: open a file once and read or write it in parts.
+`std.fs` still reads and writes whole files; `std.file` keeps a handle open.
+
+```mkod
+pub struct File:
+    handle: ptr
+    pub fn is_open(self) -> bool
+    pub fn read_text(self, max_bytes: i64) -> str    // "" at end of file
+    pub fn read_line(self) -> str                    // without the line ending
+    pub fn read_all(self) -> str                     // everything that is left
+    pub fn read_bytes(self, max_bytes: i64) -> [u8]
+    pub fn write(self, text: str) -> i64             // bytes written
+    pub fn write_line(self, text: str) -> i64        // text + "\n"
+    pub fn write_bytes(self, data: [u8]) -> i64
+    pub fn seek(self, offset: i64) -> i64            // absolute position or -1
+    pub fn seek_from(self, offset: i64, origin: i32) -> i64  // 0 start, 1 cur, 2 end
+    pub fn tell(self) -> i64
+    pub fn size(self) -> i64                         // keeps the position
+    pub fn flush(self) -> bool
+    pub fn eof(self) -> bool
+    pub fn failed(self) -> bool
+    pub fn close(self) -> bool
+
+pub fn open(path: str, mode: str) -> File            // "r", "rb", "w", "wb",
+                                                     // "a", "ab", "r+", "w+", "a+"
+pub fn open_read(path: str) -> File                  // "rb"
+pub fn open_write(path: str) -> File                 // "wb"
+pub fn open_append(path: str) -> File                // "ab"
+pub fn copy_parts(source: str, target: str) -> i64   // 64 KiB chunks, -1 on error
+```
+
+```mkod
+import std.file
+
+let out = file.open_write("log.txt")
+out.write_line("first")
+out.write_line("second")
+out.close()
+
+let inp = file.open_read("log.txt")
+if inp.is_open():
+    let chunk = inp.read_text(4)
+    let rest = inp.read_all()
+    inp.close()
+```
+
 ## 15. Diagnostics
 
 Every diagnostic has a stable code. The ranges:
@@ -3053,9 +3556,11 @@ Frequent codes:
 | MK1003 / MK1004 / MK1005 | unterminated string / char, or char not length 1 |
 | MK1006 | tab used for indentation (warning) |
 | MK2001 / MK2002 / MK2003 | expected token / expected newline / unexpected token at top level |
-| MK2011 | `interface` or `impl` used (not part of MKOD 1.0.x) |
+| MK2011 | retired in 1.0.5: `interface` / `impl` are implemented (no longer reported) |
+| MK2013 | malformed declaration or lambda (parameter name, `:`, missing body) |
 | MK2022 | `const` without initialiser |
 | MK2037 | exclusive range `..=` (use `..`) |
+| MK2041 | payload pattern needs a binding name or `_` (`case Circle(2.0):` is not supported) |
 | MK3001 / MK3002 | `break` / `continue` outside a loop |
 | MK3003 | unknown identifier / unknown function |
 | MK3004 | unknown type |
@@ -3070,6 +3575,8 @@ Frequent codes:
 | MK3016 | invalid `case` pattern |
 | MK3017 | operator/operand type error (also `len` on a non-container) |
 | MK3018 | type has no such method, or builtin method arity/type error |
+| MK3019 | a type parameter of a generic function cannot be inferred |
+| MK3020 | a generic function is used as a value (it can only be called) |
 | MK3022 | invalid cast |
 | MK3024 | value cannot be interpolated into a string |
 | MK3025 | `for` over a float range |
@@ -3080,6 +3587,28 @@ Frequent codes:
 | MK3031 | `new` with constructor arguments (use `new T{...}`) |
 | MK3032 | type cannot be iterated with `for ... in` |
 | MK3033 | fixed-array length must be a positive constant |
+| MK3034 | `self` used or declared outside a method |
+| MK3035 | a struct field is initialised twice in `Type{...}` |
+| MK3036 | a struct does not implement a method of the interface |
+| MK3037 | the value of an enum variant is not a constant integer expression |
+| MK3038 | the method signature does not match the interface |
+| MK3039 | `impl X for T` names something that is not an interface |
+| MK3040 | `impl X for T` names something that is not a struct |
+| MK3041 | `defer` expects a simple statement (a call, an assignment or a binding) |
+| MK3042 | `?` applied to something that is not an `Option` or a `Result` |
+| MK3043 | `?` needs the enclosing function to return the same `Option` / `Result` family |
+| MK3044 | `?` cannot propagate a different error type |
+| MK3045 | wrong number of type arguments (`Option` 1, `Result` 2, other types 0) |
+| MK3046 | `?` inside a loop condition or a `match` expression arm |
+| MK3047 | variant arity / a variant used as a value, or a value called as a constructor |
+| MK3048 | a payload pattern binds a different number of values than the variant carries |
+| MK3049 | `==`, `!=`, `is` or `as` on an enum that carries data (use `match`) |
+| MK3070 | `await` outside an `async fn` (or `main`) |
+| MK3071 | `await` applied to an expression that returns nothing |
+| MK3050 | a lambda written directly as an argument of an `extern "C"` function-pointer parameter (pass a named function) |
+| MK3060 | `--strict`: the address of a local escapes the function (see 12.1) |
+| MK3061 | `--strict`: use of a name after `delete` (including a second `delete`) |
+| MK3062 | `--strict`: one call borrows the same variable twice (`f(x, x)` with two `ref` parameters) |
 | MK4002 / MK4003 | module not found / cyclic import |
 | MK4005 / MK4008 | missing `main` / invalid `main` signature |
 | MK4006 | declaration is private to its module |

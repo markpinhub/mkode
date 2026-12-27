@@ -148,7 +148,7 @@ add_test(NAME mkod_extension_activation
         -Test ${CMAKE_SOURCE_DIR}/extensions/vscode/test/activation.test.js)
 set_tests_properties(mkod_extension_activation PROPERTIES SKIP_RETURN_CODE 77)
 
-set(MKOD_VSIX ${CMAKE_SOURCE_DIR}/dist/mkod-1.0.4/extensions/vscode/mkod-1.0.4.vsix)
+set(MKOD_VSIX ${CMAKE_SOURCE_DIR}/dist/mkod-1.0.5/extensions/vscode/mkod-1.0.5.vsix)
 if(EXISTS "${MKOD_VSIX}")
     add_test(NAME mkod_extension_vsix_check
         COMMAND powershell -NoProfile -ExecutionPolicy Bypass
@@ -158,7 +158,7 @@ if(EXISTS "${MKOD_VSIX}")
     set_tests_properties(mkod_extension_vsix_check PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-set(MKOD_SETUP_EXE ${CMAKE_SOURCE_DIR}/dist/MKOD-1.0.4-Setup.exe)
+set(MKOD_SETUP_EXE ${CMAKE_SOURCE_DIR}/dist/MKOD-1.0.5-Setup.exe)
 if(EXISTS "${MKOD_SETUP_EXE}")
     add_test(NAME mkod_versions_installer
         COMMAND powershell -NoProfile -ExecutionPolicy Bypass
@@ -201,7 +201,7 @@ if(MKOD_VSDEVCMD)
     endfunction()
 
     # Build and run the same program with the native AND the MSVC backend and
-    # require identical output (plus an expected marker). MKOD 1.0.4.
+    # require identical output (plus an expected marker). MKOD 1.0.5.
     # Optional: 4th argument = file used as stdin, 5th = "pipe" to feed stdin
     # through a pipe instead of a file redirection.
     function(mkod_add_both_test name source expected)
@@ -228,6 +228,26 @@ if(MKOD_VSDEVCMD)
         ${CMAKE_CURRENT_SOURCE_DIR}/std/import_all_test.mkod "all_import_ok=true")
     mkod_add_both_test(mkod_both_name_shadow
         ${CMAKE_CURRENT_SOURCE_DIR}/std/name_shadow_test.mkod "name_shadow_ok=true")
+    mkod_add_both_test(mkod_both_name_shadow_math
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/name_shadow_math_test.mkod "name_shadow_math_ok=true")
+    mkod_add_both_test(mkod_both_generics
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/generics_test.mkod "generics_ok=true")
+    mkod_add_both_test(mkod_both_interfaces
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/interface_test.mkod "interface_ok=true")
+    mkod_add_both_test(mkod_both_match_expr
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/match_expr_test.mkod "match_expr_ok=true")
+    mkod_add_both_test(mkod_both_defer
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/defer_test.mkod "defer_ok=true")
+    mkod_add_both_test(mkod_both_closure
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/closure_test.mkod "closure_ok=true")
+    mkod_add_both_test(mkod_both_ptr_local
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/ptr_local_test.mkod "ptr_local_ok=true")
+    mkod_add_both_test(mkod_both_ptr_index
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/ptr_index_test.mkod "ptr_index_ok=true")
+    mkod_add_both_test(mkod_both_option_result
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/option_result_test.mkod "option_result_ok=true")
+    mkod_add_both_test(mkod_both_async
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/async_test.mkod "async_ok=true")
     mkod_add_both_test(mkod_both_io_input
         ${CMAKE_CURRENT_SOURCE_DIR}/std/io_input_test.mkod "io_input_ok=true"
         ${CMAKE_CURRENT_SOURCE_DIR}/std/data/io_input.txt)
@@ -249,6 +269,18 @@ if(MKOD_VSDEVCMD)
         ${CMAKE_CURRENT_SOURCE_DIR}/web/websocket_headers_test.mkod "ws_headers_ok=true")
     mkod_add_both_test(mkod_both_devices
         ${CMAKE_CURRENT_SOURCE_DIR}/std/devices_test.mkod "devices_ok=true")
+    mkod_add_both_test(mkod_both_math
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/math_test.mkod "math_ok=true")
+    mkod_add_both_test(mkod_both_print_line
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/print_line_test.mkod "print_line_ok=true")
+    mkod_add_both_test(mkod_both_enum_cast
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/enum_cast_test.mkod "enum_cast_ok=true")
+    mkod_add_both_test(mkod_both_enum_payload
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/enum_payload_test.mkod "enum_payload_ok=true")
+    mkod_add_both_test(mkod_both_file
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/file_test.mkod "file_ok=true")
+    mkod_add_both_test(mkod_both_str_escape
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/str_escape_test.mkod "str_escape_ok=true")
 
     mkod_add_e2e_test(mkod_e2e_hello
         ${CMAKE_SOURCE_DIR}/examples/hello.mkod "Hello, MKOD!")
@@ -324,6 +356,16 @@ if(MKOD_VSDEVCMD)
             -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_panic_location.ps1
             -Markk $<TARGET_FILE:markk>
             -WorkDir ${CMAKE_BINARY_DIR}/panic-location)
+    add_test(NAME mkod_strict_ownership
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_strict_ownership.ps1
+            -Markk $<TARGET_FILE:markk>
+            -WorkDir ${CMAKE_BINARY_DIR}/strict-ownership)
+    add_test(NAME mkod_incremental
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_incremental.ps1
+            -Markk $<TARGET_FILE:markk>
+            -WorkDir ${CMAKE_BINARY_DIR}/incremental)
     add_test(NAME mkod_debug_map
         COMMAND powershell -NoProfile -ExecutionPolicy Bypass
             -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_debug_map.ps1

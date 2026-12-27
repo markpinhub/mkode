@@ -9,7 +9,7 @@ param(
 )
 
 # Build the same MKOD program with the native and the MSVC backend, run both
-# and require identical output plus the expected marker (MKOD 1.0.4).
+# and require identical output plus the expected marker (MKOD 1.0.5).
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 

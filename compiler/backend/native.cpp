@@ -38,7 +38,7 @@ namespace mkod {
 namespace {
 
 #ifndef MKOD_VERSION
-#define MKOD_VERSION "1.0.4"
+#define MKOD_VERSION "1.0.5"
 #endif
 
 void appendU16(std::vector<uint8_t>& out, uint16_t value) {
@@ -1176,6 +1176,14 @@ private:
     bool compileFor(const ForStmt& stmt);
     bool compileForIn(const ForInStmt& stmt);
     bool compileMatch(const std::shared_ptr<MatchStmt>& stmt);
+    // MKOD 1.0.5 stage 4: `defer` - one list of deferred statements per block.
+    std::vector<std::vector<StmtPtr>> deferStack_;
+    std::vector<size_t> loopDeferDepth_;
+    bool emitDefersFrom(size_t depth);
+    // MKOD 1.0.5 stage 3: shared case test + match as an expression.
+    bool compileCaseCondition(const CasePattern& pattern, int subjectSlot, const TypePtr& subjectT,
+                              int nextLabel);
+    bool compileMatchExpr(const std::shared_ptr<MatchExpr>& expr);
     bool compileExpr(const ExprPtr& expr);
     bool compileExprCoerced(const ExprPtr& expr, const TypePtr& to);
     bool compileBinary(const BinaryExpr& bin);
@@ -1186,6 +1194,10 @@ private:
     bool canInlineTiny(const FuncInfo* fn);
     bool inlineTiny(const FuncInfo* fn, const std::vector<int>& slots);
     bool compileBuiltinCall(const CallExpr& call, const BuiltinCall& builtin);
+    // MKOD 1.0.5 stage 4: Option<T> / Result<T, E> constructors, methods and `?`.
+    bool compileOptionBuiltin(const CallExpr& call, const BuiltinCall& builtin);
+    bool compileCtorValue(const Expr* node, const std::string& op, const ExprPtr& arg);
+    bool compileTry(const std::shared_ptr<TryExpr>& t);
     bool compileAssign(const std::shared_ptr<AssignStmt>& assign);
     LValue compileLValue(const ExprPtr& expr, bool& ok);
     bool compileAddressOf(const ExprPtr& expr);
@@ -1217,6 +1229,11 @@ private:
     bool isStructTypeOf(const TypePtr& t) const { return t && t->kind == TypeKind::Struct; }
     bool isArrayTypeOf(const TypePtr& t) const { return t && t->kind == TypeKind::Array; }
     bool isEnumTypeOf(const TypePtr& t) const { return t && t->kind == TypeKind::Enum; }
+    // MKOD 1.0.5 stage 3(b): enums with payload variants.
+    static bool isPayloadEnum(const TypePtr& t);
+    int enumBlockSize(const TypePtr& t) const;
+    bool compileEnumCtor(const EnumCtorInfo& ctor, const std::vector<ExprPtr>& args);
+    bool bindCasePayload(const CasePattern& pattern, int subjectSlot, const TypePtr& subjectT);
 
     const SemaResult& sema_;
     std::string outputPath_;
@@ -1257,6 +1274,15 @@ private:
     int maxLocalOffset_ = 0;
     size_t framePatch_ = 0;
     const FuncInfo* currentFunction_ = nullptr;
+    // MKOD 1.0.5 stage 5: closures. `envLocal_` holds the environment pointer of
+    // the lambda being compiled (passed in R10), and `currentLambda_` is that
+    // lambda, so a nested lambda can forward a value from its own environment.
+    int envLocal_ = -1;
+    const FuncInfo* currentLambda_ = nullptr;
+    bool emitCaptureValue(const CaptureInfo& cap);
+    // MKOD 1.0.5 stage 5: replaces the closure in `slot` with the bare code
+    // address an extern "C" function pointer parameter expects.
+    bool emitRawFnFromSlot(int slot, const SourceLoc& loc);
     int tempCounter_ = 0;
     std::vector<const FuncInfo*> inlineStack_;
     int inlineDepth_ = 0;
@@ -1334,6 +1360,13 @@ void NativeCompiler::emitCallImport(int slot) {
 }
 
 void NativeCompiler::emitCallFunction(const FuncInfo* target) {
+    // MKOD 1.0.5 stage 5: a lambda reads its environment pointer from R10, so a
+    // direct call (never produced for a source-level lambda, but possible for
+    // one reached through the function pool) passes a null environment.
+    if (target != nullptr && target->isLambda) {
+        xorEaxEax();
+        movRegReg(R10, RAX);
+    }
     u8(0xE8);
     const size_t at = here();
     u32(0);
@@ -1341,8 +1374,79 @@ void NativeCompiler::emitCallFunction(const FuncInfo* target) {
 }
 
 void NativeCompiler::emitLoadFuncAddress(const FuncInfo* target) {
+    // MKOD 1.0.5 stage 5: a function value is a {code, env} fat pointer, so a
+    // named function becomes a closure with a null environment.
+    const int slot = allocTemp();
+    runtimeCall("mk_nat_alloc", 1, [&]() {
+        movRegImm64(RAX, 16); putArg(0);
+    });
+    storeRaxLocal(slot);
     const size_t at = leaRegRip(RAX);
     addrFixes_.push_back({at, target});
+    loadRegMem64(RCX, RBP, -slot);
+    storeRegMem64(RCX, 0, RAX);
+    xorEaxEax();
+    loadRegMem64(RCX, RBP, -slot);
+    storeRegMem64(RCX, 8, RAX);
+    loadRaxLocal(slot);
+}
+
+// MKOD 1.0.5 stage 5: loads the value a closure captures into RAX. When the
+// enclosing function is itself a lambda that captured the same name, the value
+// is forwarded from its own environment; otherwise it is a local of the
+// enclosing function (or `self`).
+bool NativeCompiler::emitCaptureValue(const CaptureInfo& cap) {
+    if (currentLambda_ != nullptr && envLocal_ >= 0) {
+        auto found = sema_.lambdaCaptures.find(currentLambda_);
+        if (found != sema_.lambdaCaptures.end()) {
+            for (size_t i = 0; i < found->second.size(); ++i) {
+                if (found->second[i].name != cap.name) continue;
+                loadRaxLocal(envLocal_);
+                loadRegMem64(RAX, RAX, static_cast<int32_t>(i * 8));
+                origin_ = StrOrigin::Unknown;
+                return true;
+            }
+        }
+    }
+    const int offset = findLocal(cap.name == "self" ? std::string("self") : cap.name);
+    if (offset < 0) {
+        return fail("native backend: cannot capture '" + cap.name + "'");
+    }
+    loadRaxLocal(offset);
+    origin_ = StrOrigin::Unknown;
+    return true;
+}
+
+// MKOD 1.0.5 stage 5: an extern "C" parameter of function type keeps the plain C
+// function-pointer ABI (mk_thread_spawn takes a bare code address), so the
+// closure in `slot` is replaced by its code pointer. A closure that captured
+// values has no C equivalent and panics; a null value passes a null pointer.
+bool NativeCompiler::emitRawFnFromSlot(int slot, const SourceLoc& loc) {
+    const int storeNull = newLabel();
+    const int takeCode = newLabel();
+    const int done = newLabel();
+    loadRaxLocal(slot);
+    testRaxRax();
+    jumpIfZero(storeNull);
+    loadRegMem64(RCX, RAX, 8);   // environment pointer
+    movRegReg(RAX, RCX);
+    testRaxRax();
+    jumpIfZero(takeCode);
+    {
+        const std::string site = siteKey(loc);
+        runtimeCall("mk_rt_panic_extern_closure", 1, [&]() { emitSiteArg(site, 0); });
+    }
+    bindLabel(takeCode);
+    loadRaxLocal(slot);
+    loadRegMem64(RAX, RAX, 0);   // code pointer
+    storeRaxLocal(slot);
+    jumpTo(done);
+    bindLabel(storeNull);
+    xorEaxEax();
+    storeRaxLocal(slot);
+    bindLabel(done);
+    origin_ = StrOrigin::Unknown;
+    return true;
 }
 
 void NativeCompiler::emitCallAlignment(bool& padded) {
@@ -1433,11 +1537,79 @@ int NativeCompiler::elementKind(const TypePtr& elem) {
         case TypeKind::Float: return elem->bits <= 32 ? 8 : 9;
         case TypeKind::String: return 10;
         case TypeKind::Enum: {
+            // MKOD 1.0.5 stage 3(b): an enum with data is a block pointer.
+            if (isPayloadEnum(elem)) return 11;
             TypePtr base = enumBase(elem);
             return base ? elementKind(base) : 5;
         }
         default: return 11;
     }
+}
+
+bool NativeCompiler::isPayloadEnum(const TypePtr& t) {
+    if (!t || t->kind != TypeKind::Enum || t->decl == nullptr) return false;
+    const auto* info = static_cast<const EnumInfo*>(t->decl);
+    return info != nullptr && info->hasPayload;
+}
+
+// MKOD 1.0.5 stage 3(b): a payload enum is a heap block `{tag, payload...}`.
+int NativeCompiler::enumBlockSize(const TypePtr& t) const {
+    if (!isPayloadEnum(t)) return 8;
+    const auto* info = static_cast<const EnumInfo*>(t->decl);
+    return 8 * (1 + info->payloadSlots);
+}
+
+bool NativeCompiler::compileEnumCtor(const EnumCtorInfo& ctor, const std::vector<ExprPtr>& args) {
+    if (ctor.info == nullptr || ctor.variant < 0 ||
+        static_cast<size_t>(ctor.variant) >= ctor.info->variants.size())
+        return fail("native backend: unresolved enum constructor");
+    const VariantInfo& v = ctor.info->variants[static_cast<size_t>(ctor.variant)];
+    const int size = 8 * (1 + ctor.info->payloadSlots);
+    std::vector<int> slots;
+    for (size_t i = 0; i < args.size() && i < v.payloadTypes.size(); ++i) {
+        if (!compileExprCoerced(args[i], v.payloadTypes[i])) return false;
+        cloneValue(v.payloadTypes[i]);
+        const int slot = allocTemp();
+        storeRaxLocal(slot);
+        slots.push_back(slot);
+    }
+    runtimeCall("mk_nat_alloc", 1, [&]() {
+        movRegImm64(RAX, static_cast<uint64_t>(size));
+        putArg(0);
+    });
+    const int blockSlot = allocTemp();
+    storeRaxLocal(blockSlot);
+    loadRegMem64(RCX, RBP, -blockSlot);
+    movRegImm64(RAX, static_cast<uint64_t>(v.value));
+    storeRegMem64(RCX, 0, RAX);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        loadRegMem64(RCX, RBP, -blockSlot);
+        loadRaxLocal(slots[i]);
+        storeRegMem64(RCX, static_cast<int32_t>(8 * (i + 1)), RAX);
+    }
+    loadRaxLocal(blockSlot);
+    return true;
+}
+
+// MKOD 1.0.5 stage 3(b): after a payload pattern matched, copy each bound value
+// into its own local (`case Circle(r):`).
+bool NativeCompiler::bindCasePayload(const CasePattern& pattern, int subjectSlot,
+                                     const TypePtr& subjectT) {
+    if (pattern.kind != PatternKind::EnumVariant || pattern.bindings.empty()) return true;
+    if (!isPayloadEnum(subjectT)) return true;
+    const auto* info = static_cast<const EnumInfo*>(subjectT->decl);
+    const VariantInfo* v = info ? info->findVariant(pattern.variant) : nullptr;
+    if (v == nullptr) return true;
+    for (size_t i = 0; i < pattern.bindings.size() && i < v->payloadTypes.size(); ++i) {
+        if (pattern.bindings[i].empty()) continue;   // '_'
+        loadRaxLocal(subjectSlot);
+        loadRegMem64(RAX, RAX, static_cast<int32_t>(8 * (i + 1)));
+        cloneValue(v->payloadTypes[i]);
+        const int offset = allocLocal(pattern.bindings[i], v->payloadTypes[i]);
+        if (offset < 0) return false;
+        storeRaxLocal(offset);
+    }
+    return true;
 }
 
 int NativeCompiler::structSize(const TypePtr& t) {
@@ -1694,6 +1866,9 @@ bool NativeCompiler::writePe() {
 
 void NativeCompiler::canonicalize(const TypePtr& type) {
     if (!type) return;
+    // MKOD 1.0.5 stage 3(b): an enum with data is a block pointer - the value in
+    // RAX must not be narrowed to the enum's base integer.
+    if (isPayloadEnum(type)) return;
     TypePtr t = type;
     if (t->kind == TypeKind::Enum) {
         TypePtr base = enumBase(t);
@@ -1829,6 +2004,27 @@ bool NativeCompiler::defaultInit(const TypePtr& type) {
         runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0); });
         return true;
     }
+    // MKOD 1.0.5 stage 5: a closure is a heap block of {code, env}; an
+    // uninitialised one is a zeroed block, so calling it panics like the MSVC
+    // backend instead of jumping through a null pointer.
+    if (isFunctionType(type)) {
+        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, 16); putArg(0); });
+        return true;
+    }
+    // MKOD 1.0.5 stage 4: an uninitialised Option / Result is the empty one
+    // (None / Err), a zeroed block of 2 / 3 slots.
+    if (isOptionType(type) || isResultType(type)) {
+        const int size = isResultType(type) ? 24 : 16;
+        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0); });
+        return true;
+    }
+    // MKOD 1.0.5 stage 3(b): an enum with data is a zeroed `{tag, payload...}`
+    // block (the first variant with no values).
+    if (isPayloadEnum(type)) {
+        const int size = enumBlockSize(type);
+        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0); });
+        return true;
+    }
     xorEaxEax();
     return true;
 }
@@ -1856,6 +2052,42 @@ bool NativeCompiler::cloneValue(const TypePtr& type) {
     }
     if (isStructTypeOf(type)) {
         const int size = structSize(type);
+        runtimeCall("mk_nat_memdup", 2, [&]() {
+            putArg(0);
+            movRegImm64(RAX, static_cast<uint64_t>(size));
+            putArg(1);
+        });
+        return true;
+    }
+    // MKOD 1.0.5 stage 5: a closure value is a block of {code, env}. Copying it
+    // keeps value semantics; a null value (an unassigned `fn` variable) stays
+    // null.
+    if (isFunctionType(type)) {
+        const int skip = newLabel();
+        testRaxRax();
+        jumpIfZero(skip);
+        runtimeCall("mk_nat_memdup", 2, [&]() {
+            putArg(0);
+            movRegImm64(RAX, 16);
+            putArg(1);
+        });
+        bindLabel(skip);
+        return true;
+    }
+    // MKOD 1.0.5 stage 4: an Option / Result value is a block of 2 / 3 slots.
+    if (isOptionType(type) || isResultType(type)) {
+        const int size = isResultType(type) ? 24 : 16;
+        runtimeCall("mk_nat_memdup", 2, [&]() {
+            putArg(0);
+            movRegImm64(RAX, static_cast<uint64_t>(size));
+            putArg(1);
+        });
+        return true;
+    }
+    // MKOD 1.0.5 stage 3(b): an enum with data is a block too - copy it so the
+    // variant and its values keep value semantics.
+    if (isPayloadEnum(type)) {
+        const int size = enumBlockSize(type);
         runtimeCall("mk_nat_memdup", 2, [&]() {
             putArg(0);
             movRegImm64(RAX, static_cast<uint64_t>(size));
@@ -1989,6 +2221,15 @@ NativeCompiler::LValue NativeCompiler::compileLValue(const ExprPtr& expr, bool& 
     if (expr->kind == ExprKind::Ident) {
         auto id = std::static_pointer_cast<IdentExpr>(expr);
         const TypePtr type = sema_.typeOf(expr.get());
+        // MKOD 1.0.5 stage 5: a captured variable lives in the closure
+        // environment block, so its address is `env + slot * 8`.
+        auto capIt = sema_.captureIndex.find(expr.get());
+        if (capIt != sema_.captureIndex.end() && envLocal_ >= 0) {
+            loadRaxLocal(envLocal_);
+            const int disp = capIt->second * 8;
+            if (disp != 0) addRegImm(RAX, disp);
+            lv.type = type; lv.mode = LMode::Slot64; ok = true; return lv;
+        }
         const int offset = findLocal(id->name);
         if (offset >= 0) {
             leaRegMem(RAX, RBP, -offset);
@@ -2077,12 +2318,14 @@ NativeCompiler::LValue NativeCompiler::compileLValue(const ExprPtr& expr, bool& 
             movRegReg(RCX, RAX);                    // rcx = index
             loadRaxLocal(baseSlot);                 // rax = pointer
             if (stride != 1) {
+                // The element offset is `index * stride`: the index has to be
+                // scaled, not the base pointer (scaling the pointer produced a
+                // wild address and an access violation as soon as a `ptr T`
+                // parameter was indexed with `p[i]`).
                 movRegImm64(RDX, static_cast<uint64_t>(stride));
-                imulRegReg(RAX, RDX);
-                addRegReg(RAX, RCX);
-            } else {
-                addRegReg(RAX, RCX);
+                imulRegReg(RCX, RDX);               // rcx = index * stride
             }
+            addRegReg(RAX, RCX);                    // rax = pointer + offset
             lv.type = elem;
             if (isStringTypeOf(elem)) lv.mode = LMode::StringObj;
             else if (isStructTypeOf(elem) || isArrayTypeOf(elem)) lv.mode = LMode::StructBlock;
@@ -2207,6 +2450,31 @@ bool NativeCompiler::compileExprCoerced(const ExprPtr& expr, const TypePtr& to) 
             });
             effectiveFrom = makePointerType(nullptr);
         }
+    } else if (conv == ConvKind::Interface) {
+        // MKOD 1.0.5 stage 2: a struct becomes a fat interface value: a
+        // 16-byte box {data pointer, implementation tag}. The struct value is
+        // already a pointer to its field block in this backend.
+        const auto* iface = to ? static_cast<const InterfaceInfo*>(to->decl) : nullptr;
+        const StructInfo* st = isStructTypeOf(from) ? static_cast<const StructInfo*>(from->decl)
+                                                    : nullptr;
+        const int tag = sema_.implTagOf(iface, st);
+        if (iface == nullptr || st == nullptr || tag == 0)
+            return fail("native backend: interface conversion without an impl block");
+        const int dataSlot = allocTemp();
+        storeRaxLocal(dataSlot);
+        runtimeCall("mk_nat_alloc", 1, [&]() {
+            movRegImm64(RAX, 16); putArg(0);
+        });
+        const int boxSlot = allocTemp();
+        storeRaxLocal(boxSlot);
+        loadRegMem64(RCX, RBP, -boxSlot);
+        loadRaxLocal(dataSlot);
+        storeRegMem64(RCX, 0, RAX);
+        loadRegMem64(RCX, RBP, -boxSlot);
+        movRegImm64(RAX, static_cast<uint64_t>(tag));
+        storeRegMem64(RCX, 8, RAX);
+        loadRaxLocal(boxSlot);
+        effectiveFrom = to;
     } else if (conv == ConvKind::Str || (isStringTypeOf(to) && !isStringTypeOf(from))) {
         emitValueToStr(from);
         effectiveFrom = makeStringType();
@@ -2288,11 +2556,24 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
         }
 
         case ExprKind::Ident: {
+            // MKOD 1.0.5 stage 4: the bare `None` constructor.
+            if (sema_.builtinCtors.count(expr.get()) != 0) {
+                return compileCtorValue(expr.get(), "optNone", nullptr);
+            }
             if (const FuncInfo* fn = sema_.funcValueOf(expr.get())) {
                 emitLoadFuncAddress(fn);
                 return true;
             }
             auto id = std::static_pointer_cast<IdentExpr>(expr);
+            // MKOD 1.0.5 stage 5: a captured variable lives in the closure
+            // environment, not in a local of this function.
+            auto capIt = sema_.captureIndex.find(expr.get());
+            if (capIt != sema_.captureIndex.end() && envLocal_ >= 0) {
+                loadRaxLocal(envLocal_);
+                loadRegMem64(RAX, RAX, static_cast<int32_t>(capIt->second * 8));
+                origin_ = StrOrigin::Unknown;
+                return true;
+            }
             const int offset = findLocal(id->name);
             if (offset >= 0) { loadRaxLocal(offset); return true; }
             auto found = sema_.identNames.find(id.get());
@@ -2307,6 +2588,14 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
             return fail("native backend: unknown identifier '" + id->name + "'");
         }
         case ExprKind::Self: {
+            // MKOD 1.0.5 stage 5: `self` captured by a closure in a method.
+            auto capIt = sema_.captureIndex.find(expr.get());
+            if (capIt != sema_.captureIndex.end() && envLocal_ >= 0) {
+                loadRaxLocal(envLocal_);
+                loadRegMem64(RAX, RAX, static_cast<int32_t>(capIt->second * 8));
+                origin_ = StrOrigin::Unknown;
+                return true;
+            }
             const int offset = findLocal("self");
             if (offset < 0) return fail("native backend: 'self' outside a method");
             loadRaxLocal(offset);
@@ -2318,6 +2607,45 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
         case ExprKind::Cast: {
             auto cast = std::static_pointer_cast<CastExpr>(expr);
             TypePtr to = sema_.typeOf(expr.get());
+            // MKOD 1.0.5: `n as Color` is checked: the value must equal one of
+            // the variant values, otherwise mk_rt_panic_enum reports it (the
+            // MSVC backend emits mkod::castToEnum with the same message).
+            if (to && to->kind == TypeKind::Enum && to->decl != nullptr) {
+                TypePtr from = sema_.typeOf(cast->expr.get());
+                if (from && (from->kind == TypeKind::Int || from->kind == TypeKind::Uint)) {
+                    if (!compileExpr(cast->expr)) return false;
+                    canonicalize(from);
+                    const auto* info = static_cast<const EnumInfo*>(to->decl);
+                    const int slot = allocTemp();
+                    storeRaxLocal(slot);
+                    const int ok = newLabel();
+                    for (const VariantInfo& v : info->variants) {
+                        loadRaxLocal(slot);
+                        if (v.value >= -2147483648LL && v.value <= 2147483647LL) {
+                            cmpRegImm(RAX, static_cast<int32_t>(v.value));
+                        } else {
+                            movRegImm64(R11, static_cast<uint64_t>(v.value));
+                            cmpRegReg(RAX, R11);
+                        }
+                        jumpCc(0x4, ok);   // je
+                    }
+                    const std::string site = siteKey(cast->loc);
+                    runtimeCall("mk_rt_panic_enum", 3, [&]() {
+                        emitSiteArg(info->name, 0);
+                        loadRaxLocal(slot);
+                        putArg(1);
+                        if (site.empty()) {
+                            xorEaxEax();
+                            putArg(2);
+                        } else {
+                            emitSiteArg(site, 2);
+                        }
+                    });
+                    bindLabel(ok);
+                    loadRaxLocal(slot);
+                    return true;
+                }
+            }
             return compileExprCoerced(cast->expr, to);
         }
         case ExprKind::Index: {
@@ -2401,6 +2729,12 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
         }
         case ExprKind::Member: {
             auto m = std::static_pointer_cast<MemberExpr>(expr);
+            // MKOD 1.0.5 stage 3(b): `Shape.Point` - a variant without data in
+            // an enum that has payload variants.
+            auto enumCtor = sema_.enumCtors.find(expr.get());
+            if (enumCtor != sema_.enumCtors.end()) {
+                return compileEnumCtor(enumCtor->second, std::vector<ExprPtr>());
+            }
             if (const FuncInfo* fn = sema_.funcValueOf(expr.get())) {
                 emitLoadFuncAddress(fn);
                 return true;
@@ -2434,6 +2768,58 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
             }
             return fail("native backend: unsupported member value '" + m->name + "'");
         }
+        case ExprKind::Lambda: {
+            // MKOD 1.0.5 stage 5: build the environment block from the captured
+            // values, then the {code, env} closure that points at it.
+            auto lam = std::static_pointer_cast<LambdaExpr>(expr);
+            auto found = sema_.lambdaFuncs.find(lam.get());
+            if (found == sema_.lambdaFuncs.end() || found->second == nullptr)
+                return fail("native backend: unresolved lambda");
+            const FuncInfo* lambda = found->second;
+            std::vector<CaptureInfo> caps;
+            auto capIt = sema_.lambdaCaptures.find(lambda);
+            if (capIt != sema_.lambdaCaptures.end()) caps = capIt->second;
+            int envSlot = -1;
+            if (!caps.empty()) {
+                runtimeCall("mk_nat_alloc", 1, [&]() {
+                    movRegImm64(RAX, static_cast<uint64_t>(caps.size() * 8)); putArg(0);
+                });
+                envSlot = allocTemp();
+                storeRaxLocal(envSlot);
+                for (size_t i = 0; i < caps.size(); ++i) {
+                    if (!emitCaptureValue(caps[i])) return false;
+                    cloneValue(caps[i].type);
+                    const int valueSlot = allocTemp();
+                    storeRaxLocal(valueSlot);
+                    loadRegMem64(RCX, RBP, -envSlot);
+                    loadRaxLocal(valueSlot);
+                    storeRegMem64(RCX, static_cast<int32_t>(i * 8), RAX);
+                }
+            }
+            const int blockSlot = allocTemp();
+            runtimeCall("mk_nat_alloc", 1, [&]() {
+                movRegImm64(RAX, 16); putArg(0);
+            });
+            storeRaxLocal(blockSlot);
+            const size_t at = leaRegRip(RAX);
+            addrFixes_.push_back({at, lambda});
+            loadRegMem64(RCX, RBP, -blockSlot);
+            storeRegMem64(RCX, 0, RAX);
+            if (envSlot >= 0) loadRaxLocal(envSlot); else xorEaxEax();
+            loadRegMem64(RCX, RBP, -blockSlot);
+            storeRegMem64(RCX, 8, RAX);
+            loadRaxLocal(blockSlot);
+            origin_ = StrOrigin::Unknown;
+            return true;
+        }
+        case ExprKind::MatchExpr:
+            return compileMatchExpr(std::static_pointer_cast<MatchExpr>(expr));
+        case ExprKind::Try:
+            return compileTry(std::static_pointer_cast<TryExpr>(expr));
+        case ExprKind::Await:
+            // MKOD 1.0.5 stage 8: an eager task already holds its value, so
+            // `await` compiles to the operand.
+            return compileExpr(std::static_pointer_cast<AwaitExpr>(expr)->expr);
         case ExprKind::StructInit: {
             auto si = std::static_pointer_cast<StructInitExpr>(expr);
             auto found = sema_.structInits.find(si.get());
@@ -2642,6 +3028,11 @@ bool NativeCompiler::compileBinary(const BinaryExpr& bin) {
                 loadRaxLocal(aSlot); putArg(0);
                 loadRaxLocal(bSlot); putArg(1);
             });
+            // mk_nat_str_cmp returns int32_t in EAX; writing to a 32-bit
+            // register zero-extends the upper half, so a -1 result would read
+            // as +4294967295 and `>`/`>=` would answer the wrong way.
+            // Sign-extend EAX into RAX before comparing.
+            rex(true, RAX, 0, RAX); u8(0x63); modrm(3, RAX, RAX);
             cmpRegImm(RAX, 0);
             uint8_t cc = 0x4;
             if (bin.op == Tok::NotEq) cc = 0x5;
@@ -3014,7 +3405,180 @@ bool NativeCompiler::compileAssign(const std::shared_ptr<AssignStmt>& assign) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 4: Option<T> / Result<T, E>.
+//
+// A value is a heap block of 8-byte slots, the same shape as a struct:
+//   Option<T>      [0] has  [8] value
+//   Result<T, E>   [0] ok   [8] value   [16] error
+// The C++ backend uses mkod::Option / mkod::Result with the same fields.
+// ---------------------------------------------------------------------------
+bool NativeCompiler::compileCtorValue(const Expr* node, const std::string& op, const ExprPtr& arg) {
+    const TypePtr type = sema_.typeOf(node);
+    if (!type) return fail("native backend: untyped Option/Result constructor");
+    const bool result = isResultType(type);
+    const bool isErr = op == "resErr";
+    const bool carries = op == "optSome" || op == "resOk" || isErr;
+    const int size = result ? 24 : 16;
+    int valueSlot = -1;
+    if (carries) {
+        const TypePtr want = isErr ? type->elem2 : type->elem;
+        if (!arg) return fail("native backend: Option/Result constructor without a value");
+        if (!compileExprCoerced(arg, want)) return false;
+        cloneValue(want);
+        valueSlot = allocTemp();
+        storeRaxLocal(valueSlot);
+    }
+    runtimeCall("mk_nat_alloc", 1, [&]() {
+        movRegImm64(RAX, static_cast<uint64_t>(size));
+        putArg(0);
+    });
+    const int blockSlot = allocTemp();
+    storeRaxLocal(blockSlot);
+    if (op == "optSome" || op == "resOk") {
+        loadRegMem64(RCX, RBP, -blockSlot);
+        movRegImm64(RAX, 1);
+        storeRegMem64(RCX, 0, RAX);
+    }
+    if (valueSlot >= 0) {
+        loadRegMem64(RCX, RBP, -blockSlot);
+        loadRaxLocal(valueSlot);
+        storeRegMem64(RCX, isErr ? 16 : 8, RAX);
+    }
+    loadRaxLocal(blockSlot);
+    return true;
+}
+
+bool NativeCompiler::compileOptionBuiltin(const CallExpr& call, const BuiltinCall& builtin) {
+    const std::string& op = builtin.op;
+    const TypePtr recvType = builtin.receiverType;
+    if (!recvType) return fail("native backend: Option/Result method without a receiver type");
+    const bool result = isResultType(recvType);
+    const TypePtr payload = recvType->elem;
+    const TypePtr errType = result ? recvType->elem2 : nullptr;
+    ExprPtr recv;
+    if (call.callee && call.callee->kind == ExprKind::Member) {
+        recv = std::static_pointer_cast<MemberExpr>(call.callee)->base;
+    }
+    if (!recv) return fail("native backend: Option/Result method without a receiver");
+    if (!compileExpr(recv)) return false;
+    const int recvSlot = allocTemp();
+    storeRaxLocal(recvSlot);
+
+    // is_some / is_none / is_ok / is_err: a bool from the flag word.
+    if (op == "optIsSome" || op == "optIsNone" || op == "resIsOk" || op == "resIsErr") {
+        const bool wantSet = op == "optIsSome" || op == "resIsOk";
+        loadRaxLocal(recvSlot);
+        loadRegMem64(RAX, RAX, 0);
+        testRegReg(RAX, RAX);
+        setCcToRax(wantSet ? 0x5 : 0x4);   // setne / sete
+        return true;
+    }
+
+    // unwrap / unwrap_err: panic on the other variant.
+    const bool unwrapErr = op == "resUnwrapErr";
+    if (op == "optUnwrap" || op == "resUnwrap" || unwrapErr) {
+        const int bad = newLabel();
+        const int done = newLabel();
+        loadRaxLocal(recvSlot);
+        loadRegMem64(RAX, RAX, 0);
+        testRegReg(RAX, RAX);
+        jumpCc(unwrapErr ? 0x5 : 0x4, bad);   // unwrap_err fails on Ok
+        loadRaxLocal(recvSlot);
+        loadRegMem64(RAX, RAX, unwrapErr ? 16 : 8);
+        cloneValue(unwrapErr ? errType : payload);
+        jumpTo(done);
+        bindLabel(bad);
+        const std::string site = siteKey(call.loc);
+        const char* helper = unwrapErr
+                                 ? "mk_rt_panic_unwrap_ok"
+                                 : (result ? "mk_rt_panic_unwrap_err" : "mk_rt_panic_unwrap_none");
+        runtimeCall(helper, 1, [&]() { emitSiteArg(site, 0); });
+        bindLabel(done);
+        return true;
+    }
+
+    // unwrap_or(value): the payload when present, the argument otherwise.
+    if (op == "optUnwrapOr" || op == "resUnwrapOr") {
+        if (call.args.empty()) return fail("native backend: unwrap_or without an argument");
+        const int fallback = newLabel();
+        const int done = newLabel();
+        loadRaxLocal(recvSlot);
+        loadRegMem64(RAX, RAX, 0);
+        testRegReg(RAX, RAX);
+        jumpIfZero(fallback);
+        loadRaxLocal(recvSlot);
+        loadRegMem64(RAX, RAX, 8);
+        cloneValue(payload);
+        jumpTo(done);
+        bindLabel(fallback);
+        if (!compileExprCoerced(call.args[0], payload)) return false;
+        cloneValue(payload);
+        bindLabel(done);
+        return true;
+    }
+    return fail("native backend: unknown Option/Result method '" + op + "'");
+}
+
+// `expr?`: unwrap the payload, or return the function's own None / Err.
+bool NativeCompiler::compileTry(const std::shared_ptr<TryExpr>& t) {
+    if (!t->expr) return fail("native backend: empty '?' operand");
+    const TypePtr inner = sema_.typeOf(t->expr.get());
+    if (!inner) return fail("native backend: untyped '?' operand");
+    const TypePtr fnRet = currentFunction_ ? currentFunction_->ret : nullptr;
+    if (!fnRet) return fail("native backend: '?' outside a function");
+    if (!compileExpr(t->expr)) return false;
+    const int srcSlot = allocTemp();
+    storeRaxLocal(srcSlot);
+    const int failLabel = newLabel();
+    const int doneLabel = newLabel();
+    loadRaxLocal(srcSlot);
+    loadRegMem64(RAX, RAX, 0);
+    testRegReg(RAX, RAX);
+    jumpIfZero(failLabel);
+    loadRaxLocal(srcSlot);
+    loadRegMem64(RAX, RAX, 8);
+    cloneValue(inner->elem);
+    jumpTo(doneLabel);
+    bindLabel(failLabel);
+    {
+        const bool resultRet = isResultType(fnRet);
+        const int size = resultRet ? 24 : 16;
+        runtimeCall("mk_nat_alloc", 1, [&]() {
+            movRegImm64(RAX, static_cast<uint64_t>(size));
+            putArg(0);
+        });
+        const int blockSlot = allocTemp();
+        storeRaxLocal(blockSlot);
+        if (resultRet) {
+            // The error travels with the value: copy it into the new block.
+            loadRaxLocal(srcSlot);
+            loadRegMem64(RAX, RAX, 16);
+            cloneValue(fnRet->elem2);
+            const int errSlot = allocTemp();
+            storeRaxLocal(errSlot);
+            loadRegMem64(RCX, RBP, -blockSlot);
+            loadRaxLocal(errSlot);
+            storeRegMem64(RCX, 16, RAX);
+        }
+        loadRaxLocal(blockSlot);
+    }
+    if (!deferStack_.empty()) {
+        const int valueSlot = allocTemp();
+        storeRaxLocal(valueSlot);
+        if (!emitDefersFrom(0)) return false;
+        loadRaxLocal(valueSlot);
+    }
+    jumpTo(returnLabel_);
+    bindLabel(doneLabel);
+    return true;
+}
+
 bool NativeCompiler::compileBuiltinCall(const CallExpr& call, const BuiltinCall& builtin) {
+    // MKOD 1.0.5 stage 4: Option<T> / Result<T, E> methods.
+    if (builtin.op.rfind("opt", 0) == 0 || builtin.op.rfind("res", 0) == 0) {
+        return compileOptionBuiltin(call, builtin);
+    }
     ExprPtr recv;
     if (call.callee && call.callee->kind == ExprKind::Member) {
         recv = std::static_pointer_cast<MemberExpr>(call.callee)->base;
@@ -3307,6 +3871,9 @@ bool NativeCompiler::compileBuiltinCall(const CallExpr& call, const BuiltinCall&
 bool NativeCompiler::canInlineTiny(const FuncInfo* fn) {
     if (fn == nullptr || fn->decl == nullptr || fn->decl->body == nullptr) return false;
     if (fn->isExtern || fn->variadic || fn->isMethod || fn->hasSelfParam()) return false;
+    // MKOD 1.0.5 stage 5: a lambda body may read its environment, which an
+    // inlined expansion does not have.
+    if (fn->isLambda) return false;
     if (fn->decl->isExtern || fn->decl->variadic || fn->decl->isMethod) return false;
     if (inlineDepth_ >= 2) return false;
     if (currentFunction_ == fn) return false;
@@ -3356,6 +3923,16 @@ bool NativeCompiler::inlineTiny(const FuncInfo* fn, const std::vector<int>& slot
 }
 
 bool NativeCompiler::compileCall(const CallExpr& call) {
+    // MKOD 1.0.5 stage 3(b): `Shape.Circle(2.0)`.
+    auto enumCtor = sema_.enumCtors.find(&call);
+    if (enumCtor != sema_.enumCtors.end()) {
+        return compileEnumCtor(enumCtor->second, call.args);
+    }
+    // MKOD 1.0.5 stage 4: `Some(x)` / `Ok(x)` / `Err(e)`.
+    auto ctor = sema_.builtinCtors.find(&call);
+    if (ctor != sema_.builtinCtors.end()) {
+        return compileCtorValue(&call, ctor->second, call.args.empty() ? nullptr : call.args[0]);
+    }
     auto builtin = sema_.builtinCalls.find(&call);
     if (builtin != sema_.builtinCalls.end()) return compileBuiltinCall(call, builtin->second);
     auto found = sema_.calls.find(&call);
@@ -3433,6 +4010,52 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
         });
         return true;
     }
+    if (target.kind == CallTarget::Kind::InterfaceMethod) {
+        // MKOD 1.0.5 stage 2: dynamic dispatch on the implementation tag.
+        // The box is {data, tag}; the chain compares the tag with every impl
+        // of the interface and calls that struct's method with the data
+        // pointer as `self`.
+        const InterfaceInfo* iface = target.iface;
+        if (iface == nullptr || !call.callee || call.callee->kind != ExprKind::Member)
+            return fail("native backend: unresolved interface method call");
+        if (target.slot < 0 || static_cast<size_t>(target.slot) >= iface->methods.size())
+            return fail("native backend: interface method slot out of range");
+        auto callee = std::static_pointer_cast<MemberExpr>(call.callee);
+        const InterfaceMethodInfo& method = iface->methods[static_cast<size_t>(target.slot)];
+        const int boxSlot = allocTemp();
+        if (!compileExpr(callee->base)) return false;
+        storeRaxLocal(boxSlot);
+        std::vector<TypePtr> params;
+        params.push_back(makeIntType(64, false));   // self = data pointer
+        for (const TypePtr& pt : method.params) params.push_back(pt);
+        std::vector<int> argSlots;
+        if (!evalToSlots(call.args, method.params, argSlots)) return false;
+        const std::vector<const ImplInfo*> impls = sema_.implsOf(iface);
+        const int done = newLabel();
+        std::vector<int> nextLabels;
+        for (size_t i = 0; i < impls.size(); ++i) nextLabels.push_back(newLabel());
+        win64Call(params, method.ret, [&]() {
+            for (size_t i = 0; i < impls.size(); ++i) {
+                cmpRegImm(R10, impls[i]->tag);
+                jumpCc(0x5, nextLabels[i]);   // jne
+                const FuncInfo* implFn = impls[i]->method(method.name);
+                if (implFn != nullptr) emitCallFunction(implFn);
+                jumpTo(done);
+                bindLabel(nextLabels[i]);
+            }
+            bindLabel(done);
+        }, [&]() {
+            loadRaxLocal(boxSlot);
+            loadRegMem64(R10, RAX, 8);        // r10 = implementation tag
+            loadRegMem64(RAX, RAX, 0);        // rax = data pointer
+            putArg(0);
+            for (size_t i = 0; i < argSlots.size(); ++i) {
+                loadRaxLocal(argSlots[i]);
+                putArg(static_cast<int>(i) + 1);
+            }
+        });
+        return true;
+    }
     if (target.kind == CallTarget::Kind::Method) {
         const FuncInfo* fn = target.func;
         if (fn == nullptr) return fail("native backend: unresolved method");
@@ -3472,11 +4095,34 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
         const int fnSlot = allocTemp();
         if (!compileExpr(call.callee)) return false;
         storeRaxLocal(fnSlot);
+        // MKOD 1.0.5 stage 5: calling a null closure panics instead of jumping
+        // to address 0 (the MSVC backend does the same in mkod::Fn::operator()).
+        // A closure is a {code, env} block, so both the block and its code
+        // pointer have to be checked: an uninitialised `fn` variable is a
+        // zeroed block.
+        {
+            const int ok = newLabel();
+            const int panicLabel = newLabel();
+            loadRaxLocal(fnSlot);
+            testRaxRax();
+            jumpIfZero(panicLabel);
+            loadRegMem64(RAX, RAX, 0);
+            testRaxRax();
+            jumpIfNotZero(ok);
+            bindLabel(panicLabel);
+            const std::string site = siteKey(call.loc);
+            runtimeCall("mk_rt_panic_null_fn", 1, [&]() { emitSiteArg(site, 0); });
+            bindLabel(ok);
+        }
         std::vector<int> slots;
         if (!evalToSlots(call.args, params, slots)) return false;
         win64Call(params, fnType->fnRet, [&]() {
+            // MKOD 1.0.5 stage 5: the value is a {code, env} fat pointer; the
+            // environment travels in R10 (a volatile scratch register), so the
+            // ordinary argument registers are untouched.
             loadRaxLocal(fnSlot);
-            movRegReg(R11, RAX);
+            loadRegMem64(R11, RAX, 0);
+            loadRegMem64(R10, RAX, 8);
             callReg(R11);
         }, [&]() { fillFromSlots(slots); });
         return true;
@@ -3494,6 +4140,12 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
         return inlineTiny(fn, slots);
     }
     if (target.kind == CallTarget::Kind::Extern || fn->isExtern) {
+        // MKOD 1.0.5 stage 5: an extern "C" parameter of function type takes a
+        // bare code address, so a closure value is unwrapped before the call.
+        for (size_t i = 0; i < params.size() && i < slots.size(); ++i) {
+            if (!isFunctionType(params[i])) continue;
+            if (!emitRawFnFromSlot(slots[i], call.loc)) return false;
+        }
         std::string dllName = "mkod_rt.dll";
         std::string symbol = fn->decl && !fn->decl->externName.empty() ? fn->decl->externName : fn->name;
         if (fn->decl) {
@@ -3527,12 +4179,32 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
     return true;
 }
 
+// MKOD 1.0.5 stage 4: runs the deferred statements of the blocks from `depth`
+// (0 = outermost) to the innermost one, each block in reverse order.
+bool NativeCompiler::emitDefersFrom(size_t depth) {
+    for (size_t i = deferStack_.size(); i > depth; --i) {
+        // Copy the list: compiling a deferred statement must not invalidate the
+        // vector we are iterating.
+        const std::vector<StmtPtr> list = deferStack_[i - 1];
+        for (size_t j = list.size(); j > 0; --j) {
+            if (!compileStmt(list[j - 1])) return false;
+        }
+    }
+    return true;
+}
+
 bool NativeCompiler::compileBlock(const BlockPtr& block) {
     if (!block) return true;
     const size_t mark = locals_.size();
+    // MKOD 1.0.5 stage 4: every block owns the `defer` statements written in it.
+    deferStack_.emplace_back();
     for (const StmtPtr& stmt : block->stmts) {
         if (!compileStmt(stmt)) return false;
     }
+    // The deferred statements run when the block is left, in reverse order.
+    const size_t depth = deferStack_.size() - 1;
+    if (!emitDefersFrom(depth)) return false;
+    deferStack_.pop_back();
     // MKOD 1.0.4: release the str bindings declared in this block that nothing
     // else can reference (see StrLocalEscapeScan). A `return`/`break`/`continue`
     // that leaves the block early skips the release, which only leaks.
@@ -3582,23 +4254,48 @@ bool NativeCompiler::compileStmt(const StmtPtr& stmt) {
         case StmtKind::Return: {
             auto ret = std::static_pointer_cast<ReturnStmt>(stmt);
             TypePtr retT = currentFunction_ ? currentFunction_->ret : nullptr;
+            const bool hasDefers = !deferStack_.empty();
+            int returnSlot = -1;
             if (ret->value) {
                 if (!compileExprCoerced(ret->value, retT)) return false;
+                if (hasDefers) {
+                    // The deferred statements may clobber RAX: park the value.
+                    returnSlot = allocTemp();
+                    storeRaxLocal(returnSlot);
+                }
                 if (isFloatTypeOf(retT)) loadXmmGpr(0, RAX, retT->bits != 32);
             } else {
                 xorEaxEax();
+            }
+            if (hasDefers) {
+                if (!emitDefersFrom(0)) return false;
+                if (returnSlot >= 0) {
+                    loadRaxLocal(returnSlot);
+                    if (isFloatTypeOf(retT)) loadXmmGpr(0, RAX, retT->bits != 32);
+                } else {
+                    xorEaxEax();
+                }
             }
             jumpTo(returnLabel_);
             return true;
         }
         case StmtKind::Break:
             if (loopStack_.empty()) return fail("native backend: break outside loop");
+            if (!loopDeferDepth_.empty() && !emitDefersFrom(loopDeferDepth_.back()))
+                return false;
             jumpTo(loopStack_.back().first);
             return true;
         case StmtKind::Continue:
             if (loopStack_.empty()) return fail("native backend: continue outside loop");
+            if (!loopDeferDepth_.empty() && !emitDefersFrom(loopDeferDepth_.back()))
+                return false;
             jumpTo(loopStack_.back().second);
             return true;
+        case StmtKind::Defer: {
+            auto d = std::static_pointer_cast<DeferStmt>(stmt);
+            if (d->stmt && !deferStack_.empty()) deferStack_.back().push_back(d->stmt);
+            return true;
+        }
         case StmtKind::Block:
             return fail("native backend: unexpected block statement");
         default:
@@ -3632,9 +4329,11 @@ bool NativeCompiler::compileWhile(const WhileStmt& stmt) {
     const int endLabel = newLabel();
     bindLabel(startLabel);
     if (!compileCondition(stmt.cond, endLabel)) return false;
-    loopStack_.push_back({endLabel, startLabel});
+    loopDeferDepth_.push_back(deferStack_.size());
+        loopStack_.push_back({endLabel, startLabel});
     const bool ok = compileBlock(stmt.body);
     loopStack_.pop_back();
+        loopDeferDepth_.pop_back();
     if (!ok) return false;
     jumpTo(startLabel);
     bindLabel(endLabel);
@@ -3651,9 +4350,11 @@ bool NativeCompiler::compileFor(const ForStmt& stmt) {
     if (stmt.cond) {
         if (!compileCondition(stmt.cond, endLabel)) return false;
     }
-    loopStack_.push_back({endLabel, continueLabel});
+    loopDeferDepth_.push_back(deferStack_.size());
+        loopStack_.push_back({endLabel, continueLabel});
     const bool ok = compileBlock(stmt.body);
     loopStack_.pop_back();
+        loopDeferDepth_.pop_back();
     if (!ok) return false;
     bindLabel(continueLabel);
     if (stmt.step && !compileStmt(stmt.step)) return false;
@@ -3694,9 +4395,11 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
         emitCompareRegsCore(Tok::Le, elemT);
         testRaxRax();
         jumpIfZero(endLabel);
+        loopDeferDepth_.push_back(deferStack_.size());
         loopStack_.push_back({endLabel, continueLabel});
         const bool ok = compileBlock(stmt.body);
         loopStack_.pop_back();
+        loopDeferDepth_.pop_back();
         if (!ok) return false;
         bindLabel(continueLabel);
         loadRaxLocal(varOffset);
@@ -3743,9 +4446,11 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
         });
         cloneValue(elemT);
         storeRaxLocal(varOffset);
+        loopDeferDepth_.push_back(deferStack_.size());
         loopStack_.push_back({endLabel, continueLabel});
         const bool ok = compileBlock(stmt.body);
         loopStack_.pop_back();
+        loopDeferDepth_.pop_back();
         if (!ok) return false;
         bindLabel(continueLabel);
         loadRaxLocal(idxSlot);
@@ -3787,9 +4492,11 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
         });
         canonicalize(makeCharType());
         storeRaxLocal(varOffset);
+        loopDeferDepth_.push_back(deferStack_.size());
         loopStack_.push_back({endLabel, continueLabel});
         const bool ok = compileBlock(stmt.body);
         loopStack_.pop_back();
+        loopDeferDepth_.pop_back();
         if (!ok) return false;
         bindLabel(continueLabel);
         loadRaxLocal(idxSlot);
@@ -3804,6 +4511,110 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
     return fail("native backend: unsupported for-in iterable");
 }
 
+// MKOD 1.0.5 stage 3: emits the test for one case pattern. When the pattern
+// does not match, control jumps to `nextLabel`; the subject is read from
+// `subjectSlot`. Shared by `match` statements and `match` expressions.
+bool NativeCompiler::compileCaseCondition(const CasePattern& pattern, int subjectSlot,
+                                          const TypePtr& subjectT, int nextLabel) {
+    if (pattern.kind == PatternKind::Literal && pattern.literal) {
+        if (isStringTypeOf(subjectT) || isStringTypeOf(sema_.typeOf(pattern.literal.get()))) {
+            if (!compileExprCoerced(pattern.literal, makeStringType())) return false;
+            const int litSlot = allocTemp();
+            storeRaxLocal(litSlot);
+            runtimeCall("mk_nat_str_cmp", 2, [&]() {
+                loadRaxLocal(subjectSlot); putArg(0);
+                loadRaxLocal(litSlot); putArg(1);
+            });
+            cmpRegImm(RAX, 0);
+            jumpIfNotZero(nextLabel);
+        } else {
+            TypePtr litT = sema_.typeOf(pattern.literal.get());
+            TypePtr common = arithmeticCommon(subjectT, litT);
+            loadRaxLocal(subjectSlot);
+            coerce(subjectT, common);
+            pushRax();
+            if (!compileExpr(pattern.literal)) return false;
+            coerce(litT, common);
+            emitCompareCore(Tok::EqEq, common);
+            testRaxRax();
+            jumpIfZero(nextLabel);
+        }
+    } else if (pattern.kind == PatternKind::Range && pattern.literal && pattern.rangeHigh) {
+        TypePtr litT = sema_.typeOf(pattern.literal.get());
+        TypePtr highT = sema_.typeOf(pattern.rangeHigh.get());
+        TypePtr common = arithmeticCommon(subjectT, litT);
+        common = arithmeticCommon(common, highT);
+        loadRaxLocal(subjectSlot);
+        coerce(subjectT, common);
+        pushRax();
+        if (!compileExpr(pattern.literal)) return false;
+        coerce(litT, common);
+        emitCompareCore(Tok::Ge, common);
+        testRaxRax();
+        jumpIfZero(nextLabel);
+        loadRaxLocal(subjectSlot);
+        coerce(subjectT, common);
+        pushRax();
+        if (!compileExpr(pattern.rangeHigh)) return false;
+        coerce(highT, common);
+        emitCompareCore(Tok::Le, common);
+        testRaxRax();
+        jumpIfZero(nextLabel);
+    } else if (pattern.kind == PatternKind::EnumVariant) {
+        const auto* info = subjectT ? static_cast<const EnumInfo*>(subjectT->decl) : nullptr;
+        const VariantInfo* variant = info ? info->findVariant(pattern.variant) : nullptr;
+        if (variant == nullptr) return fail("native backend: unresolved enum case variant");
+        loadRaxLocal(subjectSlot);
+        // MKOD 1.0.5 stage 3(b): a payload enum stores its variant in the tag
+        // word of the block; a plain enum is the value itself.
+        if (info->hasPayload) loadRegMem64(RAX, RAX, 0);
+        movRegImm64(RCX, static_cast<uint64_t>(variant->value));
+        cmpRegReg(RAX, RCX);
+        jumpIfNotZero(nextLabel);
+    }
+    return true;
+}
+
+// MKOD 1.0.5 stage 3: `match` as an expression: the first matching arm is
+// evaluated into a result slot and the value of the expression is that slot.
+bool NativeCompiler::compileMatchExpr(const std::shared_ptr<MatchExpr>& expr) {
+    if (!expr || !expr->value) return fail("native backend: malformed match expression");
+    const size_t mark = locals_.size();
+    TypePtr subjectT = sema_.typeOf(expr->value.get());
+    const int subjectSlot = allocTemp();
+    if (!compileExpr(expr->value)) return false;
+    storeRaxLocal(subjectSlot);
+    const TypePtr resultT = sema_.typeOf(expr.get());
+    const int resultSlot = allocTemp();
+    const int endLabel = newLabel();
+    for (const auto& arm : expr->cases) {
+        const int nextLabel = newLabel();
+        const size_t caseMark = locals_.size();
+        if (!compileCaseCondition(arm.first, subjectSlot, subjectT, nextLabel)) return false;
+        if (arm.first.kind == PatternKind::Binding) {
+            loadRaxLocal(subjectSlot);
+            cloneValue(subjectT);
+            const int bindingOffset = allocLocal(arm.first.bindingName, subjectT);
+            if (bindingOffset < 0) return false;
+            storeRaxLocal(bindingOffset);
+        }
+        if (!bindCasePayload(arm.first, subjectSlot, subjectT)) return false;
+        if (!compileExprCoerced(arm.second, resultT)) return false;
+        storeRaxLocal(resultSlot);
+        jumpTo(endLabel);
+        bindLabel(nextLabel);
+        locals_.resize(caseMark);
+    }
+    if (expr->defaultExpr) {
+        if (!compileExprCoerced(expr->defaultExpr, resultT)) return false;
+        storeRaxLocal(resultSlot);
+    }
+    bindLabel(endLabel);
+    loadRaxLocal(resultSlot);
+    locals_.resize(mark);
+    return true;
+}
+
 bool NativeCompiler::compileMatch(const std::shared_ptr<MatchStmt>& stmt) {
     if (!stmt || !stmt->value) return fail("native backend: malformed match");
     const size_t mark = locals_.size();
@@ -3816,64 +4627,7 @@ bool NativeCompiler::compileMatch(const std::shared_ptr<MatchStmt>& stmt) {
         const int nextLabel = newLabel();
         const size_t caseMark = locals_.size();
         const CasePattern& pattern = clause.pattern;
-        bool conditionChecked = false;
-        if (pattern.kind == PatternKind::Literal && pattern.literal) {
-            if (isStringTypeOf(subjectT) || isStringTypeOf(sema_.typeOf(pattern.literal.get()))) {
-                if (!compileExprCoerced(pattern.literal, makeStringType())) return false;
-                const int litSlot = allocTemp();
-                storeRaxLocal(litSlot);
-                runtimeCall("mk_nat_str_cmp", 2, [&]() {
-                    loadRaxLocal(subjectSlot); putArg(0);
-                    loadRaxLocal(litSlot); putArg(1);
-                });
-                cmpRegImm(RAX, 0);
-                jumpIfNotZero(nextLabel);
-            } else {
-                TypePtr litT = sema_.typeOf(pattern.literal.get());
-                TypePtr common = arithmeticCommon(subjectT, litT);
-                loadRaxLocal(subjectSlot);
-                coerce(subjectT, common);
-                pushRax();
-                if (!compileExpr(pattern.literal)) return false;
-                coerce(litT, common);
-                emitCompareCore(Tok::EqEq, common);
-                testRaxRax();
-                jumpIfZero(nextLabel);
-            }
-            conditionChecked = true;
-        } else if (pattern.kind == PatternKind::Range && pattern.literal && pattern.rangeHigh) {
-            TypePtr litT = sema_.typeOf(pattern.literal.get());
-            TypePtr highT = sema_.typeOf(pattern.rangeHigh.get());
-            TypePtr common = arithmeticCommon(subjectT, litT);
-            common = arithmeticCommon(common, highT);
-            loadRaxLocal(subjectSlot);
-            coerce(subjectT, common);
-            pushRax();
-            if (!compileExpr(pattern.literal)) return false;
-            coerce(litT, common);
-            emitCompareCore(Tok::Ge, common);
-            testRaxRax();
-            jumpIfZero(nextLabel);
-            loadRaxLocal(subjectSlot);
-            coerce(subjectT, common);
-            pushRax();
-            if (!compileExpr(pattern.rangeHigh)) return false;
-            coerce(highT, common);
-            emitCompareCore(Tok::Le, common);
-            testRaxRax();
-            jumpIfZero(nextLabel);
-            conditionChecked = true;
-        } else if (pattern.kind == PatternKind::EnumVariant) {
-            const auto* info = subjectT ? static_cast<const EnumInfo*>(subjectT->decl) : nullptr;
-            const VariantInfo* variant = info ? info->findVariant(pattern.variant) : nullptr;
-            if (variant == nullptr) return fail("native backend: unresolved enum case variant");
-            loadRaxLocal(subjectSlot);
-            movRegImm64(RCX, static_cast<uint64_t>(variant->value));
-            cmpRegReg(RAX, RCX);
-            jumpIfNotZero(nextLabel);
-            conditionChecked = true;
-        }
-        (void)conditionChecked;
+        if (!compileCaseCondition(pattern, subjectSlot, subjectT, nextLabel)) return false;
         if (pattern.kind == PatternKind::Binding) {
             loadRaxLocal(subjectSlot);
             cloneValue(subjectT);
@@ -3881,6 +4635,7 @@ bool NativeCompiler::compileMatch(const std::shared_ptr<MatchStmt>& stmt) {
             if (bindingOffset < 0) return false;
             storeRaxLocal(bindingOffset);
         }
+        if (!bindCasePayload(pattern, subjectSlot, subjectT)) return false;
         if (!compileBlock(clause.body)) return false;
         jumpTo(endLabel);
         bindLabel(nextLabel);
@@ -3897,6 +4652,8 @@ bool NativeCompiler::compileMatch(const std::shared_ptr<MatchStmt>& stmt) {
 bool NativeCompiler::compileFunction(const FuncInfo& fn) {
     locals_.clear();
     loopStack_.clear();
+    deferStack_.clear();
+    loopDeferDepth_.clear();
     stackWords_ = 0;
     maxLocalOffset_ = 0;
     currentFunction_ = &fn;
@@ -3929,6 +4686,18 @@ bool NativeCompiler::compileFunction(const FuncInfo& fn) {
             canonicalize(pt);
         }
         storeRaxLocal(offset);
+    }
+    // MKOD 1.0.5 stage 5: a lambda receives its environment pointer in R10. It
+    // is saved after the parameters so their fixed local offsets do not move.
+    envLocal_ = -1;
+    currentLambda_ = nullptr;
+    if (fn.isLambda) {
+        const int envOffset = allocLocal("__mkod_env", nullptr);
+        if (envOffset < 0) return false;
+        movRegReg(RAX, R10);
+        storeRaxLocal(envOffset);
+        envLocal_ = envOffset;
+        currentLambda_ = &fn;
     }
     // Value semantics for str/struct parameters: clone only after every incoming
     // argument register has been saved (runtime helper calls clobber caller-saved
@@ -3992,6 +4761,8 @@ bool NativeCompiler::compileEntry() {
     stackWords_ = 0;
     maxLocalOffset_ = 0;
     currentFunction_ = nullptr;
+    envLocal_ = -1;
+    currentLambda_ = nullptr;
     returnLabel_ = -1;
     tempCounter_ = 0;
     u8(0x55);
@@ -4112,9 +4883,13 @@ NativeResult NativeCompiler::run() {
         }
         for (const FuncDeclPtr& fd : mod->mod->funcs) {
             if (!fd || !fd->body || fd->isExtern) continue;
-            auto it = mod->funcs.find(fd->name);
-            if (it == mod->funcs.end() || it->second == nullptr || it->second->isExtern) continue;
-            const FuncInfo* info = it->second;
+            auto byDecl = sema_.funcByDecl.find(fd.get());
+            if (byDecl == sema_.funcByDecl.end() || byDecl->second == nullptr) continue;
+            if (byDecl->second->isExtern) continue;
+            // MKOD 1.0.5 stage 1: a generic declaration is a template; only its
+            // monomorphized instances are emitted.
+            if (byDecl->second->isGeneric) continue;
+            const FuncInfo* info = byDecl->second;
             if (seenFunctions.insert(info).second) functions_.push_back(info);
         }
         for (const StructDeclPtr& sd : mod->mod->structs) {
@@ -4127,6 +4902,12 @@ NativeResult NativeCompiler::run() {
                 if (seenFunctions.insert(info).second) functions_.push_back(info);
             }
         }
+    }
+    // MKOD 1.0.5 stage 5: a lambda is not declared in a module, so it is taken
+    // from the analyzer's creation order instead.
+    for (const FuncInfo* lam : sema_.lambdaOrder) {
+        if (lam == nullptr || lam->decl == nullptr || lam->decl->body == nullptr) continue;
+        if (seenFunctions.insert(lam).second) functions_.push_back(lam);
     }
     if (sema_.mainFunc != nullptr && seenFunctions.insert(sema_.mainFunc).second)
         functions_.push_back(sema_.mainFunc);

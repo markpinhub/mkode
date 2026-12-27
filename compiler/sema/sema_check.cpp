@@ -62,11 +62,45 @@ std::vector<std::string> splitDots(const std::string& s) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// MKOD 1.0.5 stage 4: `None`, `Ok(x)` and `Err(e)` leave one payload type
+// open. When such a value is used where an Option / Result of a concrete type
+// is expected, the open side is filled in from the expected type.
+// ---------------------------------------------------------------------------
+namespace {
+
+bool adoptGenericPayload(const TypePtr& from, const TypePtr& to) {
+    if (!from || !to) return false;
+    if (from->kind == TypeKind::Option && to->kind == TypeKind::Option) {
+        if (from->elem && from->elem->kind == TypeKind::Unknown && to->elem) {
+            from->elem = to->elem;
+            return true;
+        }
+        return false;
+    }
+    if (from->kind == TypeKind::Result && to->kind == TypeKind::Result) {
+        bool adopted = false;
+        if (from->elem && from->elem->kind == TypeKind::Unknown && to->elem) {
+            from->elem = to->elem;
+            adopted = true;
+        }
+        if (from->elem2 && from->elem2->kind == TypeKind::Unknown && to->elem2) {
+            from->elem2 = to->elem2;
+            adopted = true;
+        }
+        return adopted;
+    }
+    return false;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // Conversions
 // ---------------------------------------------------------------------------
 bool Analyzer::conversion(const TypePtr& from, const TypePtr& to, ConvKind& conv) const {
     conv = ConvKind::None;
     if (isErrorType(from) || isErrorType(to)) return true;  // suppress cascades
+    if (adoptGenericPayload(from, to)) return true;
     if (sameType(from, to)) return true;
     if (from->kind == TypeKind::Null && isPointerType(to)) return true;
 
@@ -110,6 +144,16 @@ bool Analyzer::conversion(const TypePtr& from, const TypePtr& to, ConvKind& conv
     }
     // implicit dereference of a `ref T`
     if (from->kind == TypeKind::Reference && sameType(from->elem, to)) return true;
+    // MKOD 1.0.5 stage 2: a struct converts to an interface it implements
+    // (the backends box the value into {data, tag}).
+    if (to->kind == TypeKind::Interface) {
+        const StructInfo* st = structInfoOf(from);
+        const auto* iface = static_cast<const InterfaceInfo*>(to->decl);
+        if (st == nullptr || iface == nullptr) return false;
+        if (findImpl(iface, st) == nullptr) return false;
+        conv = ConvKind::Interface;
+        return true;
+    }
     return false;
 }
 
@@ -218,6 +262,20 @@ void Analyzer::checkStmt(const StmtPtr& s) {
         case StmtKind::Assign:
             checkAssign(std::static_pointer_cast<AssignStmt>(s));
             return;
+        case StmtKind::Defer: {
+            // MKOD 1.0.5 stage 4: `defer <simple statement>`; it is checked in
+            // the scope where it appears and runs at block exit.
+            auto d = std::static_pointer_cast<DeferStmt>(s);
+            if (!d->stmt) return;
+            if (d->stmt->kind != StmtKind::ExprStmt && d->stmt->kind != StmtKind::Assign) {
+                error(d->loc, "MK3041",
+                      "'defer' expects a simple statement (a call, an assignment or a binding).",
+                      "Write 'defer close(handle)' or 'defer count += 1'.");
+                return;
+            }
+            checkStmt(d->stmt);
+            return;
+        }
         case StmtKind::If: {
             auto i = std::static_pointer_cast<IfStmt>(s);
             TypePtr cond = checkExpr(i->cond);
@@ -240,7 +298,9 @@ void Analyzer::checkStmt(const StmtPtr& s) {
         }
         case StmtKind::While: {
             auto w = std::static_pointer_cast<WhileStmt>(s);
+            tryBlockedDepth_++;
             TypePtr cond = checkExpr(w->cond);
+            tryBlockedDepth_--;
             if (!isBoolType(cond)) {
                 error(w->cond ? w->cond->loc : w->loc, "MK3007",
                       "The condition of 'while' must be 'bool', found '" + typeToString(cond) +
@@ -254,6 +314,7 @@ void Analyzer::checkStmt(const StmtPtr& s) {
         case StmtKind::For: {
             auto f = std::static_pointer_cast<ForStmt>(s);
             pushScope();
+            tryBlockedDepth_++;
             if (f->init) checkStmt(f->init);
             if (f->cond) {
                 TypePtr cond = checkExpr(f->cond);
@@ -264,6 +325,7 @@ void Analyzer::checkStmt(const StmtPtr& s) {
                 }
             }
             if (f->step) checkStmt(f->step);
+            tryBlockedDepth_--;
             loopDepth_++;
             checkBlock(f->body);
             loopDepth_--;
@@ -341,76 +403,137 @@ void Analyzer::checkForIn(const std::shared_ptr<ForInStmt>& f) {
     popScope();
 }
 
-void Analyzer::checkMatch(const std::shared_ptr<MatchStmt>& m) {
-    TypePtr valueType = checkExpr(m->value);
-    result_.matchTypes[m.get()] = valueType;
-    bool wildcard = false;
-    std::set<std::string> covered;
-
-    for (const CaseClause& clause : m->cases) {
-        const CasePattern& p = clause.pattern;
-        switch (p.kind) {
-            case PatternKind::Wildcard:
-                wildcard = true;
-                break;
-            case PatternKind::Binding:
-                wildcard = true;
-                break;
-            case PatternKind::Literal: {
-                TypePtr lit = checkExpr(p.literal);
-                if (!comparable(lit, valueType)) {
-                    error(p.literal ? p.literal->loc : m->loc, "MK3016",
-                          "The case pattern has type '" + typeToString(lit) +
-                              "' but the matched value has type '" + typeToString(valueType) +
-                              "'.");
-                }
-                break;
-            }
-            case PatternKind::Range: {
-                TypePtr lo = checkExpr(p.literal);
-                TypePtr hi = checkExpr(p.rangeHigh);
-                if (!isNumericType(valueType) || !isNumericType(lo) || !isNumericType(hi)) {
-                    error(p.literal ? p.literal->loc : m->loc, "MK3016",
-                          "A range pattern requires numeric bounds, found '" +
-                              typeToString(valueType) + "'.");
-                }
-                break;
-            }
-            case PatternKind::EnumVariant: {
-                Symbol sym;
-                if (!lookup(p.enumType, sym) || sym.kind != Symbol::Kind::EnumType) {
-                    error(m->loc, "MK3016", "Unknown enum type '" + p.enumType + "' in case pattern.",
-                          "Write 'case EnumName.Variant:'.");
-                    break;
-                }
-                if (!sameType(sym.enumInfo->selfType, valueType)) {
-                    error(m->loc, "MK3016",
-                          "The case pattern uses enum '" + sym.enumInfo->name +
-                              "' but the matched value has type '" + typeToString(valueType) + "'.");
-                    break;
-                }
-                if (sym.enumInfo->findVariant(p.variant) == nullptr) {
-                    error(m->loc, "MK3016",
-                          "Enum '" + sym.enumInfo->name + "' has no variant '" + p.variant + "'.");
-                    break;
-                }
-                covered.insert(p.enumType + "." + p.variant);
-                break;
-            }
-        }
-
-        pushScope();
-        if (p.kind == PatternKind::Binding) {
-            bindSymbol(p.bindingName, valueType, false, false,
-                       clause.body ? clause.body->loc : m->loc);
-        }
-        checkBlock(clause.body);
-        popScope();
+// MKOD 1.0.5 stage 3(b): "r" / "w, h" - the payload names of a variant, used in
+// hints for payload patterns.
+static std::string payloadBindHint(const VariantInfo& v) {
+    std::string out;
+    for (size_t i = 0; i < v.payloadTypes.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += (i < v.payloadNames.size() && !v.payloadNames[i].empty()) ? v.payloadNames[i]
+                                                                        : std::string("_");
     }
-    if (m->defaultBlock) checkBlock(m->defaultBlock);
+    return out;
+}
 
-    if (m->defaultBlock != nullptr || wildcard) {
-        result_.matchExhaustive[m.get()] = true;
+const EnumInfo* Analyzer::enumInfoOf(const TypePtr& t) const {
+    if (!t || t->kind != TypeKind::Enum || t->decl == nullptr) return nullptr;
+    for (const EnumInfo& e : enumPool_) {
+        if (e.selfType && e.selfType->decl == t->decl) return &e;
+    }
+    return nullptr;
+}
+
+bool Analyzer::isPayloadEnum(const TypePtr& t) const {
+    const EnumInfo* info = enumInfoOf(t);
+    return info != nullptr && info->hasPayload;
+}
+
+const EnumInfo* Analyzer::patternEnum(const CasePattern& p, const TypePtr& valueType,
+                                      const SourceLoc& loc) {
+    if (p.enumType.empty()) {
+        const EnumInfo* subject = enumInfoOf(valueType);
+        if (subject == nullptr) {
+            error(loc, "MK3016",
+                  "The case pattern names variant '" + p.variant + "' but the matched value has type '" +
+                      typeToString(valueType) + "'.",
+                  "Write 'case EnumName." + p.variant + ":' or match on an enum value.");
+            return nullptr;
+        }
+        return subject;
+    }
+    Symbol sym;
+    if (!lookup(p.enumType, sym) || sym.kind != Symbol::Kind::EnumType) {
+        error(loc, "MK3016", "Unknown enum type '" + p.enumType + "' in case pattern.",
+              "Write 'case EnumName.Variant:'.");
+        return nullptr;
+    }
+    if (!sameType(sym.enumInfo->selfType, valueType)) {
+        error(loc, "MK3016",
+              "The case pattern uses enum '" + sym.enumInfo->name +
+                  "' but the matched value has type '" + typeToString(valueType) + "'.");
+        return nullptr;
+    }
+    if (sym.enumInfo->findVariant(p.variant) == nullptr) {
+        error(loc, "MK3016",
+              "Enum '" + sym.enumInfo->name + "' has no variant '" + p.variant + "'.");
+        return nullptr;
+    }
+    return sym.enumInfo;
+}
+
+// MKOD 1.0.5 stage 3(b): `case Circle(r):` binds `r: f64` for the arm body.
+void Analyzer::bindCasePayload(const CasePattern& p, const TypePtr& valueType,
+                               const SourceLoc& loc) {
+    if (p.kind != PatternKind::EnumVariant || p.bindings.empty()) return;
+    const EnumInfo* info = enumInfoOf(valueType);
+    const VariantInfo* variant = info ? info->findVariant(p.variant) : nullptr;
+    if (variant == nullptr) return;
+    for (size_t i = 0; i < p.bindings.size() && i < variant->payloadTypes.size(); ++i) {
+        if (p.bindings[i].empty()) continue;   // '_'
+        bindSymbol(p.bindings[i], variant->payloadTypes[i], false, false, loc);
+    }
+}
+
+// MKOD 1.0.5 stage 3: the case-pattern checks shared by `match` statements and
+// `match` expressions. Returns false when the pattern does not match the
+// subject type (a diagnostic has been reported).
+bool Analyzer::checkCasePattern(const CasePattern& p, const TypePtr& valueType,
+                                const SourceLoc& loc, std::set<std::string>& covered,
+                                bool& wildcard) {
+    switch (p.kind) {
+        case PatternKind::Wildcard:
+        case PatternKind::Binding:
+            wildcard = true;
+            return true;
+        case PatternKind::Literal: {
+            TypePtr lit = checkExpr(p.literal);
+            if (!comparable(lit, valueType)) {
+                error(p.literal ? p.literal->loc : loc, "MK3016",
+                      "The case pattern has type '" + typeToString(lit) +
+                          "' but the matched value has type '" + typeToString(valueType) + "'.");
+                return false;
+            }
+            return true;
+        }
+        case PatternKind::Range: {
+            TypePtr lo = checkExpr(p.literal);
+            TypePtr hi = checkExpr(p.rangeHigh);
+            if (!isNumericType(valueType) || !isNumericType(lo) || !isNumericType(hi)) {
+                error(p.literal ? p.literal->loc : loc, "MK3016",
+                      "A range pattern requires numeric bounds, found '" +
+                          typeToString(valueType) + "'.");
+                return false;
+            }
+            return true;
+        }
+        case PatternKind::EnumVariant: {
+            const EnumInfo* info = patternEnum(p, valueType, loc);
+            if (info == nullptr) return false;
+            const VariantInfo* variant = info->findVariant(p.variant);
+            if (variant == nullptr) return false;
+            // MKOD 1.0.5 stage 3(b): a payload pattern must bind every value of
+            // the variant; `case Circle:` (no parentheses) is a plain tag test.
+            if (!p.bindings.empty() && p.bindings.size() != variant->payloadTypes.size()) {
+                error(loc, "MK3048",
+                      "Variant '" + variant->name + "' carries " +
+                          std::to_string(variant->payloadTypes.size()) + " value(s) but the pattern binds " +
+                          std::to_string(p.bindings.size()) + ".",
+                      "Write 'case " + info->name + "." + variant->name + "(" +
+                          payloadBindHint(*variant) + "):'.");
+                return false;
+            }
+            covered.insert(info->name + "." + variant->name);
+            return true;
+        }
+    }
+    return true;
+}
+
+void Analyzer::checkMatchExhaustive(const TypePtr& valueType, const std::set<std::string>& covered,
+                                    bool wildcard, bool hasDefault, const SourceLoc& loc,
+                                    const MatchStmt* stmtKey) {
+    if (hasDefault || wildcard) {
+        if (stmtKey) result_.matchExhaustive[stmtKey] = true;
         return;
     }
     if (isEnumType(valueType)) {
@@ -429,17 +552,82 @@ void Analyzer::checkMatch(const std::shared_ptr<MatchStmt>& m) {
                     missing += info->name + "." + v.name;
                 }
             }
-            if (missing.empty()) result_.matchExhaustive[m.get()] = true;
+            if (missing.empty() && stmtKey) result_.matchExhaustive[stmtKey] = true;
             if (!missing.empty()) {
-                error(m->loc, "MK3026", "The 'match' is not exhaustive: missing " + missing + ".",
+                error(loc, "MK3026", "The 'match' is not exhaustive: missing " + missing + ".",
                       "Add the missing case(s), or a 'default:' block.");
             }
         }
         return;
     }
-    error(m->loc, "MK3026", "The 'match' is not exhaustive.",
+    error(loc, "MK3026", "The 'match' is not exhaustive.",
           "Add a 'default:' block, or a 'case _:' pattern.");
 }
+
+void Analyzer::checkMatch(const std::shared_ptr<MatchStmt>& m) {
+    TypePtr valueType = checkExpr(m->value);
+    result_.matchTypes[m.get()] = valueType;
+    bool wildcard = false;
+    std::set<std::string> covered;
+    for (const CaseClause& clause : m->cases) {
+        const CasePattern& p = clause.pattern;
+        checkCasePattern(p, valueType, m->loc, covered, wildcard);
+        pushScope();
+        if (p.kind == PatternKind::Binding) {
+            bindSymbol(p.bindingName, valueType, false, false,
+                       clause.body ? clause.body->loc : m->loc);
+        }
+        bindCasePayload(p, valueType, clause.body ? clause.body->loc : m->loc);
+        checkBlock(clause.body);
+        popScope();
+    }
+    if (m->defaultBlock) checkBlock(m->defaultBlock);
+    checkMatchExhaustive(valueType, covered, wildcard, m->defaultBlock != nullptr, m->loc, m.get());
+}
+
+// MKOD 1.0.5 stage 3: `match` as an expression. Every arm is one expression and
+// all arms have the type of the first arm (later arms convert to it).
+TypePtr Analyzer::checkMatchExpr(const std::shared_ptr<MatchExpr>& m) {
+    TypePtr valueType = checkExpr(m->value);
+    bool wildcard = false;
+    std::set<std::string> covered;
+    TypePtr result;
+    bool first = true;
+    tryBlockedDepth_++;
+    for (const auto& arm : m->cases) {
+        const CasePattern& p = arm.first;
+        checkCasePattern(p, valueType, m->loc, covered, wildcard);
+        pushScope();
+        if (p.kind == PatternKind::Binding) {
+            bindSymbol(p.bindingName, valueType, false, false,
+                       arm.second ? arm.second->loc : m->loc);
+        }
+        bindCasePayload(p, valueType, arm.second ? arm.second->loc : m->loc);
+        TypePtr armType = checkExpr(arm.second);
+        popScope();
+        if (first) {
+            result = armType;
+            first = false;
+        } else if (arm.second) {
+            requireConvertible(arm.second, result, "match arm");
+        }
+    }
+    if (m->defaultExpr) {
+        TypePtr t = checkExpr(m->defaultExpr);
+        if (first) {
+            result = t;
+            first = false;
+        } else {
+            requireConvertible(m->defaultExpr, result, "match arm");
+        }
+    }
+    checkMatchExhaustive(valueType, covered, wildcard, m->defaultExpr != nullptr, m->loc, nullptr);
+    tryBlockedDepth_--;
+    if (!result) result = makeVoidType();
+    record(m, result);
+    return result;
+}
+
 
 void Analyzer::checkLet(const std::shared_ptr<LetStmt>& l) {
     TypePtr declared = l->type ? resolveType(l->type, currentModule_) : nullptr;

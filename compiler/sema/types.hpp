@@ -30,6 +30,10 @@ enum class TypeKind {
     Null,
     Range,
     Function,   // `fn(a: i32) -> i32` - a first class function value
+    TypeParam,  // MKOD 1.0.5 stage 1: generic type parameter (`T` inside a generic declaration)
+    Interface,  // MKOD 1.0.5 stage 2: `interface Shape` - a fat {data, tag} value
+    Option,     // MKOD 1.0.5 stage 4: `Option<T>` - {has, value}
+    Result,     // MKOD 1.0.5 stage 4: `Result<T, E>` - {ok, value, error}
 };
 
 struct Type;
@@ -43,6 +47,7 @@ struct Type {
     std::string emitName;         // mangled C++ name (struct / enum)
     const void* decl = nullptr;   // identity of StructInfo / EnumInfo
     TypePtr elem;                 // element of Pointer / Reference / Array / Range
+    TypePtr elem2;                // MKOD 1.0.5 stage 4: the error type of `Result<T, E>`
     long long arraySize = -1;     // -1 => dynamic array
     // Function types: `fn(a: i32, b: str) -> bool`.
     TypePtr fnRet;                // null => void
@@ -67,6 +72,15 @@ TypePtr makeEnumType(const std::string& name, const std::string& emitName, const
 TypePtr makeNullType();
 TypePtr makeRangeType(const TypePtr& elem);
 TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret);
+// MKOD 1.0.5 stage 1: a generic type parameter used as a type (`T`).
+TypePtr makeTypeParamType(const std::string& name);
+// MKOD 1.0.5 stage 2: an interface type (`Shape`).
+TypePtr makeInterfaceType(const std::string& name, const std::string& emitName, const void* decl);
+// MKOD 1.0.5 stage 4: `Option<T>` and `Result<T, E>`. Both are built-in generic
+// value types: an Option is a {has, value} pair, a Result a {ok, value, error}
+// triple, in both backends.
+TypePtr makeOptionType(const TypePtr& inner);
+TypePtr makeResultType(const TypePtr& okType, const TypePtr& errType);
 
 bool isIntegerType(const TypePtr& t);
 bool isFloatType(const TypePtr& t);
@@ -80,6 +94,8 @@ bool isEnumType(const TypePtr& t);
 bool isErrorType(const TypePtr& t);
 bool isVoidType(const TypePtr& t);
 bool isFunctionType(const TypePtr& t);
+bool isOptionType(const TypePtr& t);
+bool isResultType(const TypePtr& t);
 
 // True for the untyped `ptr` (C++ `void*`), which is how MKOD spells opaque
 // handles coming from the Windows API, Vulkan, Direct3D, ... .

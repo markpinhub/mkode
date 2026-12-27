@@ -1,0 +1,79 @@
+// defer_test.mkod - `defer` (MKOD 1.0.5 stage 4).
+//
+// `defer <statement>` runs when its enclosing block is left: at the end of the
+// block, on `return`, and on `break`/`continue` out of the block. Several
+// defers in one block run in reverse order.
+// Expected output ends with defer_ok=true.
+import std.io
+
+fn ordered() -> i32:
+    var log = ""
+    if true:
+        defer log = log + "b"
+        defer log = log + "a"
+        log = log + "1"
+    // The block is left: the defers run as a, then b.
+    if log == "1ab":
+        return 1
+    return 0
+
+fn early_return() -> i32:
+    // The defer runs even though the function returns from inside the block.
+    var steps = 0
+    defer steps = steps + 1
+    if steps == 0:
+        return 7
+    return 0
+
+fn loop_defers() -> i32:
+    // A defer in a loop body runs once per iteration, also for break/continue.
+    var runs = 0
+    var i = 0
+    while i < 5:
+        defer runs = runs + 1
+        i = i + 1
+        if i == 2:
+            continue
+        if i == 4:
+            break
+    return runs
+
+fn nested() -> i32:
+    // Inner blocks run their own defers before the outer ones, and the check
+    // happens after the outer block was left.
+    var log = ""
+    if true:
+        defer log = log + "Z"
+        if true:
+            defer log = log + "Y"
+            if true:
+                defer log = log + "X"
+                log = log + "-"
+            log = log + "."
+        log = log + "!"
+    if log == "-X.Y!Z":
+        return 1
+    return 0
+
+fn prints_in_order() -> i32:
+    defer io.print_line("defer:second")
+    defer io.print_line("defer:first")
+    io.print_line("body")
+    return 3
+
+fn main() -> i32:
+    var ok = true
+    ok = ok && ordered() == 1
+    ok = ok && early_return() == 7
+    ok = ok && loop_defers() == 4
+    ok = ok && nested() == 1
+    let n = prints_in_order()
+    ok = ok && n == 3
+    // A defer in main's own body is fine, and `defer` is still usable as a name.
+    let defer = 5
+    ok = ok && defer == 5
+    if ok:
+        io.print_line("defer_ok=true")
+        return 0
+    io.print_line("defer_ok=false")
+    return 1

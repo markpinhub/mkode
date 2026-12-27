@@ -1,5 +1,231 @@
 # Changelog
 
+## 1.0.5 (2026-12-26)
+
+Patch release on top of 1.0.4. Every valid MKOD 1.0-1.0.4 program compiles to
+the same output with both backends; the new words are contextual and a user
+type or function still wins over a library one. This release closes the
+outstanding stage-0 debts: literal braces in strings, line continuation,
+function overloads (`print_line` for every printable value), the full set of
+math functions, checked enum <-> number conversions, `std.file` (45th module)
+and a safety test for string release through `ptr u8` aliases.
+
+### Added
+
+- **`{{` and `}}` in string literals always produce braces.** `"a{{3}}"` is the
+  regex `a{3}` and `"{x} {{y}}"` interpolates only `x`. Previously a doubled
+  brace in a string that also interpolated was read as an interpolation start.
+- **A newline after a binary operator continues the expression.** A line that
+  ends with `+ - * / % & | ^ << >> && || and or == != < <= > >= is = += -= ... ,
+  ? -> .` continues on the next line; the indentation of the continuation line
+  is ignored (it neither opens nor closes a block).
+- **Function overloads.** One name may be declared several times in a module
+  with different parameter types; a call picks the best match by argument type
+  (exact match beats an implicit conversion). An unmatched or ambiguous call is
+  `MK3012` with the candidate list, two identical signatures are `MK3014`, and
+  an overloaded name cannot be used as a function value. `SemaResult::funcByDecl`
+  keeps both backends on the right overload.
+- **`std.io.print_line` for every printable value**: `print_line()` (empty
+  line), `print_line(i32)`, `print_line(i64)`, `print_line(f32)`,
+  `print_line(f64)`, `print_line(bool)`, `print_line(char)` and the existing
+  `print_line(str / ptr u8)`.
+- **`std.math` is complete**: `sin cos tan asin acos atan atan2 sinh cosh tanh
+  deg2rad rad2deg sqrt cbrt pow exp log log2 log10 hypot floor ceil round trunc
+  fmod is_nan is_inf`, `abs` / `min` / `max` overloads for `i32`, `i64` and
+  `f64`, and the `TAU` constant. The functions live in the runtime
+  (`rt_math.cpp`), so the native backend supports them too; the old
+  `include "math.h"` extern block is gone.
+- **Checked `enum <-> number` conversions.** `e as i32` / `e as i64` yields the
+  variant value; `n as Color` checks that `n` is one of the variant values and
+  panics with `invalid value <n> for enum '<Name>'` (same message and source
+  location in both backends) otherwise. `f64 as Enum` stays `MK3022`.
+- **`std.file` (45th module): read and write a file in parts.** `File` with
+  `is_open read_text read_line read_all read_bytes write write_line write_bytes
+  seek seek_from tell size flush eof failed close`, and `open(path, mode)`,
+  `open_read`, `open_write`, `open_append`, `copy_parts`. Paths are UTF-8
+  (converted to UTF-16), handles are C `FILE*` values from `rt_file.cpp`.
+- **String release safety tests** (`tests/std/str_escape_test.mkod`): a string
+  aliased through `ptr u8`, `char_at`, a struct field, a call argument or a
+  return keeps its storage alive across later allocations.
+- **Generic functions (stage 1).** `fn max_of<T>(a: T, b: T) -> T` declares a
+  type parameter list after the name; the type arguments are inferred from the
+  call arguments and every distinct set is monomorphized once (body cloned,
+  types substituted, emitted as an ordinary function with a mangled name in
+  both backends). Uninferable type parameter is MK3019, a generic used as a
+  value is MK3020, a generic clashing with another declaration is MK3014. LSP
+  signature help shows the type parameters. Test: `tests/std/generics_test.mkod`
+  (`mkod_both_generics`), `Sema.MonomorphizesGenericFunctions`.
+- **Interfaces, `impl` blocks and dynamic dispatch (stage 2).** `interface Shape:`
+  declares method signatures, `impl Shape for Circle:` defines them as ordinary
+  methods of the struct, and a struct converts implicitly to an interface it
+  implements. An interface value is a `{data, tag}` pair; a method call on it
+  dispatches on the tag to the implementing struct's method in both backends
+  (native: a compare chain over the tag; MSVC: a generated dispatcher per
+  interface method). Diagnostics MK3036 (missing method), MK3038 (signature
+  mismatch), MK3039 (not an interface), MK3040 (not a struct). Test:
+  `tests/std/interface_test.mkod` (`mkod_both_interfaces`),
+  `Sema.ChecksInterfaceImpls`.
+- **`match` as an expression (stage 3).** `let n = match x: case 1: 10
+  default: 20` and `return match code: ...` evaluate to a value; all arms share
+  the first arm's type, exhaustiveness is checked as for the statement form.
+  Both backends: native fills a result slot per arm, MSVC wraps the arms in an
+  immediately invoked lambda. Test: `tests/std/match_expr_test.mkod`
+  (`mkod_both_match_expr`), `Sema.ChecksMatchExpressions`.
+- **Enums with payloads and payload patterns (stage 3b).** A variant may carry
+  values: `enum Shape: Point / Circle(f64) / Rect(w: f64, h: f64)`.
+  `Shape.Circle(2.0)` constructs a value, `Shape.Point` stays a plain variant,
+  and `match` destructures the data:
+
+  ```mkod
+  fn area(s: Shape) -> f64:
+      return match s:
+          case Shape.Point: 0.0
+          case Shape.Circle(r): 3.0 * r * r
+          case Shape.Rect(w, h): w * h
+  ```
+
+  `case Circle(r):` (the enum is inferred from the matched value) and `_` to
+  ignore a value also work; a bare name without parentheses is still a binding,
+  so a payloadless variant keeps the qualified form `Shape.Point`. Payload enum
+  values keep value semantics (copy on assignment) and can be stored in a local,
+  a struct field, an array or an `Option<T>`. Diagnostics: MK2041 (a payload
+  pattern needs a name or `_`), MK3047 (variant arity, or a variant used as a
+  value / a value called as a constructor), MK3048 (a pattern binds a different
+  number of values than the variant carries), MK3049 (`==`, `!=`, `is` and `as`
+  are not defined for an enum with data - use `match`); exhaustiveness (MK3026)
+  counts payload variants. Native stores a tagged heap block, the C++ backend a
+  `struct { int tag; ... }`. Test: `tests/std/enum_payload_test.mkod`
+  (`mkod_both_enum_payload`, native and MSVC output identical), unit tests
+  `Parser.EnumVariantPayloads`, `Parser.PayloadPatterns`,
+  `Parser.ErrorPayloadPatternBinding`, `Sema.AcceptsPayloadEnums`,
+  `Sema.RejectsPayloadEnumMisuse`.
+- **`defer` (stage 4).** `defer <call or assignment>` runs when the enclosing
+  block is left - at its end, on `return` and on `break`/`continue` - last
+  deferred first. Native runs the deferred statement on each exit path, the
+  C++ backend emits a RAII guard (`mkod::DeferGuard`). `defer` stays usable as
+  an identifier. Test: `tests/std/defer_test.mkod` (`mkod_both_defer`),
+  `Sema.ChecksDefer`.
+- **`Option<T>` / `Result<T, E>` / `?` (stage 4).** Built-in generic value
+  types with `Some`/`None`/`Ok`/`Err`, the methods `is_some`, `is_none`,
+  `unwrap`, `unwrap_or`, `is_ok`, `is_err`, `unwrap_err` and `expr?`
+  propagation (diagnostics MK3042-MK3046). Native uses a 2/3-slot heap block,
+  the C++ backend `mkod::Option<T>` / `mkod::Result<T, E>`. Test:
+  `tests/std/option_result_test.mkod` (`mkod_both_option_result`),
+  `Sema.ChecksOptionResult`. Generic user types, payload enums and pattern
+  matching on Option/Result are still not part of 1.0.5.
+- **Lambdas and capturing closures (stage 5).** `fn(a: i32) -> i32: a * 2` is a
+  lambda expression; the indented block body (`fn(a: i32) -> i32:` followed by a
+  block) is the long form, and a malformed lambda is `MK2013`. A closure is the
+  fat value `{code, env}`: the native backend keeps it in a 16-byte heap block
+  and passes the environment in `R10`, the C++ backend emits `mkod::Fn<R, A...>`.
+  A named function uses the same representation (a closure with a null
+  environment). Captured variables are copied by value into the environment;
+  a nested lambda forwards the outer captures, a lambda inside a method captures
+  `self`, and a captured variable stays writable (the write lands in the
+  closure's own copy). Any expression of function type is callable: `fs[0](9)`,
+  a struct field closure, `make_adder(5)(1)`, `level()(2)`. Calling a null
+  function value panics with the source location in both backends. An
+  `extern "C"` parameter of function type keeps the plain C function-pointer ABI:
+  only a named function can cross that boundary (a closure with captures panics
+  with the same message in both backends), and a lambda written directly as the
+  argument is `MK3050`. Test: `tests/std/closure_test.mkod`
+  (`mkod_both_closure`), unit tests `Sema.ChecksClosures`,
+  `Sema.RejectsLambdaInExternFunctionPointer`, `Parser.LambdaExpressions`,
+  `Parser.ErrorLambdaSyntax`.
+- **Strict ownership and borrowing checks, `markk --strict` (stage 6).** A new
+  opt-in flag (`SemaOptions::strict`, `compiler/sema/sema_ownership.cpp`) runs a
+  forward pass over an already checked body and rejects three things; without
+  the flag nothing is reported and every existing program is unchanged. MKOD
+  keeps value semantics, so the checks never change what a program means.
+  `MK3060`: the address of a local escapes the function (`return &x`, storing
+  `&x` into a global / a pointer-reached field / a `new` object, or capturing it
+  in a closure). `MK3061`: use after `delete` (a read, a second `delete` or a
+  compound assignment; assigning to the name clears the mark, a branch only
+  counts when every path deleted it, and `defer delete x` with later uses of `x`
+  in the body stays valid). `MK3062`: one call borrowing the same variable twice
+  (`merge(x, x)` where two parameters are `ref T`). The option also lives in
+  `mkod.json` (`"strict": true`; a non-boolean value is MK6009) and in the
+  language server (`initializationOptions.strict`, the
+  `workspace/didChangeConfiguration` setting `settings.markk.strict`, or the
+  project's `mkod.json`). `markk check` without a file now reads `mkod.json`
+  too. Test: `tests/integration/test_strict_ownership.ps1`
+  (`mkod_strict_ownership`, the four sources are rejected with `--strict` and
+  accepted without it, plus the project-file cases),
+  `tests/integration/test_lsp.ps1` (strict diagnostics on and off),
+  `Sema.ChecksStrictOwnership` (27 checks).
+- **Separate compilation with a per-module cache (stage 7).** A module dependency
+  graph gives every module a fingerprint: a hash of its own source plus the
+  fingerprint of every module it imports, mixed with the compiler version, the
+  backend and the build mode
+  (`compiler/modules/module_graph.{hpp,cpp}`). `markk build --backend msvc` now
+  compiles each module of the graph as its own translation unit
+  (`generateCppUnit`: the shared declarations plus the definitions of that
+  module) into `<cache>/mods/<module>@<fingerprint>.obj` with `cl /c`, reuses the
+  object of every unchanged module, and links the objects with `link.exe`. Only
+  the modules that changed are handed to the compiler again; the stale units of
+  earlier fingerprints are pruned. Interface dispatchers, the entry point and
+  monomorphized generic instances live in the root module's unit (their code
+  depends on the whole program). The native backend still compiles the program in
+  one pass and now keys its cache on the same module graph. `markk build -v`
+  prints the module fingerprints and
+  `incremental: compiled N of M module unit(s), reused K cached object(s)`.
+  Test: `tests/integration/test_incremental.ps1` (`mkod_incremental`), unit
+  tests `Codegen.EmitsPerModuleUnits`, `Codegen.ModuleGraphFingerprints`.
+- **`markk check` without a file uses `mkod.json`** like `build` and `run` do.
+- **`async fn` and `await` (stage 8).** A function or method may be declared
+  `async fn`; `await <expr>` takes the value of a task. Tasks are *eager* in this
+  stage: calling an `async fn` runs its body and `await` is where the value is
+  taken, so `await f(x)` has the type of `f(x)` and the program behaves the same
+  on both backends (`await` compiles to its operand; there is no suspension point
+  and no event loop yet). `await` is allowed inside an `async fn` or `main`
+  (MK3070 elsewhere), it needs a value (MK3071 when the operand returns nothing),
+  and `main` cannot be `async` (MK4008). `async` and `await` stay contextual
+  words: `async` is a modifier only in front of `fn`, and `await` is the operator
+  only when a value starts right after it. Test: `tests/std/async_test.mkod`
+  (`mkod_both_async`), unit tests `Sema.ChecksAsyncAwait`,
+  `Sema.RejectsAwaitOutsideAsync`.
+
+### Fixed
+
+- **`p[i]` on a `ptr T` parameter crashed the native backend.** The element
+  offset was computed by multiplying the *base pointer* by the element size
+  instead of the index (`p * 4 + i`), so passing an array variable to a
+  `ptr i32` parameter (`sum_array(xs, n)` with `xs[i]` in the callee) read a
+  wild address and the process died with an access violation while the MSVC
+  backend printed the right answer. The native backend now scales the index, so
+  `p[i]` read and write agree with the C++ backend for `i32`, `i64`, `f64` and
+  the 1/2/4-byte element kinds. New both-backend test
+  `tests/std/ptr_index_test.mkod` (`mkod_both_ptr_index`).
+- **The MSVC backend rejected the out-parameter idiom on `let` locals.** It
+  emitted `const` for `let` bindings, so `&x` was a `const T*` and a `ptr T`
+  parameter did not compile, and a write through a `const_cast` of a `const`
+  scalar was constant-folded away. `let` locals are no longer emitted `const`
+  (the checker already rejects assignment to a `let` binding); `tests/std/ptr_local_test.mkod`
+  (`mkod_both_ptr_local`) pins it down.
+
+- **The native backend compared `str` results as unsigned 32-bit numbers.**
+  `mk_nat_str_cmp` returns `int32_t` in `EAX`, and writing a 32-bit register
+  zero-extends the upper half, so a `-1` result read as `+4294967295` and
+  `"apple" > "banana"` answered `true` (while the MSVC backend answered
+  `false`). The result is now sign-extended before the comparison, so `<`, `<=`,
+  `>`, `>=` on `str` agree between both backends.
+- `std.io.print_line(char)` prints the UTF-8 encoding of the code point.
+- The MSVC backend accepts `&xs` on a dynamic array parameter (it is a
+  `const std::vector<T>&`, the pointer used to be const and rejected by `ptr`
+  out-parameters).
+
+### Not in this release
+
+Still missing from 1.0.5: suspension points and an event loop for `async`/`await`
+(tasks are eager, see above), per-module re-analysis in the language server.
+Payload
+*value* patterns (`case Circle(2.0):`) and generic payloads (`enum Tree<T>`) are
+not part of 1.0.5 either. `Option<T>` / `Result<T, E>` are built-in types here:
+pattern matching on them, `==` and user-defined generic structs are not part of
+1.0.5. The native backend still leaks a string temporary that is never bound to
+a local (`("a" + "b").len()`); bound locals are released, and `Option` /
+`Result` / payload-enum blocks are not freed.
+
 ## 1.0.4 (2026-12-24)
 
 Feature and performance release for MKOD 1.0/1.0.1/1.0.2/1.0.3. Backwards

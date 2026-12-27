@@ -8,6 +8,7 @@
 
 #include <deque>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,7 +18,7 @@ namespace mkod {
 // A name bound by a `let` / `var` / parameter / loop variable, a function, a
 // type or an imported module.
 struct Symbol {
-    enum class Kind { Variable, Function, StructType, EnumType, Module } kind = Kind::Variable;
+    enum class Kind { Variable, Function, StructType, EnumType, Module, InterfaceType } kind = Kind::Variable;
     TypePtr type;
     bool mutableBinding = false;
     bool isConstBinding = false;
@@ -26,6 +27,7 @@ struct Symbol {
     const FuncInfo* func = nullptr;
     const StructInfo* structInfo = nullptr;
     const EnumInfo* enumInfo = nullptr;
+    const InterfaceInfo* interfaceInfo = nullptr;   // MKOD 1.0.5 stage 2
     const ModuleInfo* module = nullptr;
     const GlobalInfo* global = nullptr;
     SourceLoc loc;
@@ -83,12 +85,27 @@ private:
     FuncInfo* declareFunction(ModuleInfo& m, const FuncDeclPtr& fd, const StructInfo* owner);
     GlobalInfo* declareGlobal(ModuleInfo& m, const std::shared_ptr<GlobalDecl>& gd);
     void resolveDeclarations();
+    void checkOverloadSignatures();
+    // MKOD 1.0.5 stage 2: interfaces.
+    InterfaceInfo* declareInterface(ModuleInfo& m, const InterfaceDeclPtr& id);
+    void resolveInterface(InterfaceInfo& info);
+    void checkImpls();
+    const ImplInfo* findImpl(const InterfaceInfo* iface, const StructInfo* type) const;
+    TypePtr checkInterfaceMethodCall(const std::shared_ptr<CallExpr>& c,
+                                     const std::shared_ptr<MemberExpr>& callee, const TypePtr& base);
+    TypePtr checkOverloadCall(const std::shared_ptr<CallExpr>& c,
+                              const std::vector<const FuncInfo*>& group,
+                              const StructInfo* owner, bool receiverIsPointer);
+    const std::vector<const FuncInfo*>* overloadGroupOf(const FuncInfo* fn) const;
     void resolveStruct(StructInfo& s);
     void resolveEnum(EnumInfo& e);
     void resolveFuncSignature(FuncInfo& f);
     void checkGlobals();
     void checkFunctions();
     void checkFunctionBody(FuncInfo& f);
+    // MKOD 1.0.5 stage 6: the `--strict` ownership / borrow pass
+    // (sema_ownership.cpp) runs over a body that has already been checked.
+    void checkStrictBody(const FuncInfo& f);
     void checkEntryPoint();
     void reportUnusedImports();
 
@@ -98,6 +115,42 @@ private:
                              const ModuleInfo* m);
     bool constInt(const ExprPtr& e, long long& out);
 
+    // ---- MKOD 1.0.5 stage 5: lambdas ---------------------------------------
+    // One entry per lambda whose body is being checked: the first scope index
+    // that belongs to the lambda, plus its FuncInfo. A variable found below
+    // that index lives in an enclosing function and must be captured.
+    struct LambdaFrame {
+        int floor = 0;
+        FuncInfo* func = nullptr;
+    };
+    std::vector<LambdaFrame> lambdaStack_;
+    int lambdaCounter_ = 0;
+    // Index of the scope a `lookup()` resolved a name in (-1 when the name was
+    // not a local at all); filled by lookupLocal().
+    mutable int lastScopeIndex_ = -1;
+    TypePtr checkLambda(const std::shared_ptr<LambdaExpr>& lam);
+    // Records that `expr` (an identifier or `self`) inside the innermost lambda
+    // reads the variable `name` declared at `scopeIndex`.
+    void captureForLambda(const std::string& name, const TypePtr& type, const Expr* expr,
+                          int scopeIndex);
+
+    // ---- MKOD 1.0.5 stage 1: generics (sema_generics.cpp) ------------------
+    // Type parameters of the declaration whose body is being resolved/checked.
+    std::unordered_map<std::string, TypePtr> typeParamScope_;
+    int nextImplTag_ = 1;   // MKOD 1.0.5 stage 2: runtime tag of an implementing struct
+    // Instantiation key -> instance (the monomorphized function).
+    std::unordered_map<std::string, FuncInfo*> genericInstances_;
+    // Instances whose bodies still have to be checked.
+    std::deque<FuncInfo*> pendingInstances_;
+    bool unifyType(const TypePtr& pattern, const TypePtr& actual,
+                   std::unordered_map<std::string, TypePtr>& subst) const;
+    FuncInfo* instantiateGeneric(const FuncInfo* tmpl,
+                                 const std::unordered_map<std::string, TypePtr>& subst,
+                                 const SourceLoc& loc);
+    TypePtr checkGenericCall(const std::shared_ptr<CallExpr>& c, const FuncInfo* fn,
+                             const StructInfo* owner, bool receiverIsPointer);
+    std::string mangleType(const TypePtr& t) const;
+
     // ---- statements --------------------------------------------------------
     void checkBlock(const BlockPtr& b);
     void checkStmt(const StmtPtr& s);
@@ -105,6 +158,22 @@ private:
     void checkAssign(const std::shared_ptr<AssignStmt>& a);
     void checkForIn(const std::shared_ptr<ForInStmt>& f);
     void checkMatch(const std::shared_ptr<MatchStmt>& m);
+    // MKOD 1.0.5 stage 3: match as an expression + shared case-pattern check.
+    TypePtr checkMatchExpr(const std::shared_ptr<MatchExpr>& m);
+    bool checkCasePattern(const CasePattern& p, const TypePtr& valueType, const SourceLoc& loc,
+                          std::set<std::string>& covered, bool& wildcard);
+    // MKOD 1.0.5 stage 3(b): payload enums.
+    const EnumInfo* enumInfoOf(const TypePtr& t) const;
+    bool isPayloadEnum(const TypePtr& t) const;
+    // The enum a case pattern refers to (explicit `Enum.Variant` or the
+    // subject's own enum) plus the variant it names; null when it is invalid.
+    const EnumInfo* patternEnum(const CasePattern& p, const TypePtr& valueType,
+                                const SourceLoc& loc);
+    // Binds the payload names of a case pattern in the current scope.
+    void bindCasePayload(const CasePattern& p, const TypePtr& valueType, const SourceLoc& loc);
+    void checkMatchExhaustive(const TypePtr& valueType, const std::set<std::string>& covered,
+                              bool wildcard, bool hasDefault, const SourceLoc& loc,
+                              const MatchStmt* stmtKey);
     bool blockAlwaysReturns(const BlockPtr& b) const;
     bool stmtAlwaysReturns(const StmtPtr& s) const;
     void bindSymbol(const std::string& name, const TypePtr& type, bool mut, bool isConst,
@@ -128,6 +197,12 @@ private:
     TypePtr checkBuiltinMethod(const std::shared_ptr<CallExpr>& c,
                                const std::shared_ptr<MemberExpr>& callee, const TypePtr& baseType);
     TypePtr checkIndirectCall(const std::shared_ptr<CallExpr>& c, const TypePtr& fnType);
+    // MKOD 1.0.5 stage 4: `Some(x)` / `None` / `Ok(x)` / `Err(e)` constructors
+    // and the `expr?` propagation operator.
+    TypePtr checkBuiltinCtor(const std::shared_ptr<CallExpr>& c, const std::string& name);
+    TypePtr checkTry(const std::shared_ptr<TryExpr>& t);
+    // MKOD 1.0.5 stage 8: `await expr` inside an `async fn`.
+    TypePtr checkAwait(const std::shared_ptr<AwaitExpr>& a);
     TypePtr checkFunctionValue(const ExprPtr& e, const Symbol& sym);
     bool requireMutableArray(const ExprPtr& receiver, const std::string& method);
     TypePtr structTypeOf(const TypePtr& t) const;
@@ -154,6 +229,8 @@ private:
 
     std::deque<StructInfo> structPool_;
     std::deque<EnumInfo> enumPool_;
+    std::deque<InterfaceInfo> interfacePool_;   // MKOD 1.0.5 stage 2
+    std::deque<ImplInfo> implPool_;
     std::deque<FuncInfo> funcPool_;
     std::deque<GlobalInfo> globalPool_;
     std::deque<ModuleInfo> modulePool_;
@@ -170,6 +247,10 @@ private:
     const StructInfo* currentStruct_ = nullptr;
     const FuncInfo* currentFunc_ = nullptr;
     int loopDepth_ = 0;
+    // MKOD 1.0.5 stage 4: `expr?` returns from the enclosing function, so it is
+    // rejected where a loop re-evaluates the expression or the C++ backend
+    // would have to return from an inner lambda (a match expression arm).
+    int tryBlockedDepth_ = 0;
 };
 
 } // namespace mkod
