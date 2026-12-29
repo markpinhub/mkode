@@ -2,7 +2,7 @@
   "name": "mkod",
   "displayName": "MKOD Language",
   "description": "Syntax highlighting, snippets, a New Project walkthrough, build/run commands and compiler version switching for the MKOD (MarkK) programming language.",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "publisher": "mkod",
   "license": "MIT",
   "engines": {
@@ -228,7 +228,7 @@
         "mkod.strict": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Enable the strict ownership and borrowing checks (MK3060-MK3062), the same checks as `markk --strict`. The language server and `markk check` report them; a `mkod.json` with `\"strict\": true` turns them on regardless of this setting."
+          "markdownDescription": "Enable the strict ownership and borrowing checks (MK3060-MK3065), the same checks as `markk --strict`. The language server and `markk check` report them; a `mkod.json` with `\"strict\": true` turns them on regardless of this setting."
         }
       }
     },

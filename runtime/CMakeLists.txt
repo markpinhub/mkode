@@ -22,6 +22,7 @@ set(MKOD_RT_SOURCES
     src/rt_gui.cpp
     src/rt_graphics.cpp
     src/rt_browser.cpp
+    src/rt_webview.cpp
     src/rt_compress.cpp
     src/rt_deflate.cpp
     src/rt_zip.cpp
@@ -39,31 +40,41 @@ set(MKOD_RT_SOURCES
 set(MKOD_RT_SYSTEM_LIBS
     user32 gdi32 ws2_32 winhttp bcrypt advapi32 shell32 ole32 oleaut32
     comctl32 comdlg32 shlwapi psapi opengl32 d3d11 d3d12 dxgi windowscodecs uuid
-    Cabinet winmm)
+    Cabinet winmm version)
 
-add_library(mkod_rtlib STATIC ${MKOD_RT_SOURCES})
-target_link_libraries(mkod_rtlib PRIVATE mkod_runtime)
+# MKOD 1.0.6: `std.webview` hosts a real WebView2 window. The SDK header and the
+# static loader are vendored in runtime/third_party/webview2, so the runtime (and
+# every program built on it) needs no WebView2Loader.dll next to the executable.
+set(MKOD_WEBVIEW2_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2)
+set(MKOD_WEBVIEW2_LOADER ${MKOD_WEBVIEW2_DIR}/WebView2LoaderStatic.lib)
+
+# MKOD 1.0.6: the static library and the runtime DLL compile the runtime sources
+# once (one object library) and are built together - the compiler and the test
+# suite depend on both, so mkod_rt.dll can never lag behind mkod_rtlib.lib in a
+# build tree. The native backend imports runtime helpers from mkod_rt.dll, so a
+# stale DLL next to the compiler used to make a fresh build run an old runtime.
+add_library(mkod_rt_objects OBJECT ${MKOD_RT_SOURCES})
+target_link_libraries(mkod_rt_objects PRIVATE mkod_runtime)
 # MarkK links programs against the static CRT (/MT), so the runtime library must
 # use the same runtime flavour or the linker rejects the mismatch (LNK2038).
-set_property(TARGET mkod_rtlib PROPERTY MSVC_RUNTIME_LIBRARY
+set_property(TARGET mkod_rt_objects PROPERTY MSVC_RUNTIME_LIBRARY
     "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_include_directories(mkod_rtlib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_definitions(mkod_rtlib PRIVATE
+target_include_directories(mkod_rt_objects PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(mkod_rt_objects PRIVATE ${MKOD_WEBVIEW2_DIR})
+target_compile_definitions(mkod_rt_objects PRIVATE
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(mkod_rtlib PRIVATE ${MKOD_RT_SYSTEM_LIBS})
+
+add_library(mkod_rtlib STATIC $<TARGET_OBJECTS:mkod_rt_objects>)
+target_link_libraries(mkod_rtlib PRIVATE mkod_runtime)
+target_link_libraries(mkod_rtlib PRIVATE ${MKOD_RT_SYSTEM_LIBS} ${MKOD_WEBVIEW2_LOADER})
 
 # Own runtime DLL (MKOD 1.0.2, level 1). It is built with the same static CRT
 # (/MT), so it has no vcruntime/msvcp dependency. Programs built with
 # `--link=dll` import mkod_rt.dll through the import library mkod_rt.lib.
-add_library(mkod_rt SHARED ${MKOD_RT_SOURCES})
+add_library(mkod_rt SHARED $<TARGET_OBJECTS:mkod_rt_objects>)
 target_link_libraries(mkod_rt PRIVATE mkod_runtime)
-set_property(TARGET mkod_rt PROPERTY MSVC_RUNTIME_LIBRARY
-    "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set_property(TARGET mkod_rt PROPERTY WINDOWS_EXPORT_ALL_SYMBOLS ON)
-target_include_directories(mkod_rt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_definitions(mkod_rt PRIVATE
-    UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(mkod_rt PRIVATE ${MKOD_RT_SYSTEM_LIBS})
+target_link_libraries(mkod_rt PRIVATE ${MKOD_RT_SYSTEM_LIBS} ${MKOD_WEBVIEW2_LOADER})
 if(MSVC)
     # Delay-load the heavy optional subsystems so a native hello world only
     # needs kernel32 at process start (mkod_rt.dll startup stays < 5 ms).
@@ -86,6 +97,11 @@ add_custom_command(TARGET mkod_rtlib POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/runtime/lib
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:mkod_rtlib> ${CMAKE_BINARY_DIR}/runtime/lib/
+    # MKOD 1.0.6: the WebView2 loader is a separate static library; `markk`
+    # links it next to mkod_rtlib.lib so a program that uses `std.webview`
+    # resolves the engine loader without any DLL.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${MKOD_WEBVIEW2_LOADER} ${CMAKE_BINARY_DIR}/runtime/lib/
     COMMENT "Staging MKOD runtime library")
 
 add_custom_target(mkod_runtime_headers ALL
@@ -95,6 +111,7 @@ add_custom_target(mkod_runtime_headers ALL
     COMMENT "Staging MKOD runtime headers")
 
 install(TARGETS mkod_rtlib ARCHIVE DESTINATION runtime/lib)
+install(FILES ${MKOD_WEBVIEW2_LOADER} DESTINATION runtime/lib)
 install(TARGETS mkod_rt RUNTIME DESTINATION . ARCHIVE DESTINATION runtime/lib)
 # Keep the import library next to the static one in the build tree.
 add_custom_command(TARGET mkod_rt POST_BUILD

@@ -1,0 +1,9 @@
+{
+  "name": "$projectname$",
+  "entry": "main.mkod",
+  "output": "main.exe",
+  "include": [],
+  "backend": "auto",
+  "link": "static",
+  "subsystem": "console"
+}

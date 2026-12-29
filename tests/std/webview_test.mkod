@@ -1,0 +1,165 @@
+// webview_test.mkod - std.webview self-checks (MKOD 1.0.6).
+//
+// A hidden WebView2 window hosts a page that uses the bridge script: the page
+// reports that it is ready, echoes the messages the program sends and answers a
+// script call. A machine without the WebView2 runtime prints a skip instead of
+// a failure.
+//
+// Expected output ends with webview_ok=true.
+import std.fs
+import std.io
+import std.time
+import std.webview
+
+// The page: it uses the bridge, reports that it is ready and echoes every
+// message the program sends.
+fn echo_page() -> str:
+    return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>mkod-page</title>" +
+        "</head>\n<body><h1>webview</h1>\n<script>\n" +
+        "  mkod.onMessage(function (text) {{ mkod.send(\"echo:\" + text); }});\n" +
+        "  mkod.send(\"page-ready\");\n" +
+        "</script>\n</body></html>\n"
+
+// Drains the event queue and remembers which kinds were seen.
+fn main() -> i32:
+    var ok = true
+
+    // --- the module surface (no engine needed) ---------------------------
+    let bridge = webview.bridge_script()
+    ok = ok && bridge.contains("window.mkod")
+    ok = ok && bridge.contains("chrome.webview")
+    ok = ok && bridge.contains("onMessage")
+    ok = ok && bridge.contains("postMessage")
+    let page = webview.default_page("MKOD WebView")
+    ok = ok && page.contains("MKOD WebView")
+    ok = ok && page.contains("mkod.onMessage")
+    ok = ok && page.contains("mkod.send")
+
+    if !webview.available():
+        io.print_line("webview_ok=true (skipped: the WebView2 runtime is not installed)")
+        return 0
+    ok = ok && webview.runtime_version().len() > 0
+
+    // --- a hidden window with the echo page ------------------------------
+    let view = webview.WebView.hidden_html(echo_page(), 640, 480)
+    ok = ok && view.valid()
+    ok = ok && view.running()
+    ok = ok && view.profile_dir().len() > 0
+    ok = ok && view.last_error() == ""
+    ok = ok && view.url() == "about:blank"
+
+    var ready = false
+    var echoed = false
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < 30000:
+        let text = view.poll(100)
+        if text == "page-ready":
+            ready = true
+            view.send("hello")
+        elif text == "echo:hello":
+            echoed = true
+            break
+    ok = ok && ready && echoed
+
+    // --- the events of the page ------------------------------------------
+    var saw_navigating = false
+    var saw_navigated = false
+    var saw_title = false
+    var title_text = ""
+    var guard = 0
+    while guard < 200:
+        guard = guard + 1
+        let event = view.next_event(0)
+        if event.kind == "":
+            break
+        if event.kind == "navigating":
+            saw_navigating = true
+        elif event.kind == "navigated":
+            saw_navigated = true
+        elif event.kind == "title":
+            saw_title = true
+            title_text = event.text
+    ok = ok && saw_navigating && saw_navigated
+    ok = ok && saw_title && title_text == "mkod-page"
+    ok = ok && view.document_title() == "mkod-page"
+
+    // --- window properties -----------------------------------------------
+    ok = ok && view.set_title("Renamed window")
+    ok = ok && view.title() == "Renamed window"
+    ok = ok && view.set_bounds(20, 20, 500, 400)
+    ok = ok && view.set_devtools(false)
+    ok = ok && view.set_devtools(true)
+    ok = ok && view.open_devtools()
+
+    // --- a script call answers with a "script" event ----------------------
+    ok = ok && view.eval("1 + 1")
+    var script_result = ""
+    let eval_start = time.ticks_ms()
+    while time.ticks_ms() - eval_start < 10000:
+        let event = view.next_event(100)
+        if event.kind == "script":
+            script_result = event.text
+            break
+    ok = ok && script_result == "2"
+
+    // --- an initialization script runs in the next document ---------------
+    ok = ok && view.add_script("window.mkodInit = 42;")
+    ok = ok && view.show_html(echo_page())
+    var ready_again = false
+    let reload_start = time.ticks_ms()
+    while time.ticks_ms() - reload_start < 30000:
+        let text = view.poll(100)
+        if text == "page-ready":
+            ready_again = true
+            break
+    ok = ok && ready_again
+    ok = ok && view.eval("window.mkodInit")
+    var init_result = ""
+    let init_start = time.ticks_ms()
+    while time.ticks_ms() - init_start < 10000:
+        let event = view.next_event(100)
+        if event.kind == "script":
+            init_result = event.text
+            break
+    ok = ok && init_result == "42"
+
+    // --- a second window shares the profile of the program ----------------
+    let second = webview.WebView.hidden_html(echo_page(), 400, 300)
+    ok = ok && second.valid()
+    ok = ok && second.profile_dir() == view.profile_dir()
+    var second_ready = false
+    let second_start = time.ticks_ms()
+    while time.ticks_ms() - second_start < 30000:
+        if second.poll(100) == "page-ready":
+            second_ready = true
+            break
+    ok = ok && second_ready
+    second.close()
+    ok = ok && !second.valid()
+    ok = ok && !second.running()
+    second.close()
+    ok = ok && !second.valid()
+
+    // --- an explicit profile folder ----------------------------------------
+    let custom_profile = fs.temp_folder("mkod_wv_profile")
+    let third = webview.WebView.open_with("about:blank", "Custom", custom_profile, "", "", 320, 240)
+    ok = ok && third.valid()
+    ok = ok && third.profile_dir() == custom_profile
+    ok = ok && fs.is_dir(custom_profile)
+    third.close()
+
+    // --- close --------------------------------------------------------------
+    view.close()
+    ok = ok && !view.valid()
+    ok = ok && !view.running()
+    ok = ok && view.poll(0) == ""
+    ok = ok && view.url() == ""
+    ok = ok && view.title() == ""
+    view.close()
+    ok = ok && !view.valid()
+
+    if ok:
+        io.print_line("webview_ok=true")
+        return 0
+    io.print_line("webview_ok=false")
+    return 1

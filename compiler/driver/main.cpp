@@ -24,6 +24,7 @@
 #include "format.hpp"
 #include "lsp.hpp"
 #include "project.hpp"
+#include "editors.hpp"
 
 // Version selection note: in an installed multi-version layout the `markk`
 // name on PATH is the MKOD version dispatcher (bin\markk.exe), not this file.
@@ -45,7 +46,7 @@
 #include <windows.h>
 
 #ifndef MKOD_VERSION
-#define MKOD_VERSION "1.0.5"
+#define MKOD_VERSION "1.0.6"
 #endif
 #ifndef MKOD_STD_DIR
 #define MKOD_STD_DIR ""
@@ -102,6 +103,15 @@ struct Options {
     bool warningsAsErrors = false;
     // MKOD 1.0.5 stage 6: `--strict` turns on the ownership / borrow checks.
     bool strict = false;
+    // MKOD 1.0.6: `run --memory-report` prints the native runtime's allocation
+    // statistics (allocations, peak, unfreed) after the program exits.
+    bool memoryReport = false;
+    // MKOD 1.0.6 stage 5: `markk editors list|install|remove` works on the
+    // editors named by `--editors` (default: every editor that is installed) and
+    // installs the package given by `--vsix` (default: the one next to markk.exe).
+    std::vector<std::string> editors;
+    bool editorsSet = false;
+    std::string vsixPath;
     std::string templateName = "console";
     bool backendSet = false;
     bool linkSet = false;
@@ -265,6 +275,16 @@ void usage() {
         "                    (or a single .mkod test file)\n"
         "  clean             Remove the build cache\n"
         "  doctor            Show available backends, toolchain and runtime paths\n"
+        "  editors <action>  Install, remove or list the MKOD language support:\n"
+        "                    list (default), install, remove. The VS Code family\n"
+        "                    (vscode, insiders, cursor, codium, windsurf) gets the\n"
+        "                    VSIX package; jetbrains, neovim, vim, sublime,\n"
+        "                    notepadpp, kate, zed, helix and emacs get drop-in\n"
+        "                    configuration files that start 'markk lsp'; Visual\n"
+        "                    Studio (visualstudio) is VSIX-only: install the\n"
+        "                    MKOD.VisualStudio package with VSIXInstaller.exe\n"
+        "                    (--editors <list> narrows the editors, --vsix <path>\n"
+        "                    points at a package that is not next to markk.exe)\n"
         "\n"
         "Options:\n"
         "  --backend <mode>      Backend: auto (default), native, msvc\n"
@@ -279,8 +299,13 @@ void usage() {
         "  --emit-cpp            Keep the generated C++ (build)\n"
         "  --check               fmt: check formatting without modifying the file\n"
         "  --warnings-as-errors  Treat MK7xxx warnings as errors\n"
-        "  --strict              Ownership and borrow checks (MK3060-MK3062)\n"
+        "  --strict              Ownership and borrow checks (MK3060-MK3065)\n"
+        "  --memory-report       run: print the native runtime memory report\n"
         "  --template <name>     new: project template console (default), gui, http or lib\n"
+        "  --editors <list>      editors: vscode, insiders, cursor, codium, windsurf,\n"
+        "                        jetbrains, visualstudio, neovim, vim, sublime,\n"
+        "                        notepadpp, kate, zed, helix, emacs, all or none\n"
+        "  --vsix <file>         editors install: the VS Code family package to install\n"
         "  -f, --force           Rebuild even when nothing changed\n"
         "  -g, --debug           Build with debug information\n"
         "  --subsystem <name>    PE subsystem: console (default) or windows (native/GUI)\n"
@@ -304,7 +329,7 @@ bool isCommand(const std::string& name) {
     return name == "check" || name == "tokens" || name == "ast" || name == "build" ||
            name == "run" || name == "emit-cpp" || name == "cgen" || name == "new" ||
            name == "test" || name == "clean" || name == "fmt" || name == "lsp" ||
-           name == "format" || name == "doctor";
+           name == "format" || name == "doctor" || name == "editors";
 }
 
 int fail(const std::string& code, const std::string& message,
@@ -628,6 +653,24 @@ std::string locateRuntimeImportLib() {
     return std::string();
 }
 
+// Locates the vendored WebView2 static loader (MKOD 1.0.6). The runtime library
+// refers to the engine loader for `std.webview`; it is staged next to
+// mkod_rtlib.lib so that a program needs no WebView2Loader.dll.
+std::string locateWebView2Loader() {
+    const char* env = std::getenv("MKOD_WEBVIEW2_LIB");
+    if (env != nullptr && *env != '\0') return env;
+    std::error_code ec;
+    if (!exeDir.empty()) {
+        for (const char* suffix :
+             {"/WebView2LoaderStatic.lib", "/../lib/WebView2LoaderStatic.lib",
+              "/../runtime/lib/WebView2LoaderStatic.lib", "/runtime/lib/WebView2LoaderStatic.lib"}) {
+            fs::path candidate = fs::path(exeDir + suffix);
+            if (fs::is_regular_file(candidate, ec)) return candidate.string();
+        }
+    }
+    return std::string();
+}
+
 // Locates the runtime DLL. It can be placed next to markk.exe (installer
 // layout), under runtime/ in a build tree, or pointed to by MKOD_RUNTIME_DLL.
 std::string locateRuntimeDll() {
@@ -758,6 +801,7 @@ struct BuildOutcome {
     bool ok = false;
     int exitCode = 0;
     std::string exePath;
+    bool nativeBackend = false;   // MKOD 1.0.6: --memory-report covers the native runtime
 };
 
 BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
@@ -830,6 +874,7 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
         if (!opts.force && haveHash && exeExists && previous == nativeHash) {
             if (!opts.quiet) std::cout << outcome.exePath << " up to date\n";
             outcome.ok = true;
+            outcome.nativeBackend = true;
             return outcome;
         }
         NativeResult nativeResult =
@@ -845,6 +890,7 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
             writeFile(hashPath, nativeHash);
             if (!opts.quiet) std::cout << "built " << outcome.exePath << "\n";
             outcome.ok = true;
+            outcome.nativeBackend = true;
             return outcome;
         }
         if (opts.backend == "native") {
@@ -1040,6 +1086,12 @@ BuildOutcome buildProgram(const Options& opts, Diagnostics& diags) {
     linkRequest.debug = opts.debug;
     for (const std::string& lib : frontEnd.sema.libraries) linkRequest.libraries.push_back(lib);
     if (!runtimeInput.empty()) linkRequest.linkInputs.push_back(runtimeInput);
+    if (!linkDll) {
+        // MKOD 1.0.6: the runtime library refers to the WebView2 loader for
+        // `std.webview`; the static loader is linked next to it.
+        const std::string webviewLib = locateWebView2Loader();
+        if (!webviewLib.empty()) linkRequest.linkInputs.push_back(webviewLib);
+    }
     std::string linkCommand;
     ProcessResult link = linkObjectsWithMsvc(linkRequest, toolchain, linkCommand);
     if (opts.verbose) std::cout << linkCommand << "\n";
@@ -1081,7 +1133,18 @@ int commandBuild(const Options& opts, bool runAfter) {
         // programs that read from stdin keep working.
         std::cout.flush();
         std::cerr.flush();
+        // MKOD 1.0.6: the native runtime prints its memory report when this
+        // variable is set; the program itself is not recompiled for the flag.
+        if (opts.memoryReport) SetEnvironmentVariableW(L"MKOD_MEMORY_REPORT", L"1");
         RunResult run = runProgramAttached(outcome.exePath, opts.programArgs);
+        if (opts.memoryReport) {
+            SetEnvironmentVariableW(L"MKOD_MEMORY_REPORT", nullptr);
+            if (!outcome.nativeBackend) {
+                std::cerr << "MKOD memory report: the MSVC backend uses C++ value types\n"
+                          << "  (std::string / std::vector, destroyed automatically); the allocation\n"
+                          << "  statistics come from the native backend runtime.\n";
+            }
+        }
         if (!run.launched) {
             std::cerr << "error MK6007: cannot run '" << outcome.exePath << "'";
             if (!run.launchError.empty()) std::cerr << ": " << run.launchError;
@@ -1663,6 +1726,182 @@ int formatFolder(const Options& opts, const std::string& folder) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// MKOD 1.0.6 stage 5: `markk editors list|install|remove`
+//
+// The installer configures the editors it finds on the machine. This command
+// does the same for a compiler that is already installed: `list` shows every
+// supported editor and whether the MKOD support is present; `install` installs
+// the VSIX package for the VS Code family (vscode, insiders, cursor, codium,
+// windsurf) and copies/merges the drop-in configuration files that start
+// `markk lsp` for the other editors (jetbrains, neovim, vim, sublime,
+// notepadpp, kate, zed, helix, emacs); `remove` undoes it. Visual Studio
+// (visualstudio) is VSIX-only: MKOD writes no configuration file for it, so
+// install and remove only delete the obsolete `mkod-lsp.json` descriptor an
+// earlier 1.0.6 build wrote; the MKOD.VisualStudio package is installed with
+// VSIXInstaller.exe.
+// `--editors <list>` narrows the editors and `--vsix <path>` names a package
+// that is not next to markk.exe.
+// ---------------------------------------------------------------------------
+int commandEditors(const Options& opts) {
+    const std::string action = opts.input.empty() ? std::string("list") : opts.input;
+    if (action != "list" && action != "install" && action != "remove") {
+        return fail("MK6004", "unknown editors action '" + action + "'.",
+                    "Use 'markk editors list|install|remove'.");
+    }
+    bool wantNone = false;
+    for (const std::string& id : opts.editors) {
+        if (id == "none") wantNone = true;
+    }
+    if (wantNone) {
+        if (!opts.quiet) std::cout << "MKOD editors (MarkK " << MKOD_VERSION << ")\n  no editor selected (--editors none)\n";
+        return 0;
+    }
+    auto selected = [&](const std::string& id) {
+        if (opts.editors.empty()) return true;
+        for (const std::string& wanted : opts.editors) {
+            if (wanted == id) return true;
+        }
+        return false;
+    };
+    const std::string extensionsDir =
+        exeDir.empty() ? std::string() : exeDir + "\\extensions";
+    std::string vsix;
+    // MKOD 1.0.6: detect first. A machine without an editor has nothing to
+    // install, so the package is only looked up when a VS Code family editor
+    // is there; the drop-in editors need the files under extensions\<editor>.
+    // Visual Studio (`package`) is VSIX-only and needs neither.
+    std::vector<EditorInfo> candidates;
+    size_t detected = 0;
+    bool needVsix = false;
+    for (const std::string& id : supportedEditorIds()) {
+        if (!selected(id)) continue;
+        EditorInfo info = findEditor(id);
+        if (info.found) {
+            ++detected;
+            if (!info.files && !info.package) needVsix = true;
+        }
+        candidates.push_back(info);
+    }
+    if (action == "install" && needVsix) {
+        vsix = findVsixPackage(opts.vsixPath, exeDir);
+        if (vsix.empty()) {
+            return fail("MK6010",
+                        "the MKOD extension package (mkod-" MKOD_VERSION ".vsix) was not found.",
+                        opts.vsixPath.empty()
+                            ? "Install the package next to markk.exe (extensions/vscode) or pass --vsix <file>."
+                            : "Check the path given with --vsix.");
+        }
+    }
+    if (action == "install") {
+        for (const EditorInfo& info : candidates) {
+            if (!info.found) continue;
+            if (!editorHasSources(info, extensionsDir)) {
+                return fail("MK6012",
+                            "the MKOD integration files for " + info.label + " (extensions\\" +
+                                info.id + ") were not found.",
+                            "Install the editor files next to markk.exe (extensions\\<editor>) or reinstall MKOD.");
+            }
+        }
+    }
+    if (!opts.quiet) {
+        std::cout << "MKOD editors (MarkK " << MKOD_VERSION << ")\n";
+        if (action == "install" && !vsix.empty()) std::cout << "  package: " << vsix << "\n";
+    }
+    bool failure = false;
+    for (const EditorInfo& info : candidates) {
+        if (!info.found) {
+            if (!opts.quiet) std::cout << "  " << info.id << "  " << info.label << ": not installed\n";
+            continue;
+        }
+        const std::string version = info.version.empty() ? std::string() : " " + info.version;
+        if (action == "list") {
+            if (info.package) {
+                // Visual Studio is VSIX-only: the MKOD.VisualStudio package is
+                // installed with VSIXInstaller.exe and MKOD writes no file into
+                // the profile, so only an obsolete descriptor can be reported.
+                std::cout << "  " << info.id << "  " << info.label << version << ": "
+                          << info.launcher
+                          << ", MKOD extension (VSIX package, no configuration files)";
+                if (editorHasObsoleteDescriptor(info)) {
+                    std::cout << ", obsolete mkod-lsp.json found";
+                }
+                std::cout << "\n";
+                continue;
+            }
+            const bool installed = editorHasExtension(info, extensionsDir);
+            if (info.files) {
+                std::cout << "  " << info.id << "  " << info.label << version << ": "
+                          << info.launcher
+                          << (installed ? ", MKOD LSP installed" : ", MKOD LSP not installed")
+                          << "\n";
+            } else {
+                std::cout << "  " << info.id << "  " << info.label << version << ": "
+                          << info.launcher
+                          << (installed ? ", MKOD extension installed"
+                                        : ", MKOD extension not installed")
+                          << "\n";
+            }
+            continue;
+        }
+        int exitCode = 1;
+        std::string output;
+        const bool ok = action == "install"
+                            ? installEditorExtension(info, vsix, extensionsDir, exitCode, output)
+                            : uninstallEditorExtension(info, extensionsDir, exitCode, output);
+        const std::string what =
+            info.package ? "MKOD extension (VSIX package)"
+                         : (info.files ? "MKOD LSP configuration" : "MKOD extension");
+        if (ok) {
+            if (info.package) {
+                // Visual Studio: MKOD writes nothing; install and remove only
+                // delete the obsolete mkod-lsp.json descriptor.
+                const std::string tail =
+                    action == "install"
+                        ? std::string("no configuration file written; install "
+                                      "extensions\\visualstudio\\mkod-visualstudio-" MKOD_VERSION
+                                      ".vsix with VSIXInstaller.exe")
+                        : std::string("no configuration file to remove");
+                std::cout << "  " << info.id << "  " << info.label << version << ": VSIX-only, "
+                          << tail << "\n";
+            } else {
+                std::cout << "  " << info.id << "  " << info.label << version << ": "
+                          << (action == "install" ? "installed the " : "removed the ") << what
+                          << "\n";
+            }
+            if (info.files || info.package) {
+                std::istringstream lines(output);
+                std::string line;
+                while (std::getline(lines, line)) {
+                    if (!line.empty()) std::cout << "    " << line << "\n";
+                }
+            }
+        } else if (info.files || info.package) {
+            std::cout << "  " << info.id << "  " << info.label << version << ": the " << what
+                      << " could not be "
+                      << (action == "install" ? "installed" : "removed") << ": " << output;
+            failure = true;
+        } else {
+            std::cout << "  " << info.id << "  " << info.label << version
+                      << ": the MKOD extension could not be "
+                      << (action == "install" ? "installed" : "removed") << " (exit code "
+                      << exitCode << ")\n";
+            failure = true;
+        }
+    }
+    if (detected == 0) {
+        // Naming an editor that is not installed is an error; the default
+        // selection simply has nothing to do on a machine without an editor.
+        if (!opts.editors.empty()) {
+            std::cerr << "error MK6011: none of the selected editors is installed.\n";
+            return 1;
+        }
+        if (!opts.quiet) std::cout << "  no supported editor was found\n";
+        return 0;
+    }
+    return failure ? 1 : 0;
+}
+
 int commandFmt(const Options& opts) {
     if (opts.input.empty()) {
         return fail("MK6002", "no input file given.", "markk fmt <file|dir>");
@@ -1703,6 +1942,47 @@ int commandLsp(const Options& opts) {
 // ---------------------------------------------------------------------------
 // Argument parsing
 // ---------------------------------------------------------------------------
+// MKOD 1.0.6 stage 5: `--editors <list>` selects the editors `markk editors`
+// works on. The names are the same as the installer's `--editors` option, plus
+// `all` (every installed editor, the default) and `none` (no editor at all).
+bool applyEditorList(const std::string& text, Options& opts, int& exitCode) {
+    opts.editorsSet = true;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t comma = text.find(',', start);
+        std::string item =
+            text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        const size_t first = item.find_first_not_of(" \t");
+        const size_t last = item.find_last_not_of(" \t");
+        item = first == std::string::npos ? std::string() : item.substr(first, last - first + 1);
+        for (char& c : item) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (item.empty()) {
+            exitCode = fail("MK6002",
+                            "--editors expects a list (vscode,insiders,cursor,codium,windsurf,"
+                            "jetbrains,visualstudio,neovim,vim,sublime,notepadpp,kate,zed,helix,"
+                            "emacs,none).");
+            return false;
+        }
+        if (item == "all") {
+            opts.editors.clear();
+        } else if (item == "none") {
+            opts.editors.push_back("none");
+        } else if (isSupportedEditor(item)) {
+            opts.editors.push_back(item);
+        } else {
+            exitCode = fail("MK6002",
+                            "unknown editor '" + item +
+                                "' (expected vscode, insiders, cursor, codium, windsurf, "
+                                "jetbrains, visualstudio, neovim, vim, sublime, notepadpp, kate, "
+                                "zed, helix, emacs, all or none).");
+            return false;
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return true;
+}
+
 bool parseArgs(const std::vector<std::string>& args, Options& opts, int& exitCode) {
     opts.command = args.empty() ? std::string("help") : args[0];
     for (size_t i = 1; i < args.size(); ++i) {
@@ -1827,10 +2107,20 @@ bool parseArgs(const std::vector<std::string>& args, Options& opts, int& exitCod
             opts.warningsAsErrors = true;
         } else if (a == "--strict") {
             opts.strict = true;
+        } else if (a == "--memory-report") {
+            opts.memoryReport = true;
         } else if (a == "--template") {
             opts.templateName = value("--template");
         } else if (a.rfind("--template=", 0) == 0) {
             opts.templateName = a.substr(11);
+        } else if (a == "--editors") {
+            if (!applyEditorList(value("--editors"), opts, exitCode)) return false;
+        } else if (a.rfind("--editors=", 0) == 0) {
+            if (!applyEditorList(a.substr(10), opts, exitCode)) return false;
+        } else if (a == "--vsix") {
+            opts.vsixPath = value("--vsix");
+        } else if (a.rfind("--vsix=", 0) == 0) {
+            opts.vsixPath = a.substr(7);
         } else if (a == "--check") {
             opts.formatCheck = true;
         } else if (a == "-f" || a == "--force") {
@@ -1927,6 +2217,7 @@ int main(int argc, char** argv) {
                     "Run 'markk --help' for the list of commands.");
     }
     if (command == "doctor") return commandDoctor(opts);
+    if (command == "editors") return commandEditors(opts);
     if (command == "fmt" || command == "format") return commandFmt(opts);
     if (command == "lsp") return commandLsp(opts);
 

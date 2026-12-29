@@ -1,6 +1,10 @@
 // sema_expr.cpp - expression type inference (MarkK 1.0)
 #include "analyzer.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
 namespace mkod {
 
 namespace {
@@ -122,11 +126,20 @@ TypePtr Analyzer::checkExpr(const ExprPtr& e) {
                           "Declare the global before this point.");
                 } else {
                     type = sym.type;
+                    // MKOD 1.0.6: a `ref T` parameter is an alias of the caller's
+                    // variable, so reading it yields the `T` it refers to (the
+                    // backends dereference the reference).
+                    if (type && type->kind == TypeKind::Reference && type->elem) {
+                        type = type->elem;
+                    }
                     // MKOD 1.0.5 stage 5: a lambda body that reads a variable of
                     // an enclosing function captures it by value.
                     if (sym.type && !lambdaStack_.empty() && lastScopeIndex_ >= 0 &&
                         lastScopeIndex_ < lambdaStack_.back().floor) {
-                        captureForLambda(id->name, sym.type, e.get(), lastScopeIndex_);
+                        // MKOD 1.0.6: a `ref` parameter is captured by value (the
+                        // lambda copies what it refers to, never the address of a
+                        // caller's variable).
+                        captureForLambda(id->name, type, e.get(), lastScopeIndex_);
                     }
                 }
                 if (sym.global) {
@@ -664,9 +677,19 @@ TypePtr Analyzer::checkCall(const std::shared_ptr<CallExpr>& c) {
             return makeErrorType();
         }
         if (!known) {
+            // MKOD 1.0.6: `include_text("path")` - the contents of a text file
+            // read at compile time.
+            if (name == "include_text") {
+                return checkIncludeText(c);
+            }
+            // MKOD 1.0.6: `move(x)` - the object leaves the binding.
+            if (name == "move") {
+                return checkMove(c);
+            }
             // MKOD 1.0.5 stage 4: `Some(x)` / `Ok(x)` / `Err(e)` are built-in
             // constructors of Option<T> / Result<T, E>.
-            if (name == "Some" || name == "Ok" || name == "Err" || name == "None") {
+            if (name == "Some" || name == "Ok" || name == "Err" || name == "None" ||
+                name == "Box" || name == "Rc") {
                 return checkBuiltinCtor(c, name);
             }
             error(c->callee->loc, "MK3003", "Unknown function '" + name + "'.",
@@ -710,6 +733,74 @@ TypePtr Analyzer::checkCall(const std::shared_ptr<CallExpr>& c) {
     error(c->loc, "MK3011", "This expression is not callable.");
     for (const ExprPtr& a : c->args) checkExpr(a);
     return makeErrorType();
+}
+
+// MKOD 1.0.6: `move(x)` hands the object of a binding (or of a field of one)
+// over to the result: the value is not copied and the source is empty
+// afterwards, so its release does nothing. A moved-out binding must not be used
+// again - `--strict` reports that as MK3066.
+TypePtr Analyzer::checkMove(const std::shared_ptr<CallExpr>& c) {
+    if (c->args.size() != 1) {
+        error(c->loc, "MK3011", "'move' expects exactly one argument.",
+              "Write move(x) to hand the object of a binding over to the result.");
+        for (const ExprPtr& a : c->args) checkExpr(a);
+        return makeErrorType();
+    }
+    const ExprPtr& arg = c->args[0];
+    TypePtr type = checkExpr(arg);
+    bool lvalue = arg && (arg->kind == ExprKind::Ident || arg->kind == ExprKind::Member);
+    if (lvalue && arg->kind == ExprKind::Member) {
+        auto member = std::static_pointer_cast<MemberExpr>(arg);
+        auto it = result_.members.find(member.get());
+        lvalue = it != result_.members.end() && it->second.kind == MemberRef::Kind::Field;
+    }
+    if (!lvalue) {
+        error(arg ? arg->loc : c->loc, "MK3011", "'move' expects a binding or a field.",
+              "Write move(x) or move(value.field).");
+        return makeErrorType();
+    }
+    result_.moveCalls.insert(c.get());
+    return type;
+}
+
+// MKOD 1.0.6: `include_text("path")` reads a text file at compile time and
+// produces a pinned `str` literal. The path is relative to the file that
+// contains the call; an absolute path is used as it is.
+TypePtr Analyzer::checkIncludeText(const std::shared_ptr<CallExpr>& c) {
+    if (c->args.size() != 1) {
+        error(c->loc, "MK2011", "'include_text' expects exactly one argument.",
+              "Pass the path of a text file: include_text(\"page.html\").");
+        for (const ExprPtr& a : c->args) checkExpr(a);
+        return makeErrorType();
+    }
+    checkExpr(c->args[0]);
+    const ExprPtr& arg = c->args[0];
+    if (!arg || arg->kind != ExprKind::String) {
+        error(arg ? arg->loc : c->loc, "MK2042",
+              "'include_text' needs a string literal path.",
+              "The file is read at compile time, so the path cannot be computed.");
+        return makeErrorType();
+    }
+    const std::string written = std::static_pointer_cast<StringLitExpr>(arg)->value;
+    std::filesystem::path path(written);
+    if (!path.is_absolute()) {
+        std::error_code ec;
+        std::filesystem::path base = std::filesystem::path(c->loc.file).parent_path();
+        path = base / path;
+        path = path.lexically_normal();
+        (void)ec;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error(c->loc, "MK2043",
+              "Cannot read file '" + written + "' included by 'include_text'.",
+              "The path is resolved relative to the file that contains the call.");
+        return makeErrorType();
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    result_.includedTexts[c.get()] = buffer.str();
+    return makeStringType();
 }
 
 TypePtr Analyzer::checkBuiltinCall(const std::shared_ptr<CallExpr>& c, const std::string& name) {
@@ -962,6 +1053,16 @@ TypePtr Analyzer::checkUserCall(const std::shared_ptr<CallExpr>& c, const FuncIn
             requireConvertible(c->args[i], p.type,
                                "argument " + std::to_string(i + 1) + " of '" + fn->name + "'",
                                "MK3012");
+            // MKOD 1.0.6: a `ref T` parameter borrows the caller's variable, so
+            // the argument has to be a place (a variable, a field or an element).
+            if (p.type && p.type->kind == TypeKind::Reference && c->args[i] &&
+                !isLValue(c->args[i])) {
+                error(c->args[i]->loc, "MK3012",
+                      "Argument " + std::to_string(i + 1) + " of '" + fn->name +
+                          "' has type 'ref " + typeToString(p.type->elem) +
+                          "', so it needs a variable, a field or an element, not a temporary value.",
+                      "Store the value in a 'var' first and pass that variable.");
+            }
             // MKOD 1.0.5 stage 5: a function value is a closure, but an extern "C"
             // parameter of function type takes a plain code address, which only a
             // named function has.
@@ -1069,7 +1170,8 @@ TypePtr Analyzer::checkMethodCall(const std::shared_ptr<CallExpr>& c,
     if (base && base->kind == TypeKind::Interface) {
         return checkInterfaceMethodCall(c, callee, base);
     }
-    if (isArrayType(base) || isStringType(base) || isOptionType(base) || isResultType(base)) {
+    if (isArrayType(base) || isStringType(base) || isOptionType(base) || isResultType(base) ||
+        isBoxType(base) || isRcType(base) || isWeakType(base)) {
         return checkBuiltinMethod(c, callee, base);
     }
     const StructInfo* info = structInfoOf(base);

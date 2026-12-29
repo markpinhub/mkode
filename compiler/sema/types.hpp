@@ -34,6 +34,10 @@ enum class TypeKind {
     Interface,  // MKOD 1.0.5 stage 2: `interface Shape` - a fat {data, tag} value
     Option,     // MKOD 1.0.5 stage 4: `Option<T>` - {has, value}
     Result,     // MKOD 1.0.5 stage 4: `Result<T, E>` - {ok, value, error}
+    // MKOD 1.0.6 stage 3: the heap containers.
+    Box,        // `Box<T>`  - one owned value on the heap
+    Rc,         // `Rc<T>`   - a reference counted, shared value
+    Weak,       // `Weak<T>` - a non-owning handle to an `Rc<T>`
 };
 
 struct Type;
@@ -81,6 +85,12 @@ TypePtr makeInterfaceType(const std::string& name, const std::string& emitName, 
 // triple, in both backends.
 TypePtr makeOptionType(const TypePtr& inner);
 TypePtr makeResultType(const TypePtr& okType, const TypePtr& errType);
+// MKOD 1.0.6 stage 3: `Box<T>`, `Rc<T>` and `Weak<T>`. A Box is a one-slot heap
+// block, an Rc a reference counted control block and a Weak a non-owning handle
+// to the same control block.
+TypePtr makeBoxType(const TypePtr& inner);
+TypePtr makeRcType(const TypePtr& inner);
+TypePtr makeWeakType(const TypePtr& inner);
 
 bool isIntegerType(const TypePtr& t);
 bool isFloatType(const TypePtr& t);
@@ -96,6 +106,9 @@ bool isVoidType(const TypePtr& t);
 bool isFunctionType(const TypePtr& t);
 bool isOptionType(const TypePtr& t);
 bool isResultType(const TypePtr& t);
+bool isBoxType(const TypePtr& t);
+bool isRcType(const TypePtr& t);
+bool isWeakType(const TypePtr& t);
 
 // True for the untyped `ptr` (C++ `void*`), which is how MKOD spells opaque
 // handles coming from the Windows API, Vulkan, Direct3D, ... .

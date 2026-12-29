@@ -1,0 +1,9 @@
+{
+  "clients": {
+    "mkod": {
+      "enabled": true,
+      "command": ["markk", "lsp"],
+      "selector": "source.mkod"
+    }
+  }
+}

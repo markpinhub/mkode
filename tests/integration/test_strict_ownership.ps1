@@ -77,7 +77,58 @@ $cases = @(
         '    return merge(x, x)',
         '',
         'fn main() -> i32:',
-        '    return 0') }
+        '    return 0') },
+    # MKOD 1.0.6 stage 2: the shapes that keep a heap object alive.
+    @{ Name = 'leak_address'; Code = 'MK3063'; Lines = @(
+        'fn take(p: ptr str) -> i32:',
+        '    if p == null:',
+        '        return 0',
+        '    return 1',
+        '',
+        'fn bad() -> i32:',
+        '    let s = "a" + "b"',
+        '    return take(&s)',
+        '',
+        'fn main() -> i32:',
+        '    return 0') },
+    @{ Name = 'leak_raw_arg'; Code = 'MK3063'; Lines = @(
+        'fn raw(p: ptr u8) -> i32:',
+        '    if p == null:',
+        '        return 0',
+        '    return 1',
+        '',
+        'fn bad() -> i32:',
+        '    let s = "c" + "d"',
+        '    return raw(s)',
+        '',
+        'fn main() -> i32:',
+        '    return 0') },
+    @{ Name = 'leak_closure_result'; Code = 'MK3064'; Lines = @(
+        'fn bad() -> i32:',
+        '    let f = fn() -> str: "x" + "y"',
+        '    let s = f()',
+        '    return s.len()',
+        '',
+        'fn main() -> i32:',
+        '    return 0') },
+    @{ Name = 'leak_global'; Code = 'MK3065'; Lines = @(
+        'var names: [str]',
+        '',
+        'fn main() -> i32:',
+        '    names.push("a")',
+        '    return names.len()') },
+    # MKOD 1.0.6 stage 2: a binding handed over with move() is empty afterwards.
+    @{ Name = 'use_after_move'; Code = 'MK3066'; Lines = @(
+        'fn main() -> i32:',
+        '    let a = "x" + "y"',
+        '    let b = move(a)',
+        '    return a.len() + b.len()') },
+    @{ Name = 'double_move'; Code = 'MK3066'; Lines = @(
+        'fn main() -> i32:',
+        '    let a = "x" + "y"',
+        '    let b = move(a)',
+        '    let c = move(a)',
+        '    return b.len() + c.len()') }
 )
 
 foreach ($case in $cases) {
@@ -87,7 +138,7 @@ foreach ($case in $cases) {
     $strict = Invoke-Check $source @('--strict')
     Assert ($strict.Code -ne 0) "$($case.Name): --strict should have failed"
     Assert ($strict.Text -match $case.Code) "$($case.Name): expected $($case.Code) in the strict output"
-    Assert ($strict.Text -notmatch 'MK30(?!6[012])') "$($case.Name): unexpected diagnostic in the strict output"
+    Assert ($strict.Text -notmatch 'MK30(?!6[0-6])') "$($case.Name): unexpected diagnostic in the strict output"
 
     $lax = Invoke-Check $source @()
     Assert ($lax.Code -eq 0) "$($case.Name): without --strict the program must be accepted"
@@ -123,6 +174,65 @@ Set-Content -Path $clean -Encoding ASCII -Value @(
     '    return v')
 $ok = Invoke-Check $clean @('--strict')
 Assert ($ok.Code -eq 0) "clean.mkod should pass --strict, got: $($ok.Text)"
+
+# MKOD 1.0.6 stage 2: a program that builds and drops heap objects the way the
+# ownership model releases them stays clean - a string binding, a string builtin,
+# a struct with an owning field, an array of strings, a closure that returns a
+# number and a `new` object that `delete` releases.
+$cleanOwned = Join-Path $WorkDir 'clean_owned.mkod'
+Set-Content -Path $cleanOwned -Encoding ASCII -Value @(
+    'struct Item:',
+    '    name: str',
+    '    count: i32',
+    '',
+    'fn describe(i: i32) -> str:',
+    '    let text = "item " + i as str',
+    '    return text',
+    '',
+    'fn main() -> i32:',
+    '    var total = 0',
+    '    for i in 1..10:',
+    '        let s = describe(i)',
+    '        total = total + s.len()',
+    '        let trimmed = "  padded  ".trim()',
+    '        total = total + trimmed.len()',
+    '        let item = Item{name = "n" + i as str, count = i}',
+    '        total = total + item.name.len()',
+    '        var xs: [str]',
+    '        xs.push(s)',
+    '        total = total + xs.len()',
+    '        let double = fn() -> i32: i * 2',
+    '        total = total + double()',
+    '    let node = new Item{name = "x" + "y", count = 1}',
+    '    if node == null:',
+    '        return 1',
+    '    node.count = 2',
+    '    delete node',
+    '    return total')
+$okOwned = Invoke-Check $cleanOwned @('--strict')
+Assert ($okOwned.Code -eq 0) "clean_owned.mkod should pass --strict, got: $($okOwned.Text)"
+
+# MKOD 1.0.6 stage 2: handing a binding over with move() once and then using
+# only the destination is clean in strict mode.
+$cleanMove = Join-Path $WorkDir 'clean_move.mkod'
+Set-Content -Path $cleanMove -Encoding ASCII -Value @(
+    'struct Item:',
+    '    name: str',
+    '    qty: i32',
+    '',
+    'fn build(tag: str) -> str:',
+    '    let text = "tag " + tag',
+    '    return move(text)',
+    '',
+    'fn main() -> i32:',
+    '    let a = "x" + "y"',
+    '    let b = move(a)',
+    '    let item = Item{name = "n" + "1", qty = 2}',
+    '    let name = move(item.name)',
+    '    let made = build("t")',
+    '    return b.len() + name.len() + made.len() + item.qty')
+$okMove = Invoke-Check $cleanMove @('--strict')
+Assert ($okMove.Code -eq 0) "clean_move.mkod should pass --strict, got: $($okMove.Text)"
 
 # MKOD 1.0.5 stage 6: mkod.json can turn the checks on for the whole project
 # (`"strict": true`). `markk check` without a file uses the project file.

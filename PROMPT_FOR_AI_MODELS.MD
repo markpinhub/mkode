@@ -1,16 +1,33 @@
-# MKOD 1.0.5 - Complete Reference for AI Models
+# MKOD 1.0.6 - Complete Reference for AI Models
 
-This document is the authoritative, self-contained description of **MKOD 1.0.5**
-(the Mark Kod programming language) and the **MarkK 1.0.5** compiler. It is
+This document is the authoritative, self-contained description of **MKOD 1.0.6**
+(the Mark Kod programming language) and the **MarkK 1.0.6** compiler. It is
 written for AI models that must read, write, review, explain or port MKOD code
 without access to the compiler source. Everything below was verified against the
-MarkK 1.0.5 sources, the MKOD runtime headers and the 45 modules of the shipped
+MarkK 1.0.6 sources, the MKOD runtime headers and the 46 modules of the shipped
 standard library.
 
 Read this file completely before generating MKOD code. Do not invent syntax,
 functions, modules, methods or flags: only the surface described here exists.
-When something is not listed, it is not available in MKOD 1.0.5.
+When something is not listed, it is not available in MKOD 1.0.6.
 
+> **New in 1.0.6:** automatic release of the heap objects the native backend
+> creates (temporaries, bindings, struct fields, array elements, closure
+> environments; `new` objects release their fields with `delete`) and
+> `markk run --memory-report`; the leak diagnostics of `markk --strict`
+> (MK3063-MK3065); the owning pointer types **`Box<T>`**, **`Rc<T>`** and
+> **`Weak<T>`** (§11.5); **`ref T` parameters** - a mutable alias of the
+> caller's binding (§5.3); **`move(x)`** and **`include_text("path")`** (§11.4);
+> **left-to-right evaluation** of interpolation parts, operator operands and
+> call arguments on both backends (§12); the new module **`std.webview`** - a
+> real WebView2 window (46th module, §14); and `markk editors
+> list|install|remove` plus the installer's `--components` / `--editors`
+> selection - the VS Code family (Visual Studio Code, Insiders, Cursor,
+> VSCodium, Windsurf) gets the VSIX package, JetBrains IDEs, Visual Studio,
+> Neovim, Vim, Sublime Text, Notepad++, Kate, Zed, Helix and Emacs get drop-in
+> files that start `markk lsp` (§3.2). Every 1.0-1.0.5 program stays source
+> compatible.
+>
 > **New in 1.0.5:** `{{` and `}}` in a string literal always produce literal
 > braces (`"a{{3}}"` is the regex `a{3}`, `"{x} {{y}}"` interpolates only `x`);
 > a newline right after a binary operator, `=`, `,`, `->` or `.` continues
@@ -32,7 +49,7 @@ When something is not listed, it is not available in MKOD 1.0.5.
 > `Option<T>` / `Result<T, E>` with `?` (§9.6.2), enums with payloads plus
 > payload patterns (§8.4.2), lambdas and capturing closures
 > (`fn(a: i32) -> i32: a * 2`, §7.5.1) and the opt-in ownership checks of
-> `markk --strict` (MK3060-MK3062, §12.1), separate compilation with a per-module
+> `markk --strict` (MK3060-MK3066, §12.1), separate compilation with a per-module
 > object cache (§3) and `async fn` / `await` (§7.5.2, eager tasks). Generic
 > structs/enums do **not** exist in 1.0.5.
 >
@@ -101,15 +118,18 @@ When something is not listed, it is not available in MKOD 1.0.5.
 6. Ranges are **inclusive**: `0..3` is 0, 1, 2, 3. Exclusive `..=` is rejected
    with MK2037.
 7. String interpolation uses braces: `"x = {x}"`. Only numbers, `bool`, `char`
-   and `str` can be interpolated (MK3024 otherwise). Literal `{` / `}` inside
-   strings are problematic when the same string also interpolates (see 7.6).
+   and `str` can be interpolated (MK3024 otherwise). Literal braces are doubled:
+   `"a{{3}}"` is `a{3}` and `"{x} {{y}}"` interpolates only `x` (see 7.6).
 8. Empty array literals have no inferable element type: declare
    `var xs: [i32]` instead of `var xs = []` (MK3030).
-9. There is no overloading, no shadowing in the same block (MK3014), no
-   generics, no interfaces, no inheritance, no closures and no constructors.
-   Use `new T{field = value}` and `delete p` for heap values.
-10. A whole MKOD program is one translation unit. Every `import` is resolved at
-    compile time from `std/`, `-I` directories or the importing file's folder.
+9. No shadowing in the same block (MK3014), no operator overloading, no generic
+   structs/enums and no inheritance. Overloaded functions, generic functions,
+   interfaces with `impl`, lambdas/closures, `defer`, `match` expressions and
+   `Option`/`Result` do exist (1.0.5); constructors are static factories and heap
+   values use `new T{field = value}` / `delete p`.
+10. A whole MKOD program is one translation unit; the MSVC backend caches one
+    object per module (§3). Every `import` is resolved at compile time from
+    `std/`, `-I` directories or the importing file's folder.
 
 ## 1. What MKOD is
 
@@ -180,7 +200,13 @@ MKOD-1.0.2-Setup.exe --uninstall-all --yes --no-extensions
 Installer options: `--dir <path>` (version folder), `--root <path>`,
 `--yes` / `-y`, `--path`, `--no-path`, `--set-default`, `--list`,
 `--uninstall [version]`, `--uninstall-all`, `--extensions`,
-`--no-extensions`, `--version`, `--help` / `-h`.
+`--no-extensions` / `--no-editors`, `--components <list>` (`examples`, `docs`,
+`editors`, `all`, `none`; the compiler, `std` and the runtime are always
+installed), `--editors <list>` (`vscode`, `insiders`, `cursor`, `codium`,
+`windsurf`, `jetbrains`, `visualstudio`, `neovim`, `vim`, `sublime`,
+`notepadpp`, `kate`, `zed`, `helix`, `emacs`, `all`, `none`; default: every
+editor that is found), `--version`,
+`--help` / `-h`.
 `--yes` implies adding `<root>\bin` to the per-user `PATH`
 (`HKCU\Environment`). Open a new terminal afterwards.
 
@@ -249,6 +275,7 @@ Commands:
 | `test [dir]` | Build and run every `.mkod` file under `dir` (default `tests`). |
 | `clean` | Remove the build cache (`--cache-dir`, default `.mkod-cache`). |
 | `doctor` | Print available backends, VsDevCmd, std/runtime paths, the active version and readiness. |
+| `editors <action>` | Install, remove or list the MKOD extension for the VS Code family editors: `list` (default), `install`, `remove` (§3.2). |
 | `versions [--json]` | Dispatcher: list installed versions, the current one marked `*`; `--json` also reports the selection source. |
 | `use <version> [--local]` | Dispatcher: set the global default in `config.json`, or write `.mkod-version` in the current folder with `--local`. |
 | `which [--json]` | Dispatcher: print the selected version's `markk.exe`. |
@@ -264,13 +291,16 @@ Options:
 | `--std <dir>` | Location of the MKOD standard library. |
 | `-I, --lib <dir>` | Additional module search directory (repeatable). |
 | `--backend <mode>` | `auto` (default), `native` or `msvc`. |
-| `--strict` | Enable the ownership / borrowing checks MK3060-MK3062 (§12.1). Off by default; the flag also exists in `mkod.json` as `"strict": true` (1.0.5). |
+| `--strict` | Enable the ownership / borrowing checks MK3060-MK3066 (§12.1). Off by default; the flag also exists in `mkod.json` as `"strict": true` (1.0.5). |
 | `--link <mode>` | MSVC runtime linking: `static` (default) or `dll`. |
 | `--emit-cpp` | Keep the generated C++ next to the cache (`<name>.gen.cpp`). |
 | `--check` | With `fmt`: report whether the file is already formatted (exit 1 if not). |
 | `-f, --force` | Rebuild even when nothing changed. |
 | `-g, --debug` | Build with debug information (native: `.mkodmap` + panic call stack). |
+| `--memory-report` | `run`: print the native runtime's allocation counters (objects allocated / released / live / peak, peak working set) at program exit (MKOD 1.0.6, §5.6). The MSVC backend uses C++ value types and prints a note instead. |
 | `--diagnostics-format <text\|colon>` | `text` (default) prints the multi-line MarkK layout; `colon` prints one `file:line:col: error MK####: message` line per diagnostic (used by the VS Code problem matcher). `msvc` is accepted as an alias of `colon`. |
+| `--editors <list>` | `editors`: the editors to work on - `vscode`, `insiders`, `cursor`, `codium`, `all` (default: every editor that is installed) or `none`. |
+| `--vsix <file>` | `editors install`: the extension package to install (default: `mkod-<version>.vsix` next to `markk.exe`). |
 | `-v, --verbose` | Print the backend command lines. |
 | `--dump-tokens`, `--dump-ast` | Debug dumps. |
 | `-q, --quiet` | Suppress the success message. |
@@ -375,6 +405,115 @@ set) and launches `<root>\<version>\markk.exe` with the remaining arguments.
 commit it so every checkout and the VS Code extension select the same compiler.
 The VS Code extension (`mkod.mkod` 1.0.2) reads the same folders and files for
 its status bar and **MKOD: Select Version** command.
+
+
+## 3.2 Editors (MKOD 1.0.6)
+
+Three kinds of editor support are configured by the installer (§2) and by
+`markk editors` for a compiler that is already installed:
+
+* the **VS Code family** - Visual Studio Code (`vscode`), Visual Studio Code
+  Insiders (`insiders`), Cursor (`cursor`), VSCodium (`codium`) and Windsurf
+  (`windsurf`) - installs the VSIX package `mkod.mkod` with
+  `--install-extension` and removes it with `--uninstall-extension`;
+* the **drop-in editors** - JetBrains IDEs (`jetbrains`), Neovim (`neovim`),
+  Vim (`vim`), Sublime Text (`sublime`), Notepad++ (`notepadpp`), Kate
+  (`kate`), Zed (`zed`), Helix (`helix`) and Emacs (`emacs`) - receive drop-in
+  configuration files from `<payload>\extensions\<editor>\` that start
+  `markk lsp` (§3.1 `lsp`);
+* **Visual Studio** (`visualstudio`) is **VSIX-only**: its MKOD support is the
+  `MKOD.VisualStudio` package
+  (`extensions\visualstudio\mkod-visualstudio-<version>.vsix`, installed with
+  `VSIXInstaller.exe`), so no configuration file is written for it.
+  `markk editors install|remove` and the installer delete the obsolete
+  `mkod-lsp.json` descriptor an earlier 1.0.6 build wrote to
+  `%APPDATA%\Microsoft\VisualStudio\mkod-lsp\` (a foreign file saved as
+  `mkod-lsp.json.mkod-backup` is restored) and point at the package.
+
+```
+markk editors list                      # supported editors, where they are, MKOD support present?
+markk editors install                   # configure every editor that is installed
+markk editors install --editors vscode  # only Visual Studio Code
+markk editors install --editors neovim,zed
+markk editors install --vsix D:\mkod-1.0.6.vsix
+markk editors remove --editors cursor   # remove the MKOD support
+```
+
+- **Detection.** Each editor is looked for on its own, so an installed Insiders
+  is never mistaken for a stable Visual Studio Code. The VS Code family:
+  `%LOCALAPPDATA%\Programs\Microsoft VS Code\bin\code.cmd`,
+  `%ProgramFiles%\Microsoft VS Code\bin\code.cmd`, `%ProgramFiles(x86)%\...`;
+  for Insiders `...\Microsoft VS Code Insiders\bin\code-insiders.cmd`; for
+  Cursor `...\Programs\Cursor\resources\app\bin\cursor.cmd` (also `cursor\...`
+  and `%ProgramFiles%\Cursor\...`); for VSCodium `...\Programs\VSCodium\bin\codium.cmd`
+  and `%ProgramFiles%\VSCodium\bin\codium.cmd`; for Windsurf
+  `...\Programs\Windsurf\bin\windsurf.cmd`, `...\Windsurf\resources\app\bin\windsurf.cmd`
+  and `%ProgramFiles%\Windsurf\bin\windsurf.cmd`. A launcher that is not in
+  those folders is taken from `PATH` (`code.cmd`, `code-insiders.cmd`,
+  `cursor.cmd`, `codium.cmd`, `windsurf.cmd`); its version is read with
+  `<launcher> --version`.
+  The drop-in editors are detected through their per-user configuration folder
+  (or a launcher on `PATH`): JetBrains product folders under
+  `%APPDATA%\JetBrains` (`IntelliJIdea2025.1`, `PyCharm2025.1`, ...), Visual
+  Studio instance folders under `%APPDATA%\Microsoft\VisualStudio`
+  (`17.0_*`, VSIX-only), `%LOCALAPPDATA%\nvim`, `%USERPROFILE%\vimfiles` (or `_vimrc`),
+  `%APPDATA%\Sublime Text`, `%APPDATA%\Notepad++`, `%LOCALAPPDATA%\kate`,
+  `%APPDATA%\Zed`, `%APPDATA%\helix` and `%APPDATA%\.emacs.d` (or
+  `%USERPROFILE%\.emacs.d`). `ProgramFiles` is deliberately not consulted for
+  them: it cannot be redirected for a child process.
+- **The VSIX package.** `install` uses `--vsix <file>` when given, otherwise
+  `mkod-<version>.vsix` next to `markk.exe`:
+  `<exeDir>\extensions\vscode\mkod-<version>.vsix` (the installed layout),
+  `<exeDir>\..\extensions\vscode\...` or `<exeDir>\mkod-<version>.vsix`, and
+  finally any `.vsix` in those two folders. A missing package is MK6010.
+- **VS Code family install.** The unpacked `mkod.mkod-*` folders of every
+  profile (`%USERPROFILE%\.vscode\extensions`, `-insiders`, `.cursor`,
+  `.vscodium`, `.windsurf`, plus `VSCODE_EXTENSIONS`) are removed first, then
+  `<launcher> --install-extension <vsix> --force` runs; a launcher exit code
+  other than 0 is reported and makes the command exit 1.
+- **Drop-in editors.** The files come from `<exeDir>\extensions\<editor>\`
+  (the payload ships them next to `markk.exe`):
+
+  | editor | files written (relative to the configuration folder) |
+  | --- | --- |
+  | `jetbrains` | `<product>\lsp4ij\mkod.json` (`%APPDATA%\JetBrains\<product>`) |
+  | `neovim` | `lsp\mkod.lua`, `ftdetect\mkod.lua` (`%LOCALAPPDATA%\nvim`) |
+  | `vim` | `plugin\mkod_lsp.vim`, `ftdetect\mkod.vim` (`%USERPROFILE%\vimfiles`) |
+  | `sublime` | `Packages\User\mkod.sublime-syntax`, `Packages\User\LSP-mkod.sublime-settings` (`%APPDATA%\Sublime Text`) |
+  | `notepadpp` | `userDefineLangs\mkod.xml`, `plugins\Config\mkod-lsp.xml` (`%APPDATA%\Notepad++`) |
+  | `kate` | `lspclient\mkod.json`, `syntax\mkod.xml` (`%LOCALAPPDATA%\kate`) |
+  | `zed` | `settings.json` (`lsp.mkod` entry, `%APPDATA%\Zed`) |
+  | `helix` | `languages.toml` (`>>> MKOD` ... `<<< MKOD` block, `%APPDATA%\helix`) |
+  | `emacs` | `mkod-lsp.el`, `init.el` (`>>> MKOD` block, `%APPDATA%\.emacs.d`) |
+
+  Every file is installed in one of three ways: a **copy** (the file belongs to
+  MKOD), a **marked block** appended to a shared file, or a **JSON merge** of
+  the `lsp.mkod` key into `settings.json`. Before a foreign file is changed it
+  is saved as `<file>.mkod-backup` (the first backup is kept across repeated
+  installs); `remove` deletes only what MKOD wrote - files it created, the
+  marked block, the `lsp.mkod` key - restores a backed-up foreign file and
+  removes directories that became empty. Foreign settings in a shared file are
+  never touched. A compiler installed without the `extensions\<editor>` files
+  reports MK6012 (exit 2). `visualstudio` is not in this table: it is VSIX-only
+  (no drop-in file; only a stale `mkod-lsp.json` is deleted).
+- **`list`** prints one line per selected editor: id, label, version (VS Code
+  family), launcher path or configuration folder, and whether the MKOD support
+  is present (`--list-extensions` for the VS Code family, the drop-in files or
+  their block / `lsp.mkod` key for the others). Visual Studio prints its
+  configuration folder, `MKOD extension (VSIX package, no configuration files)`
+  and, when an earlier build left one, `obsolete mkod-lsp.json found`.
+- **Selection.** `--editors <list>` takes `vscode`, `insiders`, `cursor`,
+  `codium`, `windsurf`, `jetbrains`, `visualstudio`, `neovim`, `vim`,
+  `sublime`, `notepadpp`, `kate`, `zed`, `helix`, `emacs`, `all` (default) or
+  `none`. Without `--editors` the command works on every editor that is
+  installed and prints `no supported editor was found` on a machine without one
+  (exit 0); naming an editor that is not installed is MK6011 (exit 1). An
+  unknown name is MK6002 and an unknown action MK6004.
+- The installer takes the same names: `--editors <list>` and
+  `--components editors` (§2). It detects the editors, asks per editor (unless
+  `--yes` / `--extensions`), prints the files it wrote and backs up foreign
+  settings the same way; `--uninstall` / `--uninstall-all` removes only the
+  MKOD support again.
 
 
 ## 4. Source files and lexical rules
@@ -567,6 +706,40 @@ fn main() -> i32:
   identical signatures are MK3014, and an overloaded name cannot be used as a
   function value. Methods are keyed by `Type.method`.
 
+#### `ref T` parameters (MKOD 1.0.6)
+
+A `ref T` parameter is a mutable alias of the caller's binding: reading it
+yields the `T`, assigning to it (or to a field or an element of it) writes
+through to the caller, and a `ref` argument passes the same binding on.
+
+```mkod
+fn bump(n: ref i32) -> void:
+    n = n + 1
+
+fn append_bang(text: ref str) -> void:
+    text = text + "!"
+
+fn grow(xs: ref [i32]) -> void:
+    xs.push(xs.len() + 1)
+
+fn main() -> i32:
+    var x = 41
+    bump(x)                  // x == 42
+    var text = "hi"
+    append_bang(text)        // text == "hi!"
+    var xs: [i32]
+    grow(xs)                 // xs.len() == 1
+    return x
+```
+
+* The argument must be a place: a variable, a field or an array element. A
+  temporary, a literal or a computed value is MK3012 (`bump(41)`, `bump(x + 1)`).
+* A variable declared as `ref T` (`var r: ref i32 = x`) is not a binding: MK3017.
+* Passing the same variable to two `ref` parameters of one call is the strict
+  mode MK3062 (`--strict`), accepted without `--strict`.
+* The native backend passes the address of the caller's slot; the MSVC backend
+  emits `T&`. Both write through identically.
+
 #### 5.3.1 Generic functions (MKOD 1.0.5, stage 1)
 
 ```mkod
@@ -629,6 +802,83 @@ pub struct Config:
     pub fn create(name: str) -> Config:
         return Config{name = name, retries = 3}
 ```
+
+### 5.6 Memory and ownership (MKOD 1.0.6)
+
+A value of an owning type - `str`, `[T]`, a struct, a closure, `Option<T>`,
+`Result<T, E>`, `Box<T>`, `Rc<T>`, `Weak<T>`, an enum with data, an interface
+value and a range - lives in its own heap object. The native backend releases
+those objects automatically:
+
+- **Temporaries.** A statement that creates an object (a call, a concatenation,
+  an interpolated string, a struct literal, a closure, a conversion to `str`, a
+  `match` expression, `?`) runs between a runtime mark and a release. Objects
+  the statement did not hand to a binding, a struct field or an array element
+  are freed when the statement ends. A statement that creates nothing pays no
+  runtime call: a call to a function whose body allocates nothing (`echo(s)`,
+  `sized(s)`), a builtin that returns a plain number (`s.len()`, `s.to_i32()`)
+  and any arithmetic around them need no mark and no release.
+- **Bindings.** A local whose every use is a read is released when its block
+  ends and on every early exit (`return`, `break`, `continue`, `?`). Passing the
+  value to a function is a read: the callee copies what it stores, a struct
+  parameter is copied at entry and `return s` of a parameter stays borrowed
+  (§5.6 "Function results"). A binding that hands out a raw pointer (`&s`,
+  `s as ptr u8`, `s.data()`) is never released - that pointer may outlive the
+  block, so the object leaks instead of dangling. `return s` of a private
+  binding moves the object to the caller.
+- **Values you store** (a struct field, an array element, an assignment target)
+  are copied, so a stored value never aliases the binding it came from. Storing
+  over an old value releases the old one (a field, an array element, a local).
+- **Struct fields.** A struct block carries a *slot descriptor* in its header
+  (which of its fields are heap objects), so a `str`, array, struct, closure,
+  `Option`/`Result`, enum or interface field is released with the struct and
+  copied with it: `var b = a; b.name = "x"` leaves `a.name` untouched. The same
+  descriptor travels with an array of structs (`[Reading]`), so `pop`,
+  `remove_at`, `clear`, `resize` and the array itself release the fields of the
+  elements they drop.
+- **Closures.** A closure value is a `{code, environment}` block; the environment
+  block is reference counted and shared by every closure value that points at
+  it, so it is freed with the last closure that uses it (an array of closures
+  releases its environments when it is cleared or dropped). A capture is a
+  value: the environment holds a copy of what it captured, so a closure cannot
+  reach the container it is stored in (`xs.push(fn() -> i32: xs.len())` keeps a
+  snapshot of `xs`, not `xs` itself) and a reference cycle cannot be built.
+- **Function results.** A function that builds a new object hands it to the
+  caller, and the calling statement owns it (released at the end of the
+  statement unless it became a binding or an element). A function that can
+  return a borrowed object (a shared parameter, a global, a field or an element
+  - `fn echo(s: str) -> str: return s`) keeps its hands off the result, so the
+  owner of that object is unchanged. `let a = echo("literal")` therefore costs
+  one call and no allocation at all: the callee is inlined, the parameter is
+  read-only, and the binding holds the pinned literal.
+- **String literals** bound to a name that is never written (`let s = "x";
+  s.len()`) stay pinned: no copy and no release.
+
+Known limits (reported by `--strict` in MKOD 1.0.6 as MK3063-MK3065, §12.1): a
+binding whose address or raw byte pointer is taken, the result of an indirect
+(closure) call and a global keep their objects alive until the program ends. A
+`new` object is manual memory: `delete` releases it together with the fields its
+descriptor names, and a field written through the pointer releases the value it
+replaces.
+
+`markk run prog.mkod --memory-report` sets `MKOD_MEMORY_REPORT=1` for the
+program; the runtime prints the counters at exit:
+
+```
+MKOD memory report:
+  allocations: 160007 objects, 5820329 bytes
+  releases:    160006 objects, 5820282 bytes
+  unfreed:     1 objects, 47 bytes
+  peak live:   5 objects, 235 bytes
+  peak temps:  4
+  peak working set: 4960256 bytes
+```
+
+String literals are pinned static objects: they are never released and are not
+counted. `tests/integration/memory_report.ps1` asserts the flat numbers, and
+`tests/std/memory_test.mkod` checks the values a program still uses after its
+objects were released (strings, arrays, structs with owning fields, closures,
+`Option`/`Result`).
 
 ## 6. Type system
 
@@ -1579,6 +1829,71 @@ print(len(xs))
 print(len("hello"))
 ```
 
+### 11.4 `move(x)` and `include_text("path")` (MKOD 1.0.6)
+
+`move(binding)` / `move(value.field)` hands the object over: the destination
+owns it and the source is left empty, so the release at the end of the scope
+never releases the same object twice. Only a binding or a struct field can be
+moved (MK3011 otherwise). Under `--strict` a second `move` of the same binding
+and any read of a moved binding are MK3066.
+
+```mkod
+let first = "abc" + "def"
+let second = move(first)      // `second` owns the string, `first` is empty
+return move(second)           // hand it to the caller
+```
+
+`include_text("path")` reads a text file while the module is compiled and
+returns it as a pinned `str` literal. The path is relative to the file that
+contains the call (an absolute path is used as it is); it must be a string
+literal (MK2042) and the file must be readable (MK2043).
+
+```mkod
+let page = include_text("page.html")
+```
+
+### 11.5 `Box<T>`, `Rc<T>` and `Weak<T>` (MKOD 1.0.6, stage 3)
+
+Three built-in generic types own a value on the heap.
+
+| Type | Constructor | Methods |
+| --- | --- | --- |
+| `Box<T>` | `Box(v)` | `get() -> T`, `set(v)` |
+| `Rc<T>` | `Rc(v)` | `get() -> T`, `set(v)`, `clone() -> Rc<T>`, `downgrade() -> Weak<T>`, `strong_count() -> i32`, `weak_count() -> i32` |
+| `Weak<T>` | `rc.downgrade()` | `upgrade() -> Option<Rc<T>>`, `strong_count() -> i32`, `weak_count() -> i32` |
+
+* **`Box<T>`** is one value the binding owns. A copy of a `Box` owns its own
+  slot: `set` on the copy leaves the original alone. `Box(v)` of an owning value
+  (`str`, struct, array) releases the old value on `set` and on release.
+* **`Rc<T>`** shares one control block between every handle: `clone()` adds a
+  strong handle, a copy of a binding is another handle (the same control block),
+  `downgrade()` adds a weak handle, and the value is released when the last
+  strong handle goes away. `set(v)` writes through to every handle.
+* **`Weak<T>`** never keeps the value alive: `upgrade()` returns
+  `Some(Rc<T>)` while a strong handle exists and `None` after the last one is
+  gone; the control block itself is kept while weak handles exist, so a weak
+  handle may be copied and outlive the strong ones. `strong_count()` /
+  `weak_count()` report the two counters (a live `upgrade()` result counts as a
+  strong handle).
+* A binding, a struct field and an array element each own the handle they hold:
+  `push`, `insert`, `resize` and an array literal keep the counters right.
+
+```mkod
+let shared = Rc(5)
+let second = shared.clone()          // strong_count == 2
+let weak = shared.downgrade()        // weak_count == 1
+second.set(9)
+print_line("{shared.get()}")         // 9 - one control block
+let back = weak.upgrade()            // Some(Rc) while a strong handle exists
+print_line("{back.is_some()}")       // true
+```
+
+Both backends agree. Known limit: the strong count a single statement prints
+while it holds an `upgrade()` (or `clone()`) temporary differs - the native
+backend releases the temporary at the end of the statement, the MSVC backend at
+the end of the sub-expression - so compare counters in separate statements
+rather than inside one expression.
+
 ## 12. Runtime semantics and safety
 
 * **Bounds checks.** Every `a[i]` goes through `mkod::checkIndex`; an index that
@@ -1621,12 +1936,23 @@ print(len("hello"))
 * **Determinism.** There is no garbage collector. Heap values created with
   `new` are released with `delete`; library handles are released with their
   `close`/`free` method.
+* **Evaluation order (MKOD 1.0.6).** Both backends evaluate left to right: the
+  parts of an interpolation, the operands of an operator, the arguments of a
+  call - of a function, a method (the receiver first), a constructor, an enum
+  payload, a closure and a builtin - and the bounds of `for i in lo..hi` (the
+  lower bound first). `&&` and `||` short-circuit, so the right operand runs
+  only when the left one did not decide the result. The MSVC backend binds every
+  operand that is not a constant to a named reference in source order whenever
+  one of them can call, panic or mutate something, because C++ leaves the order
+  of function arguments and of the operands of `operator+` unspecified.
 
-### 12.1 Strict ownership mode (`markk --strict`, MKOD 1.0.5, stage 6)
+
+### 12.1 Strict ownership mode (`markk --strict`, MKOD 1.0.5, stage 6; extended in 1.0.6)
 
 By default MKOD reports nothing about pointer lifetimes: value semantics and
 bounds checks keep a program safe. `markk --strict` (on `check`, `build` and
-`run`) adds three diagnostics for programs that name raw memory. The checks
+`run`) adds six diagnostics: three for programs that name raw memory (1.0.5) and
+three for the objects the automatic release of 1.0.6 cannot free. The checks
 never change what a program means - they only reject patterns that are mistakes
 in every language that lets a program name memory - and without the flag nothing
 is reported.
@@ -1642,6 +1968,10 @@ project `mkod.json` has `"strict": true` gets the diagnostics as well.
 | MK3060 | The address of a local escapes the function: `return &x`, storing `&x` into a global, a field/element reached through a pointer or a `new` object, or capturing `&x` in a closure (the closure environment outlives the frame). |
 | MK3061 | Use after `delete`: reading a deleted name, deleting it twice, or a compound assignment (`x += 1`). Assigning to the name clears the mark. |
 | MK3062 | One call borrowing the same variable twice: `merge(x, x)` when two parameters of the callee are `ref T` (`baseName` ignores `&`, indexing and member access). |
+| MK3063 | A binding that owns a heap object (§5.6) hands out its address (`&s`) or a raw byte pointer (`raw(s)` where the parameter is `ptr u8`/`ptr char`, `xs as ptr T`), so the native backend never releases it. |
+| MK3064 | The result of an indirect (closure) call is an owning value: the calling statement cannot own it, so a fresh object the closure built is never released. |
+| MK3065 | A global of an owning type (or a store of an owning value into one) keeps its object until the process ends; a global initialised with a string literal holds the pinned literal and is not reported. |
+| MK3066 | Use of a binding after `move(x)` (a second `move` of the same binding, or any read of it): the binding is empty, so the program hands over an object that is no longer there. Assigning a new value to the binding clears the mark. |
 
 ```mkod
 fn bad() -> ptr i32:
@@ -1652,6 +1982,18 @@ fn use_after_delete() -> i32:
     let n = new Node{v = 1}
     delete n
     return n.v                 // MK3061 under --strict
+
+fn leak() -> i32:
+    let s = "a" + "b"
+    let p: ptr str = &s        // MK3063 under --strict
+    if p == null:
+        return 0
+    return 1
+
+fn closure_result() -> i32:
+    let f = fn() -> str: "x" + "y"
+    let s = f()                // MK3064 under --strict
+    return s.len()
 ```
 
 * A branch (`if` / `match`) only counts as deleting a name when every path did;
@@ -1660,26 +2002,33 @@ fn use_after_delete() -> i32:
 * `defer delete n` runs when the frame ends, so it does not hide the uses of `n`
   in the body: `defer delete n` followed by `return n.v` is clean under
   `--strict`.
+* MKOD 1.0.6 stage 2 adds the three shapes that keep a heap object alive for the
+  rest of the run (the ownership model is §5.6): `MK3063` a binding that hands
+  out its address or a raw byte pointer, `MK3064` the result of an indirect
+  (closure) call, `MK3065` a global of an owning type. They are reported for the
+  modules the program is made of; the standard library (`std.*`) is exempt,
+  because it talks to the Windows API through raw pointers on purpose.
 * Not covered: lifetimes and non-lexical scopes (an address stored in a local
   struct field is not tracked), move semantics and use-after-move.
 
 ## 13. Idioms and pitfalls
 
-### 13.1 Things that do not exist in MKOD 1.0.5
+### 13.1 Things that do not exist in MKOD 1.0.6
 
 | Missing feature | What to do instead |
 | --- | --- |
 | Generic user types (`struct Pair<T>`) | Generic *functions* exist (§5.3.1); use concrete types for structs and enums. |
 | Interface bounds (`<T: Shape>`), interfaces on enums | `interface` + `impl Interface for Type` exist (§8.7); bounds do not. |
 | Inheritance / subtyping | Compose structs; use `ptr` handles for OS objects. |
-| Method/function overloading | One function per name per module. |
+| Operator overloading | Only the built-in operators exist; write a named function (`add(a, b)`). |
+| Method overloading | One method per name per struct; functions may be overloaded (§5.3). A duplicated method name passes `markk check` but fails to build. |
 | Constructors / destructors | Static factory `Type.create(...)` + `Type{...}` + `delete`. |
 | Payload *value* patterns (`case Circle(2.0):`) | Bind the value and compare it in the arm body (`case Circle(r): if r == 2.0 ...`); only a name or `_` is allowed in a payload pattern (MK2041). |
 | `==` / `is` / `as` on an enum with payloads | `match` on the variant (MK3049). |
 | Generic payloads (`enum Tree<T>`) | Use a concrete payload type. |
 | `Option` / `Result` patterns (`case Some(x):`) | `is_some()` / `is_none()` / `unwrap()` / `unwrap_or()` and `?` (§9.6.2). |
 | Empty array literal `[]` | `var xs: [T]` (MK3030). |
-| Ownership / lifetime errors reported by default | `markk --strict` enables MK3060-MK3062 (§12.1); without it MKOD reports nothing about pointer lifetimes. |
+| Ownership / lifetime errors reported by default | `markk --strict` enables MK3060-MK3066 (§12.1); without it MKOD reports nothing about pointer lifetimes. |
 | Exclusive ranges `..=` | Use inclusive `..` (MK2037). |
 | Shadowing in one block | Rename the binding (MK3014). |
 | Multi-line infix expressions | Keep on one line, or wrap in `(...)`. |
@@ -1702,8 +2051,9 @@ fn use_after_delete() -> i32:
 * **`%` on floats.** Rejected (MK3017); use integer operands or a math helper.
 * **Semicolons.** `let x = 1;` at statement level is a parse error; remove it.
   Semicolons are only valid in `for var i = 0; i < n; i += 1:`.
-* **Literal braces in interpolated HTML/JSON.** Avoid `{`/`}` inside strings
-  that interpolate; concatenate, as `examples\web_dashboard.mkod` does.
+* **Literal braces in interpolated HTML/JSON.** `{` / `}` start an
+  interpolation; write `{{` / `}}` for literal braces (`"{{ \"a\": {v} }}"`),
+  or concatenate, as `examples\web_dashboard.mkod` does.
 * **`break` inside `match`.** Invalid (not a loop). Use `return` or a flag.
 * **`new T(...)`.** Unsupported (MK3031). Use `new T{field = value}`.
 * **Forgetting to `free`/`close`.** `Json`, `Db`, `Canvas`, `HttpRequest`,
@@ -1751,7 +2101,7 @@ fn first_negative(values: [i32]) -> i32:
 
 ## 14. Standard library
 
-The shipped standard library contains 45 modules under `std\`. Each is imported
+The shipped standard library contains 46 modules under `std\`. Each is imported
 with `import std.<name>` (optionally `as <alias>`). All signatures below are
 public (`pub`) and are the complete module API.
 
@@ -1778,6 +2128,7 @@ public (`pub`) and are the complete module API.
 | `std.media` | WAV playback and system sounds |
 | `std.net` | TCP/UDP sockets, DNS |
 | `std.browser` | WebView2/Edge discovery, chromeless Edge windows |
+| `std.webview` | web UI in a WebView2 window of its own: any site, page scripts, F12, profile folder, events (1.0.6) |
 | `std.http` | HTTP/1.1 server, WinHTTP client, URL/query helpers |
 | `std.gui` | Win32 GUI: windows, controls, menus, dialogs |
 | `std.graphics` | software ARGB canvas, images, GPU backends |
@@ -3534,6 +3885,141 @@ if inp.is_open():
     inp.close()
 ```
 
+### 14.46 `std.webview` (MKOD 1.0.6)
+
+A web UI inside a window of the program's own. A `WebView` is a Win32 window
+(title, size, icon) that hosts a WebView2 controller - the Edge engine embedded
+in the process - so the page is rendered by the WebView2 runtime that ships with
+Windows 10/11 and Edge. There is no browser chrome, no `msedge.exe` started by
+`std.webview` and no page server: the program talks to the page through the
+engine's own message channel.
+
+```mkod
+import std.webview
+
+let view = webview.WebView.open("https://example.com/", 1200, 800)   // any site
+if !view.valid():
+    io.print_line("no webview: " + view.last_error())
+    return 1
+while view.running():
+    let event = view.next_event(200)          // pumping the window messages
+    if event.kind == "title":
+        io.print_line("title=" + event.text)
+view.close()
+```
+
+A page of the program's own is built with `from_html` (or `hidden_html` for a
+window that is not shown):
+
+```mkod
+let view = webview.WebView.from_html(webview.default_page("My app"), 900, 640)
+while view.running():
+    let text = view.poll(30)                  // the next message of the page
+    if text == "quit":
+        break
+    if text.len() > 0:
+        view.send("echo:" + text)
+view.close()
+```
+
+The page side uses the `mkod` object of the bridge script, which `open*` and
+`from_html*` add as the first initialization script:
+
+```html
+<script>
+  mkod.onMessage(function (text) { document.getElementById("out").textContent = text; });
+  mkod.send("page-ready");
+</script>
+```
+
+```mkod
+pub struct Event:
+    kind: str          // navigating / navigated / title / message / newwindow /
+    text: str          // script / failed / processfailed / closed
+
+pub struct WebView:
+    handle: ptr
+
+    pub fn open(url: str, width: i32, height: i32) -> WebView        // any http/https/file URL
+    pub fn open_with(url: str, title: str, profile: str, script: str, icon: str,
+                     width: i32, height: i32) -> WebView
+    pub fn from_html(html: str, width: i32, height: i32) -> WebView  // NavigateToString
+    pub fn hidden(url: str, width: i32, height: i32) -> WebView      // window not shown
+    pub fn hidden_html(html: str, width: i32, height: i32) -> WebView
+    pub fn valid(self) -> bool
+    pub fn running(self) -> bool
+    pub fn url(self) -> str
+    pub fn title(self) -> str                  // the window title
+    pub fn document_title(self) -> str         // document.title of the page
+    pub fn profile_dir(self) -> str            // the user data folder
+    pub fn last_error(self) -> str
+    pub fn navigate(self, url: str) -> bool
+    pub fn show_html(self, html: str) -> bool
+    pub fn add_script(self, script: str) -> bool    // runs in every document
+    pub fn eval(self, script: str) -> bool          // result arrives as a "script" event
+    pub fn send(self, text: str) -> bool            // to the page
+    pub fn reload(self) -> bool
+    pub fn open_devtools(self) -> bool              // the F12 window
+    pub fn set_devtools(self, enabled: bool) -> bool
+    pub fn set_title(self, title: str) -> bool
+    pub fn set_icon(self, path: str) -> bool        // an .ico file
+    pub fn set_bounds(self, x: i32, y: i32, width: i32, height: i32) -> bool
+    pub fn pump(self, timeout_ms: i32) -> i32       // pump messages, events queued
+    pub fn next_event(self, timeout_ms: i32) -> Event
+    pub fn poll(self, timeout_ms: i32) -> str       // the next message of the page
+    pub fn wait(self, milliseconds: i32) -> bool    // true when the window closed
+    pub fn close(self) -> void
+
+pub fn available() -> bool            // the WebView2 runtime is installed
+pub fn runtime_version() -> str       // "" when it is absent
+pub fn bridge_script() -> str         // the `mkod` object of the page
+pub fn default_page(title: str) -> str
+```
+
+* **Own window and icon.** The window is created by the program (class
+  `MKODWebView2Host`, `WS_OVERLAPPEDWINDOW`, centred): `set_title` renames it,
+  `set_icon` sets an `.ico` file, and without one the window shows the program's
+  own icon resource (`markk build --icon`), else the system application icon.
+* **Any site.** `open("https://...")` navigates to any `https://`, `http://` or
+  `file://` address; `navigate` changes the address later. A page that asks for
+  a new window (`target="_blank"`, `window.open`) does not open a second window:
+  the program gets a `newwindow` event with the URL and decides.
+* **Script on load.** `add_script(js)` (and the `script` argument of
+  `open_with`) registers a script that runs in every document *before* the
+  page's own scripts (`AddScriptToExecuteOnDocumentCreated`); `eval(js)` runs a
+  script in the current document and reports the JSON result as a `script`
+  event.
+* **F12.** The DevTools window opens on F12 and F5 reloads the page; F12 is
+  handled by the host window and by the engine, `set_devtools(false)` turns both
+  off and `open_devtools()` opens the window from code.
+* **Profile folder.** The user data folder is
+  `%LOCALAPPDATA%\MKOD\WebView2\<program name>` unless `open_with` names one;
+  `profile_dir()` reports it. Windows of one program share the environment of
+  their profile folder, so several windows of one program work.
+* **Events.** `navigating` (URL), `navigated` (URL), `title` (document title),
+  `message` (text the page sent), `newwindow` (URL), `script` (JSON result),
+  `failed` (navigation error), `processfailed` (engine process kind) and
+  `closed` (the window was destroyed). `poll` takes the next `message` and
+  leaves the other events in the queue for `next_event`.
+* **Messages.** `send(text)` posts a string to the page
+  (`chrome.webview.postMessage`); the bridge script hands it to the
+  `mkod.onMessage` handlers. `mkod.send(text)` in the page arrives as a
+  `message` event.
+* **No runtime.** `available()` is false when the WebView2 runtime is not
+  installed; `open*` then returns an invalid `WebView` and `last_error()`
+  explains it. `tests/std/webview_test.mkod` (`mkod_both_webview`) and
+  `tests/system/webview_window_test.mkod` (`mkod_e2e_webview_window`) skip
+  themselves on such a machine; `examples/webview_app.mkod` is a complete
+  program: a page with a counter, two buttons and the program answering every
+  click.
+* The WebView2 SDK (the header and the static loader) is vendored in
+  `runtime/third_party/webview2` and linked into the runtime, so a program that
+  uses `std.webview` needs no `WebView2Loader.dll` next to it.
+* All calls of one `WebView` belong to the thread that created it (the program's
+  main thread); `poll`, `next_event`, `pump` and `wait` pump the window messages
+  that deliver the engine callbacks.
+
+
 ## 15. Diagnostics
 
 Every diagnostic has a stable code. The ranges:
@@ -3609,6 +4095,9 @@ Frequent codes:
 | MK3060 | `--strict`: the address of a local escapes the function (see 12.1) |
 | MK3061 | `--strict`: use of a name after `delete` (including a second `delete`) |
 | MK3062 | `--strict`: one call borrows the same variable twice (`f(x, x)` with two `ref` parameters) |
+| MK3063 | `--strict`: a binding that owns an object hands out its address or a raw byte pointer, so it is never released (see 12.1) |
+| MK3064 | `--strict`: the result of an indirect (closure) call is an owning value nobody owns (see 12.1) |
+| MK3065 | `--strict`: a global of an owning type lives until the process ends (see 12.1) |
 | MK4002 / MK4003 | module not found / cyclic import |
 | MK4005 / MK4008 | missing `main` / invalid `main` signature |
 | MK4006 | declaration is private to its module |
@@ -3617,6 +4106,8 @@ Frequent codes:
 | MK6005 / MK6006 | MSVC toolchain not found / backend failure |
 | MK6007 | native backend unsupported construct (e.g. legacy extern C include/link), or no backend available in `auto` |
 | MK6009 | MKOD runtime library (`mkod_rtlib.lib`, `mkod_rt.lib`, `mkod_rt.dll`) not found |
+| MK6010 / MK6011 | `editors install`: the extension package (`mkod-<version>.vsix`) was not found / none of the editors named with `--editors` is installed |
+| MK6012 | `editors install`: the integration files of a drop-in editor (`extensions\<editor>\`) were not found next to `markk.exe` |
 | MK7001 | control may reach the end of a non-void function (warning) |
 
 Rendered form:

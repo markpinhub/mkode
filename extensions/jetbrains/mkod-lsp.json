@@ -1,0 +1,7 @@
+{
+  "name": "MKOD",
+  "command": ["markk", "lsp"],
+  "mappings": [
+    { "filePattern": "*.mkod", "languageId": "mkod" }
+  ]
+}

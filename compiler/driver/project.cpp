@@ -283,7 +283,7 @@ bool loadProjectConfig(const std::string& path, ProjectConfig& out, std::string&
         }
         if (key == "strict") {
             // MKOD 1.0.5 stage 6: `"strict": true` turns on the ownership /
-            // borrow checks (MK3060-MK3062) for every build of the project.
+            // borrow checks (MK3060-MK3065) for every build of the project.
             if (value.kind != JsonValue::Kind::Bool) {
                 error = path + ": 'strict' must be true or false.";
                 return false;

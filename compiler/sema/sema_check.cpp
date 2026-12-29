@@ -144,6 +144,9 @@ bool Analyzer::conversion(const TypePtr& from, const TypePtr& to, ConvKind& conv
     }
     // implicit dereference of a `ref T`
     if (from->kind == TypeKind::Reference && sameType(from->elem, to)) return true;
+    // MKOD 1.0.6: a variable of type `T` may be passed to a `ref T` parameter
+    // (a mutable borrow). The call site additionally requires an lvalue.
+    if (to->kind == TypeKind::Reference && to->elem && sameType(from, to->elem)) return true;
     // MKOD 1.0.5 stage 2: a struct converts to an interface it implements
     // (the backends box the value into {data, tag}).
     if (to->kind == TypeKind::Interface) {
@@ -633,6 +636,15 @@ void Analyzer::checkLet(const std::shared_ptr<LetStmt>& l) {
     TypePtr declared = l->type ? resolveType(l->type, currentModule_) : nullptr;
     TypePtr inferred;
     if (l->init) inferred = checkExpr(l->init);
+    // MKOD 1.0.6: `ref T` is a parameter type (a borrow of a caller's variable);
+    // a binding cannot own a reference.
+    if (declared && declared->kind == TypeKind::Reference) {
+        error(l->loc, "MK3017",
+              "'" + typeToString(declared) + "' cannot be the type of a variable.",
+              "A 'ref T' parameter borrows a variable; a binding stores the value itself: "
+              "'var " + l->name + ": " + typeToString(declared->elem) + "'.");
+        declared = declared->elem;
+    }
 
     TypePtr type = declared;
     if (declared) {

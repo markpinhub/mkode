@@ -21,15 +21,17 @@ function Assert-True {
 $base = Join-Path $env:TEMP ("mkod extension cleanup test " + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 $root = Join-Path $base 'mkod-root'
 $localAppData = Join-Path $base 'localappdata'
+$appData = Join-Path $base 'appdata'
 $codeBin = Join-Path $localAppData 'Programs\Microsoft VS Code\bin'
 $extensions = Join-Path $base 'extensions'
 $log = Join-Path $base 'code.log'
 $savedLocalAppData = $env:LOCALAPPDATA
+$savedAppData = $env:APPDATA
 $savedUserProfile = $env:USERPROFILE
 $savedExtensions = $env:VSCODE_EXTENSIONS
 
 try {
-    New-Item -ItemType Directory -Force -Path $root, $codeBin, $extensions | Out-Null
+    New-Item -ItemType Directory -Force -Path $root, $codeBin, $extensions, $appData | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $extensions 'mkod.mkod-1.0.1') | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $extensions 'mkod.mkod-1.0.2') | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $extensions 'other.extension-1.0.0') | Out-Null
@@ -46,6 +48,9 @@ exit /b 0
     Set-Content -LiteralPath (Join-Path $codeBin 'code.cmd') -Value $fakeCode -Encoding ASCII
 
     $env:LOCALAPPDATA = $localAppData
+    # MKOD 1.0.6: APPDATA and USERPROFILE point at the fake tree too, so the
+    # installer's editor step never touches a drop-in editor of the real user.
+    $env:APPDATA = $appData
     $env:USERPROFILE = (Join-Path $base 'profile')
     $env:VSCODE_EXTENSIONS = $extensions
 
@@ -61,6 +66,7 @@ exit /b 0
     Assert-True 'setup reports the extension installation' ($output -match 'installed the MKOD extension for Visual Studio Code')
 } finally {
     if ($null -eq $savedLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $savedLocalAppData }
+    if ($null -eq $savedAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $savedAppData }
     if ($null -eq $savedUserProfile) { Remove-Item Env:USERPROFILE -ErrorAction SilentlyContinue } else { $env:USERPROFILE = $savedUserProfile }
     if ($null -eq $savedExtensions) { Remove-Item Env:VSCODE_EXTENSIONS -ErrorAction SilentlyContinue } else { $env:VSCODE_EXTENSIONS = $savedExtensions }
     Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,0 +1,9 @@
+{
+  "servers": [
+    {
+      "name": "MKOD",
+      "command": ["markk", "lsp"],
+      "highlightingModeRegex": "^MKOD$"
+    }
+  ]
+}

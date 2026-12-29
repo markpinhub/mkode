@@ -332,7 +332,7 @@ bool parseDocumentBuffer(const Document& doc, Diagnostics& diags, Module& out) {
     return !diags.hasErrors();
 }
 
-// MKOD 1.0.5 stage 6: the ownership / borrow checks (MK3060-MK3062) are opt-in
+// MKOD 1.0.5 stage 6: the ownership / borrow checks (MK3060-MK3065) are opt-in
 // on the command line (`markk --strict`) and in mkod.json (`"strict": true`).
 // The language server reports them when the client asks for them
 // (`initializationOptions.strict` or `settings.markk.strict`) or when the
@@ -501,6 +501,8 @@ std::string completionItemsJson() {
         {"u64", 7, "type"}, {"usize", 7, "type"}, {"bool", 7, "type"}, {"char", 7, "type"},
         {"str", 7, "type"}, {"f32", 7, "type"}, {"f64", 7, "type"}, {"byte", 7, "type"},
         {"ptr", 7, "type"}, {"ref", 7, "type"}, {"len", 2, "built-in"},
+        // MKOD 1.0.6: compile-time file inclusion and moves.
+        {"include_text", 2, "built-in"}, {"move", 2, "built-in"},
         // MKOD 1.0.5 stage 4: defer, Option<T> and Result<T, E>.
         {"defer", 14, "keyword"}, {"Option", 7, "type"}, {"Result", 7, "type"},
         {"Some", 2, "built-in"}, {"None", 2, "built-in"},
@@ -1096,7 +1098,7 @@ int runLanguageServer(const std::string& stdDir, bool verbose) {
         if (method == "initialized") continue;
         if (method == "workspace/didChangeConfiguration") {
             // MKOD 1.0.5 stage 6: `settings.markk.strict` switches the
-            // ownership checks (MK3060-MK3062) for every open buffer.
+            // ownership checks (MK3060-MK3065) for every open buffer.
             bool strictValue = false;
             if (readStrictSetting(params.find("settings"), strictValue)) {
                 gStrictRequested = strictValue;

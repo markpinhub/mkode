@@ -25,8 +25,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $DistDir) { $DistDir = Join-Path $root 'dist\mkod-1.0.5' }
-if (-not $OutFile) { $OutFile = Join-Path $root 'dist\MKOD-1.0.5-Setup.exe' }
+
+# The installer version follows installer\main.cpp (`kVersion`), so a version
+# bump is one edit there and the default paths, the resource strings and the
+# VSIX name follow.
+$installerMain = Join-Path $PSScriptRoot 'main.cpp'
+$versionMatch = [regex]::Match((Get-Content -LiteralPath $installerMain -Raw),
+    'kVersion\[\] = L"([0-9]+\.[0-9]+\.[0-9]+)"')
+if (-not $versionMatch.Success) { throw "cannot read kVersion from $installerMain" }
+$version = $versionMatch.Groups[1].Value
+$versionNumbers = ($version -split '\.') -join ','
+if (-not $DistDir) { $DistDir = Join-Path $root "dist\mkod-$version" }
+if (-not $OutFile) { $OutFile = Join-Path $root "dist\MKOD-$version-Setup.exe" }
 $OutFile = [System.IO.Path]::GetFullPath($OutFile)
 
 $DistDir = (Resolve-Path -LiteralPath $DistDir).Path
@@ -45,8 +55,9 @@ New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
 Copy-Item -LiteralPath $shimSource -Destination (Join-Path $shimDir 'mkod.exe') -Force
 Copy-Item -LiteralPath $shimSource -Destination (Join-Path $shimDir 'markk.exe') -Force
 
-# Build the language-extension VSIX package straight into the payload so the
-# installer always embeds a fresh copy for Visual Studio Code.
+# Build the language-extension packages straight into the payload so the
+# installer always embeds fresh copies: the VS Code VSIX and the Visual Studio
+# extension next to the drop-in descriptors.
 $extensionsScript = Join-Path $root 'extensions\build_extensions.ps1'
 if (-not (Test-Path -LiteralPath $extensionsScript)) {
     throw "extensions build script not found: $extensionsScript"
@@ -77,6 +88,7 @@ $required = @(
     'mkod_rt.dll',
     'runtime\lib\mkod_rtlib.lib',
     'runtime\lib\mkod_rt.lib',
+    'runtime\lib\WebView2LoaderStatic.lib',
     'runtime\include\mkod\runtime.hpp',
     'std\core.mkod',
     'std\sb.mkod',
@@ -99,7 +111,25 @@ $required = @(
     'std\clipboard.mkod',
     'std\registry.mkod',
     'std\websocket.mkod',
-    'extensions\vscode\mkod-1.0.5.vsix'
+    'std\webview.mkod',
+    "extensions\vscode\mkod-$version.vsix",
+    'extensions\windsurf\README.md',
+    'extensions\jetbrains\mkod-lsp.json',
+    "extensions\visualstudio\mkod-visualstudio-$version.vsix",
+    'extensions\neovim\lsp\mkod.lua',
+    'extensions\neovim\ftdetect\mkod.lua',
+    'extensions\vim\plugin\mkod_lsp.vim',
+    'extensions\vim\ftdetect\mkod.vim',
+    'extensions\sublime\mkod.sublime-syntax',
+    'extensions\sublime\LSP-mkod.sublime-settings',
+    'extensions\notepadpp\userDefineLangs\mkod.xml',
+    'extensions\notepadpp\mkod-lsp.xml',
+    'extensions\kate\lspclient\mkod.json',
+    'extensions\kate\syntax\mkod.xml',
+    'extensions\zed\settings.json',
+    'extensions\helix\languages.toml',
+    'extensions\emacs\mkod-lsp.el',
+    'extensions\emacs\init.el'
 )
 foreach ($item in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $DistDir $item))) {
@@ -277,6 +307,13 @@ BEGIN
     END
 END
 '@
+# The resource strings follow `$version` (the here-string above is literal, so
+# the version is substituted here).
+$rcText = $rcText.Replace('FILEVERSION 1,0,1,0', "FILEVERSION $versionNumbers")
+$rcText = $rcText.Replace('PRODUCTVERSION 1,0,1,0', "PRODUCTVERSION $versionNumbers")
+$rcText = $rcText.Replace('MKOD 1.0.5', "MKOD $version")
+$rcText = $rcText.Replace('"1.0.5.0"', "`"$version.0`"")
+$rcText = $rcText.Replace('MKOD-1.0.5-Setup', "MKOD-$version-Setup")
 Set-Content -LiteralPath $rcPath -Value $rcText -Encoding ASCII
 
 # ---------------------------------------------------------------------------

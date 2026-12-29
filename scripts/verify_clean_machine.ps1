@@ -1,12 +1,13 @@
 # verify_clean_machine.ps1 - end-to-end verification for a clean Windows machine
-# or Windows Sandbox. Installs MKOD-1.0.5-Setup.exe unattended, checks doctor,
+# or Windows Sandbox. Installs MKOD-<version>-Setup.exe unattended, checks doctor,
 # builds and runs hello, builds the examples, checks DLL dependencies and
 # uninstalls. Run from an elevated or normal user shell on a disposable machine.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Setup,
     [string]$Repository,
-    [string]$Root
+    [string]$Root,
+    [string]$Version
 )
 
 Set-StrictMode -Version Latest
@@ -14,6 +15,14 @@ $ErrorActionPreference = 'Stop'
 
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
 $repoRoot = Split-Path -Parent $PSScriptRoot
+# The version folder of the installation follows installer\main.cpp (`kVersion`).
+if (-not $Version) {
+    $versionMatch = [regex]::Match(
+        (Get-Content -LiteralPath (Join-Path $repoRoot 'installer\main.cpp') -Raw),
+        'kVersion\[\] = L"([0-9]+\.[0-9]+\.[0-9]+)"')
+    if (-not $versionMatch.Success) { throw 'cannot read kVersion from installer\main.cpp' }
+    $Version = $versionMatch.Groups[1].Value
+}
 if (-not $Repository) { $Repository = $repoRoot }
 if (-not $Root) {
     $Root = Join-Path $env:LOCALAPPDATA ('mkod-clean-' + [Guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -27,12 +36,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "setup failed with exit code $LASTEXITCODE" }
     $env:MKOD_HOME = $Root
     $mkod = Join-Path $Root 'bin\mkod.exe'
-    $markk = Join-Path $Root '1.0.5\markk.exe'
+    $markk = Join-Path $Root ($Version + '\markk.exe')
     if (-not (Test-Path -LiteralPath $mkod)) { throw "dispatcher missing: $mkod" }
     if (-not (Test-Path -LiteralPath $markk)) { throw "compiler missing: $markk" }
 
     $doctor = & $mkod doctor 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -or $doctor -notmatch 'MarkK 1\.0\.5') {
+    if ($LASTEXITCODE -ne 0 -or $doctor -notmatch ('MarkK ' + [regex]::Escape($Version))) {
         throw "mkod doctor failed:`n$doctor"
     }
 
@@ -50,13 +59,13 @@ try {
 
     $depScript = Join-Path $Repository 'scripts\check_dependencies.ps1'
     & powershell -NoProfile -ExecutionPolicy Bypass -File $depScript `
-        -Markk $markk -Shim $mkod -RuntimeDll (Join-Path $Root '1.0.5\mkod_rt.dll') `
+        -Markk $markk -Shim $mkod -RuntimeDll (Join-Path $Root ($Version + '\mkod_rt.dll')) `
         -Source $hello -WorkDir (Join-Path $work 'deps')
     if ($LASTEXITCODE -ne 0) { throw 'dependency check failed' }
 
     & $Setup --root $Root --uninstall-all --yes --no-extensions
     if ($LASTEXITCODE -ne 0) { throw "uninstall failed with exit code $LASTEXITCODE" }
-    if (Test-Path -LiteralPath (Join-Path $Root '1.0.5')) { throw 'version folder remained after uninstall' }
+    if (Test-Path -LiteralPath (Join-Path $Root $Version)) { throw 'version folder remained after uninstall' }
     Write-Host 'clean-machine verification OK'
 } finally {
     if ($null -eq $savedHome) { Remove-Item Env:MKOD_HOME -ErrorAction SilentlyContinue }

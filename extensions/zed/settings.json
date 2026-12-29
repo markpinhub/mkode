@@ -1,0 +1,11 @@
+{
+  "lsp": {
+    "mkod": {
+      "binary": {
+        "path": "markk",
+        "arguments": ["lsp"]
+      },
+      "file_types": ["mkod"]
+    }
+  }
+}

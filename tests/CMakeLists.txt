@@ -1,5 +1,11 @@
 # Unit tests for the MarkK front-end (lexer, parser, semantics, codegen).
 
+# MKOD 1.0.6: building the test suite always rebuilds the runtime library and the
+# runtime DLL together (they share one object library). The native backend
+# imports runtime helpers from mkod_rt.dll, so a stale DLL next to the compiler
+# made the tests run an old runtime while mkod_rtlib.lib was already fresh.
+add_custom_target(mkod_test_runtime ALL DEPENDS mkod_rtlib mkod_rt)
+
 add_executable(mkod_tests
     test_main.cpp
     test_lexer.cpp
@@ -103,6 +109,34 @@ add_test(NAME mkod_cli_suggestions
         -Markk $<TARGET_FILE:markk>
         -Fixtures ${CMAKE_CURRENT_SOURCE_DIR}/integration)
 
+# MKOD 1.0.6: `include_text("path")` - MK2042 / MK2043 and a valid include.
+add_test(NAME mkod_cli_include_text
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+        -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_include_text.ps1
+        -Markk $<TARGET_FILE:markk>
+        -Fixtures ${CMAKE_CURRENT_SOURCE_DIR}/integration)
+set_tests_properties(mkod_cli_include_text PROPERTIES
+    PASS_REGULAR_EXPRESSION "include_text OK")
+
+# MKOD 1.0.6: `ref T` parameters - a temporary is MK3012, a `ref` binding MK3017.
+add_test(NAME mkod_cli_ref_params
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+        -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_ref_params.ps1
+        -Markk $<TARGET_FILE:markk>
+        -WorkDir ${CMAKE_BINARY_DIR}/ref-params)
+set_tests_properties(mkod_cli_ref_params PROPERTIES
+    PASS_REGULAR_EXPRESSION "ref_params OK")
+
+# MKOD 1.0.6 stage 5: `markk editors list|install|remove` on fake editor folders.
+add_test(NAME mkod_cli_editors
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+        -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_editors.ps1
+        -Markk $<TARGET_FILE:markk>
+        -RepoRoot ${CMAKE_SOURCE_DIR}
+        -WorkDir ${CMAKE_BINARY_DIR}/editors-test)
+set_tests_properties(mkod_cli_editors PROPERTIES
+    PASS_REGULAR_EXPRESSION "editors OK")
+
 add_test(NAME mkod_cli_templates
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass
         -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_templates.ps1
@@ -148,7 +182,7 @@ add_test(NAME mkod_extension_activation
         -Test ${CMAKE_SOURCE_DIR}/extensions/vscode/test/activation.test.js)
 set_tests_properties(mkod_extension_activation PROPERTIES SKIP_RETURN_CODE 77)
 
-set(MKOD_VSIX ${CMAKE_SOURCE_DIR}/dist/mkod-1.0.5/extensions/vscode/mkod-1.0.5.vsix)
+set(MKOD_VSIX ${CMAKE_SOURCE_DIR}/dist/mkod-${PROJECT_VERSION}/extensions/vscode/mkod-${PROJECT_VERSION}.vsix)
 if(EXISTS "${MKOD_VSIX}")
     add_test(NAME mkod_extension_vsix_check
         COMMAND powershell -NoProfile -ExecutionPolicy Bypass
@@ -158,7 +192,8 @@ if(EXISTS "${MKOD_VSIX}")
     set_tests_properties(mkod_extension_vsix_check PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-set(MKOD_SETUP_EXE ${CMAKE_SOURCE_DIR}/dist/MKOD-1.0.5-Setup.exe)
+# The installer under test follows the project version (MKOD 1.0.6).
+set(MKOD_SETUP_EXE ${CMAKE_SOURCE_DIR}/dist/MKOD-${PROJECT_VERSION}-Setup.exe)
 if(EXISTS "${MKOD_SETUP_EXE}")
     add_test(NAME mkod_versions_installer
         COMMAND powershell -NoProfile -ExecutionPolicy Bypass
@@ -174,6 +209,12 @@ if(EXISTS "${MKOD_SETUP_EXE}")
             -File ${CMAKE_CURRENT_SOURCE_DIR}/versioning/test_installer_unicode_path.ps1
             -Setup ${MKOD_SETUP_EXE}
             -Source ${CMAKE_SOURCE_DIR}/examples/hello.mkod)
+    # MKOD 1.0.6: component selection (--components) and editor selection
+    # (--editors) of the installer.
+    add_test(NAME mkod_installer_selection
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/versioning/test_installer_selection.ps1
+            -Setup ${MKOD_SETUP_EXE})
 endif()
 
 add_test(NAME mkod_versions_real
@@ -244,10 +285,16 @@ if(MKOD_VSDEVCMD)
         ${CMAKE_CURRENT_SOURCE_DIR}/std/ptr_local_test.mkod "ptr_local_ok=true")
     mkod_add_both_test(mkod_both_ptr_index
         ${CMAKE_CURRENT_SOURCE_DIR}/std/ptr_index_test.mkod "ptr_index_ok=true")
+    mkod_add_both_test(mkod_both_ptr_struct
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/ptr_struct_test.mkod "ptr_struct_ok=true")
     mkod_add_both_test(mkod_both_option_result
         ${CMAKE_CURRENT_SOURCE_DIR}/std/option_result_test.mkod "option_result_ok=true")
     mkod_add_both_test(mkod_both_async
         ${CMAKE_CURRENT_SOURCE_DIR}/std/async_test.mkod "async_ok=true")
+    # MKOD 1.0.6 stage 3: std.webview - a hidden WebView2 window, the bridge
+    # script, the page messages and the window events.
+    mkod_add_both_test(mkod_both_webview
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/webview_test.mkod "webview_ok=true")
     mkod_add_both_test(mkod_both_io_input
         ${CMAKE_CURRENT_SOURCE_DIR}/std/io_input_test.mkod "io_input_ok=true"
         ${CMAKE_CURRENT_SOURCE_DIR}/std/data/io_input.txt)
@@ -281,6 +328,35 @@ if(MKOD_VSDEVCMD)
         ${CMAKE_CURRENT_SOURCE_DIR}/std/file_test.mkod "file_ok=true")
     mkod_add_both_test(mkod_both_str_escape
         ${CMAKE_CURRENT_SOURCE_DIR}/std/str_escape_test.mkod "str_escape_ok=true")
+    mkod_add_both_test(mkod_both_memory
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/memory_test.mkod "memory_ok=true")
+    # MKOD 1.0.6 stage 2: `move(x)` hands a value over and empties the source.
+    mkod_add_both_test(mkod_both_move
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/move_test.mkod "move_ok=true")
+    # MKOD 1.0.6: `ref T` parameters write through to the caller's variable.
+    mkod_add_both_test(mkod_both_ref
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/ref_test.mkod "ref_ok=true")
+    # MKOD 1.0.6: `include_text("path")` - the text of a file read at compile time.
+    mkod_add_both_test(mkod_both_include_text
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/include_text_test.mkod "include_text_ok=true")
+    # MKOD 1.0.6 stage 3: `Box<T>`, `Rc<T>` and `Weak<T>`.
+    mkod_add_both_test(mkod_both_box_rc
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/box_rc_test.mkod "box_rc_ok=true")
+    # MKOD 1.0.6: interpolation parts and call arguments evaluate left to right
+    # on both backends (function, method, constructor, closure, operator).
+    mkod_add_both_test(mkod_both_eval_order
+        ${CMAKE_CURRENT_SOURCE_DIR}/std/eval_order_test.mkod "eval_order_ok=true")
+
+    # MKOD 1.0.6: a loop that builds and drops values must keep the number of
+    # live heap objects flat (see `markk run --memory-report`).
+    add_test(NAME mkod_memory_report
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/integration/memory_report.ps1
+            -Markk $<TARGET_FILE:markk>
+            -Source ${CMAKE_CURRENT_SOURCE_DIR}/integration/memory_report.mkod
+            -WorkDir ${CMAKE_BINARY_DIR}/memory-report)
+    set_tests_properties(mkod_memory_report PROPERTIES
+        PASS_REGULAR_EXPRESSION "memory-report OK")
 
     mkod_add_e2e_test(mkod_e2e_hello
         ${CMAKE_SOURCE_DIR}/examples/hello.mkod "Hello, MKOD!")
@@ -396,6 +472,12 @@ if(MKOD_VSDEVCMD)
         ${CMAKE_CURRENT_SOURCE_DIR}/web/websocket_server_test.mkod "websocket_server_ok=true")
     mkod_add_e2e_test(mkod_e2e_zip
         ${CMAKE_CURRENT_SOURCE_DIR}/system/zip_test.mkod "zip_ok=true")
+    # MKOD 1.0.6 stage 4: std.webview in a real WebView2 window of the program's
+    # own - visible window, own title and icon, DevTools, the bridge script and
+    # the round trip. The program skips itself (exit code 0) on a machine
+    # without the WebView2 runtime; a failure is a non-zero exit code.
+    mkod_add_e2e_test(mkod_e2e_webview_window
+        ${CMAKE_CURRENT_SOURCE_DIR}/system/webview_window_test.mkod "")
     mkod_add_e2e_test(mkod_e2e_std_audit
         ${CMAKE_CURRENT_SOURCE_DIR}/std/std_audit_test.mkod "std_audit_ok=true")
     add_test(NAME mkod_zip_interop

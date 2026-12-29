@@ -10,9 +10,10 @@
 #   2. repository/artifact layout: scripts\check_repo_layout.ps1 -Root, plus
 #      -Payload dist\mkod-<version> and -Zip dist\MKOD_<version>_Release.zip when
 #      they exist;
-#   3. artifacts: dist\mkod-<version> payload files, the VSIX inside it,
-#      dist\MKOD_<version>_Release.zip and dist\MKOD-<version>-Setup.exe;
-#      SHA-256 of every artifact is printed;
+#   3. artifacts: dist\mkod-<version> payload files, the VSIX packages inside it
+#      (VS Code and Visual Studio; the Visual Studio package is opened and its
+#      entries and packaged manifest version are checked), the source archive
+#      and dist\MKOD-<version>-Setup.exe; SHA-256 of every artifact is printed;
 #   4. the payload compiler reports the expected version and builds + runs
 #      examples\hello.mkod with the native backend;
 #   5. -Tests also runs the full ctest suite in build\.
@@ -85,6 +86,9 @@ $packageJson = Read-Text (Join-Path $Root 'extensions\vscode\package.json')
 Check 'extensions\vscode\package.json version' ($packageJson -match ('"version"\s*:\s*"' + [regex]::Escape($Version) + '"')) $Version
 $manifest = Read-Text (Join-Path $Root 'extensions\vscode\extension.vsixmanifest')
 Check 'extension.vsixmanifest Version' ($manifest -match ('Version="' + [regex]::Escape($Version) + '"')) $Version
+$vsManifest = Read-Text (Join-Path $Root 'extensions\visualstudio\MKOD.VisualStudio\source.extension.vsixmanifest')
+Check 'Visual Studio extension manifest Version' ($vsManifest -match ('Identity[^>]*Version="' + [regex]::Escape($Version) + '"')) $Version
+Check 'Visual Studio extension manifest ProjectTemplate asset' ($vsManifest -match 'Microsoft\.VisualStudio\.ProjectTemplate') 'Microsoft.VisualStudio.ProjectTemplate'
 $installerCpp = Read-Text (Join-Path $Root 'installer\main.cpp')
 Check 'installer kVersion' ($installerCpp -match ('kVersion\[\]\s*=\s*L"' + [regex]::Escape($Version) + '"')) $Version
 Check 'installer kInstallerVersion' ($installerCpp -match ('kInstallerVersion\[\]\s*=\s*L"' + [regex]::Escape($Version) + '"')) $Version
@@ -93,7 +97,8 @@ $installerLiterals = @([regex]::Matches($installerCpp, 'L"[^"\r\n]*"') | ForEach
     Where-Object { $_ -match '1\.0\.[0-9]+' -and $_ -notmatch [regex]::Escape($Version) } | Select-Object -Unique)
 Check 'installer has no stale version literal' ($installerLiterals.Count -eq 0) ($(if ($installerLiterals.Count -eq 0) { 'none' } else { $installerLiterals -join ' ' }))
 $extScript = Read-Text (Join-Path $Root 'extensions\build_extensions.ps1')
-Check 'extensions\build_extensions.ps1 VSIX name' ($extScript -match ('mkod-' + [regex]::Escape($Version) + '\.vsix')) ('mkod-' + $Version + '.vsix')
+Check 'extensions\build_extensions.ps1 VSIX name' ($extScript -match 'mkod-\$vsixVersion\.vsix') ('mkod-<package.json version>.vsix')
+Check 'extensions\build_extensions.ps1 Visual Studio VSIX name' ($extScript -match 'mkod-visualstudio-" \+ \$vsixVersion \+ "\.vsix') ('mkod-visualstudio-<package.json version>.vsix')
 $changelog = Read-Text (Join-Path $Root 'CHANGELOG.md')
 Check 'CHANGELOG.md has this version' ($changelog -match ('(?m)^## ' + [regex]::Escape($Version) + ' \(')) ('## ' + $Version)
 
@@ -128,13 +133,35 @@ Write-Host 'release gate: artifacts'
 $requiredPayload = @(
     'markk.exe', 'mkod.cmd', 'markk.cmd', 'mkod_rt.dll', 'bin\mkod.exe', 'bin\markk.exe',
     'README.md', 'PROMPT_FOR_AI_MODELS.MD', 'CHANGELOG.md', 'LICENSE', 'VERSION.txt',
-    'runtime\lib\mkod_rtlib.lib', 'runtime\lib\mkod_rt.lib', 'runtime\include\mkod\runtime.hpp',
+    'runtime\lib\mkod_rtlib.lib', 'runtime\lib\mkod_rt.lib',
+    'runtime\lib\WebView2LoaderStatic.lib', 'runtime\include\mkod\runtime.hpp',
     'std\devices.mkod', 'std\io.mkod', 'std\term.mkod',
-    ('extensions\vscode\mkod-' + $Version + '.vsix')
+    ('extensions\vscode\mkod-' + $Version + '.vsix'),
+    'extensions\windsurf\README.md',
+    'extensions\jetbrains\mkod-lsp.json',
+    ('extensions\visualstudio\mkod-visualstudio-' + $Version + '.vsix'),
+    'extensions\neovim\lsp\mkod.lua',
+    'extensions\neovim\ftdetect\mkod.lua',
+    'extensions\vim\plugin\mkod_lsp.vim',
+    'extensions\vim\ftdetect\mkod.vim',
+    'extensions\sublime\mkod.sublime-syntax',
+    'extensions\sublime\LSP-mkod.sublime-settings',
+    'extensions\notepadpp\userDefineLangs\mkod.xml',
+    'extensions\notepadpp\mkod-lsp.xml',
+    'extensions\kate\lspclient\mkod.json',
+    'extensions\kate\syntax\mkod.xml',
+    'extensions\zed\settings.json',
+    'extensions\helix\languages.toml',
+    'extensions\emacs\mkod-lsp.el',
+    'extensions\emacs\init.el'
 )
 foreach ($item in $requiredPayload) {
     Check ('payload file ' + $item) (Test-Path -LiteralPath (Join-Path $distDir $item))
 }
+# Visual Studio is VSIX-only (MKOD 1.0.6): the payload must not ship the
+# obsolete drop-in descriptor `markk editors install` used to copy.
+Check 'payload has no obsolete Visual Studio descriptor' `
+    (-not (Test-Path -LiteralPath (Join-Path $distDir 'extensions\visualstudio\mkod-lsp.json')))
 $stdCount = 0
 if (Test-Path -LiteralPath (Join-Path $distDir 'std')) {
     $stdCount = @(Get-ChildItem -LiteralPath (Join-Path $distDir 'std') -Filter '*.mkod' -File).Count
@@ -143,12 +170,44 @@ Check 'payload std module count' ($stdCount -ge 44) ('' + $stdCount + ' modules'
 Check 'installer exists' (Test-Path -LiteralPath $setupPath) ('dist\MKOD-' + $Version + '-Setup.exe')
 Check 'source archive exists' (Test-Path -LiteralPath $zipPath) ('dist\MKOD_' + $Version + '_Release.zip')
 
+# The Visual Studio VSIX is a zip: the packaged manifest must name the package
+# and the version, and the package must hold the extension, its pkgdef and the
+# project template.
+$vsVsix = Join-Path $distDir ('extensions\visualstudio\mkod-visualstudio-' + $Version + '.vsix')
+if (Test-Path -LiteralPath $vsVsix) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $vsPackage = [System.IO.Compression.ZipFile]::OpenRead($vsVsix)
+    try {
+        $vsEntries = @($vsPackage.Entries | ForEach-Object { $_.FullName })
+        $vsNeeded = @('MKOD.VisualStudio.dll', 'MKOD.VisualStudio.pkgdef',
+            'ProjectTemplates/MKODProject/MKODProject.vstemplate',
+            'ProjectTemplates/MKODProject/MKODProject.vcxproj',
+            'ProjectTemplates/MKODProject/main.mkod')
+        $vsMissing = @($vsNeeded | Where-Object { $vsEntries -notcontains $_ })
+        Check 'Visual Studio VSIX entries' ($vsMissing.Count -eq 0) `
+            ($(if ($vsMissing.Count -eq 0) { '' + $vsEntries.Count + ' entries' } else { 'missing ' + ($vsMissing -join ', ') }))
+        $vsEntry = $vsPackage.GetEntry('extension.vsixmanifest')
+        $vsPackaged = ''
+        if ($vsEntry) {
+            $vsReader = New-Object System.IO.StreamReader($vsEntry.Open())
+            try { $vsPackaged = $vsReader.ReadToEnd() } finally { $vsReader.Close() }
+        }
+        Check 'Visual Studio VSIX identity' ($vsPackaged -match 'Identity[^>]*Id="mkod\.visualstudio"') 'mkod.visualstudio'
+        Check 'Visual Studio VSIX version' ($vsPackaged -match ('Identity[^>]*Version="' + [regex]::Escape($Version) + '"')) $Version
+    } finally {
+        $vsPackage.Dispose()
+    }
+} else {
+    Fail 'Visual Studio VSIX missing, cannot inspect its contents'
+}
+
 $artifacts = @(
     $setupPath,
     $zipPath,
     (Join-Path $distDir 'markk.exe'),
     (Join-Path $distDir 'mkod_rt.dll'),
-    (Join-Path $distDir ('extensions\vscode\mkod-' + $Version + '.vsix'))
+    (Join-Path $distDir ('extensions\vscode\mkod-' + $Version + '.vsix')),
+    (Join-Path $distDir ('extensions\visualstudio\mkod-visualstudio-' + $Version + '.vsix'))
 )
 foreach ($artifact in $artifacts) {
     $hash = Hash-Of $artifact

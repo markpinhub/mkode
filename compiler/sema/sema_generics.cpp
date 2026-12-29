@@ -31,6 +31,17 @@ TypePtr substituteType(const TypePtr& t, const std::unordered_map<std::string, T
             return makeReferenceType(substituteType(t->elem, subst));
         case TypeKind::Range:
             return makeRangeType(substituteType(t->elem, subst));
+        case TypeKind::Box:
+            return makeBoxType(substituteType(t->elem, subst));
+        case TypeKind::Rc:
+            return makeRcType(substituteType(t->elem, subst));
+        case TypeKind::Weak:
+            return makeWeakType(substituteType(t->elem, subst));
+        case TypeKind::Option:
+            return makeOptionType(substituteType(t->elem, subst));
+        case TypeKind::Result:
+            return makeResultType(substituteType(t->elem, subst),
+                                  substituteType(t->elem2, subst));
         case TypeKind::Array:
             return makeArrayType(substituteType(t->elem, subst), t->arraySize);
         case TypeKind::Function: {
@@ -331,6 +342,9 @@ std::string Analyzer::mangleType(const TypePtr& t) const {
             return t->elem ? ("ptr_" + mangleType(t->elem)) : std::string("ptr");
         case TypeKind::Reference: return "ref_" + mangleType(t->elem);
         case TypeKind::Array: return "arr_" + mangleType(t->elem);
+        case TypeKind::Box: return "box_" + mangleType(t->elem);
+        case TypeKind::Rc: return "rc_" + mangleType(t->elem);
+        case TypeKind::Weak: return "weak_" + mangleType(t->elem);
         case TypeKind::Struct:
         case TypeKind::Enum:
             return t->emitName.empty() ? t->name : t->emitName;
@@ -360,6 +374,9 @@ bool Analyzer::unifyType(const TypePtr& pattern, const TypePtr& actual,
         case TypeKind::Pointer:
         case TypeKind::Reference:
         case TypeKind::Range:
+        case TypeKind::Box:
+        case TypeKind::Rc:
+        case TypeKind::Weak:
         case TypeKind::Array:
             if (pattern->kind == TypeKind::Array && pattern->arraySize >= 0 &&
                 pattern->arraySize != actual->arraySize) {

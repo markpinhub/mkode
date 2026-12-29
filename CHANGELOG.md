@@ -1,5 +1,307 @@
 # Changelog
 
+## 1.0.6 (2026-12-28)
+
+Memory management first: the native backend now releases the heap objects it
+creates, and `markk run --memory-report` shows the numbers. Every valid
+MKOD 1.0-1.0.5 program compiles to the same output with both backends.
+
+### Added
+
+- **Automatic release of temporary and local heap objects (native backend).**
+  Every heap object carries a 32-byte header (magic, kind, pinned flag, element
+  kind, size), so the runtime can release an object from the pointer alone and a
+  second release of the same pointer is a no-op. Statements that create an
+  object run between a runtime mark and a release: the objects they did not
+  hand to a binding, a field or an element are freed when the statement ends.
+  A binding whose every use is a read is released when its block ends and on
+  every early exit (`return`, `break`, `continue`, `?`); a binding that hands
+  out a raw pointer or passes its value to a function keeps its object alive
+  (it leaks, exactly as in 1.0.5). `return s` moves the local to the caller, a
+  `?` hands the None/Err block over, and a function result is owned by the
+  calling statement. A loop that builds and drops strings, arrays and records
+  now keeps a flat heap instead of growing by one object per value it ever
+  built (measured: 200000 iterations, 5 live objects, 4.9 MB working set).
+- **`markk run --memory-report`.** Sets `MKOD_MEMORY_REPORT=1` for the program;
+  the native runtime prints the allocation counters at exit (objects and bytes
+  allocated / released / still live / peak live, peak temp count, peak working
+  set). The MSVC backend uses C++ value types and prints a note instead.
+- **`[Struct]` arrays are contiguous.** A struct element keeps its fields
+  inline in the array (`100 + slots` element kind), so the array data is a run
+  of field blocks and `arr` converts to `ptr Struct` exactly like the MSVC
+  backend's `std::vector<T>`. Passing a `[Struct]` array to a `ptr Struct`
+  parameter used to read the pointer value as the first field and crashed when
+  the struct had a `str` field. Test: `tests/std/ptr_struct_test.mkod`.
+- **Struct fields, escaping bindings and closure environments are released
+  (stage 1b).** Every block (struct, `Option`/`Result`, enum with data, closure,
+  interface box, range) carries a slot descriptor in its header: a release walks
+  the slots, a copy clones or retains them, and an array of structs carries the
+  descriptor of its elements. `pop`, `remove_at` and `unwrap` results that stay
+  temporaries are released by the statement. Passing a value to a function,
+  boxing it in an interface or returning it is a read (only a raw pointer escape
+  keeps a binding alive), so a read-only `str` parameter is no longer cloned at
+  entry and a `let` of a fresh call result or of a string builtin (`replace`,
+  `trim`, `sub`, ...) takes the object over without a copy.
+- **A `new` object owns the fields of its block.** `delete` releases the object
+  together with the fields its descriptor names, and a field written through the
+  pointer releases the value it replaces. The block of a `new` expression is no
+  longer a temporary of the statement that created it.
+- **`--strict` reports the objects that stay alive (stage 2).** Three new
+  diagnostics in `compiler/sema/sema_ownership.cpp`: `MK3063` a binding that
+  hands out its address (`&s`) or a raw byte pointer (`raw(s)` where the
+  parameter is `ptr u8`) is never released, `MK3064` the result of an indirect
+  (closure) call is an owning value nobody owns, `MK3065` a global of an owning
+  type (or a store into one) lives until the process ends. The standard library
+  is exempt: it talks to the Windows API through raw pointers on purpose.
+- **`move(x)` hands a value over (stage 2).** `move(binding)` or
+  `move(value.field)` takes the object out of the source and leaves it empty,
+  so the destination becomes the only owner and the scope release of the source
+  is a no-op instead of a second release. The native backend zeroes the source
+  slot after loading the value, the MSVC backend emits `mkod::take` (move
+  construct, then reset the source to `T{}`), so both produce the same output.
+  A `move` of anything that is not a binding or a struct field is `MK3011`;
+  under `--strict` a second `move` of the same binding and any read of a moved
+  binding are `MK3066`. Test: `tests/std/move_test.mkod` (`mkod_both_move`).
+- **`include_text("path")` embeds a file at compile time (stage 3).** The text
+  of the file is read when the module is compiled and becomes a pinned `str`
+  literal (a text file next to the source, or an absolute path). A path that is
+  not a string literal is `MK2042`, a file that cannot be read is `MK2043`.
+  Test: `tests/std/include_text_test.mkod` (`mkod_both_include_text`) and
+  `tests/integration/test_include_text.ps1`.
+- **Left-to-right evaluation on the MSVC backend.** The parts of an
+  interpolation, the operands of an operator and the arguments of a call - of a
+  function, a method (the receiver first), a constructor, an enum payload, a
+  closure and a builtin - are evaluated from left to right, exactly like the
+  native backend. C++ leaves the order of function arguments and of the operands
+  of `operator+` unspecified, so the emitted code binds every operand that is
+  not a constant to a named reference in source order (an immediately invoked
+  lambda) whenever one of them can call, panic or mutate something; `&&` and
+  `||` keep short-circuiting. A `for i in lo..hi` loop evaluates the lower bound
+  before the upper one. Test: `tests/std/eval_order_test.mkod`
+  (`mkod_both_eval_order`) - side effects in the interpolation parts, in the
+  arguments of a function, a method, a struct literal, an enum payload and a
+  closure, in the operands of an operator and in an index, plus the
+  short-circuit cases; both backends print the same output.
+- **`ref T` parameters write through to the caller.** A `ref T` parameter of a
+  MKOD function is an alias of the caller's binding: reading it yields the `T`,
+  assigning to it or to one of its fields writes to the caller's variable, and
+  the argument has to be a place (a variable, a field, an array element). A
+  temporary, a literal or a computed value at the call site is `MK3012`, a
+  variable declared as `ref T` is `MK3017`, and passing the same variable to two
+  `ref` parameters of one call stays the strict-mode `MK3062`. Both backends
+  agree (native: a pointer to the caller's slot; MSVC: `T&`).
+  Test: `tests/std/ref_test.mkod` (`mkod_both_ref`) and
+  `tests/integration/test_ref_params.ps1` (`mkod_cli_ref_params`).
+- **`Box<T>`, `Rc<T>` and `Weak<T>` (stage 3).** `Box(v)` holds one value the
+  binding owns: `get()` reads it, `set(v)` replaces it, and a copy of a `Box`
+  owns its own slot, so `set` on the copy leaves the original alone. `Rc(v)`
+  shares one control block between every handle: `clone()` makes a second
+  strong handle, `downgrade()` a weak one, `strong_count()` / `weak_count()`
+  report the two counters, and the value is released with the last strong
+  handle. A `Weak<T>` never keeps the value alive: `upgrade()` returns the
+  handle again as `Option<Rc<T>>` while a strong one exists and `None` after
+  the last strong handle has gone, and a weak handle may be copied and outlive
+  the strong ones (its control block is kept while weak handles exist). The
+  native backend gives an `Rc` control block its own header flag
+  (`kObjFlagRc`) and a `Weak` handle its own object kind (`OBJ_WEAK`), with
+  `mk_nat_rc_new`, `mk_nat_rc_clone`, `mk_nat_rc_strong_count`,
+  `mk_nat_rc_weak_count`, `mk_nat_rc_set_value`, `mk_nat_box_set_value`,
+  `mk_nat_rc_downgrade`, `mk_nat_weak_clone`, `mk_nat_weak_upgrade`,
+  `mk_nat_weak_strong_count` and `mk_nat_weak_weak_count` in the runtime; the
+  MSVC backend emits the `mkod::Box`, `mkod::Rc` and `mkod::Weak` templates of
+  `<mkod/runtime.hpp>`. A binding, a struct field and an array element each own
+  the handle they hold, so `push`, `insert`, `resize` and an array literal keep
+  the strong and weak counts right on both backends (the copy of a `Weak<T>`
+  handle a runtime structure stores is owned by that structure and never joins
+  the statement temp list). Test: `tests/std/box_rc_test.mkod`
+  (`mkod_both_box_rc`, both backends identical).
+- **`std.webview` (46th module): a real WebView2 window of the program's own.**
+  A `WebView` is a Win32 window (title, size, icon) that hosts a WebView2
+  controller - the Edge engine embedded in the process - instead of launching a
+  browser window or serving the page from a loopback server. `open(url, w, h)`
+  opens any site (`https://`, `http://`, `file://`), `from_html(html, w, h)`
+  shows HTML the program built, `add_script(js)` (and `open_with(..., script,
+  ...)`) runs a script in every document before the page's own scripts, F12 and
+  `open_devtools()` open the DevTools window (`set_devtools(false)` turns them
+  off), the profile folder is `%LOCALAPPDATA%\MKOD\WebView2\<program>` unless
+  `open_with` names one (`profile_dir()` reports it), and the window reports
+  `navigating`, `navigated`, `title`, `message`, `newwindow`, `script`, `failed`,
+  `processfailed` and `closed` events (`next_event`), with `poll` for the next
+  message the page sent. The page side is the bridge script `bridge_script()`
+  (`mkod.send`, `mkod.onMessage`), which the constructors add as the first
+  initialization script; `default_page(title)` is a page that echoes messages.
+  The window shows the program's own icon (`markk build --icon`) or the `.ico`
+  file `set_icon` names. `std.websocket`'s server `accept` now polls when the
+  timeout is 0 (the same rule as `std.net`'s accept; a negative budget waits the
+  15 second default). The WebView2 SDK (the header and the static loader) is
+  vendored in `runtime/third_party/webview2` and linked into the runtime, so a
+  program that uses `std.webview` needs no `WebView2Loader.dll` next to it.
+- **Tests:** `tests/std/webview_test.mkod` (`mkod_both_webview`) drives a hidden
+  WebView2 window: the bridge script, the page-ready message, the echo round
+  trip, `eval` results, the `navigating`/`navigated`/`title` events, an
+  initialization script in the next document, a second window on the same
+  profile, an explicit profile folder and `close`;
+  `tests/system/webview_window_test.mkod` (`mkod_e2e_webview_window`) opens a
+  visible window of the program's own, sets its title and its icon from an
+  `.ico` file, opens the DevTools window and checks the round trip (it reports a
+  skip on a machine without the WebView2 runtime); `examples/webview_app.mkod`
+  is a complete web UI demo;
+  `tests/std/memory_test.mkod` (`mkod_both_memory`, both backends
+  identical) builds strings, arrays, structs, closures and `?` values in loops;
+  `tests/integration/memory_report.ps1` (`mkod_memory_report`) runs a 20000
+  iteration loop with `--memory-report` and requires flat numbers;
+  `tests/integration/test_strict_ownership.ps1` adds the four sources that
+  MK3063-MK3065 reject and a program that owns and releases every object it
+  builds; `Sema.ChecksStrictOwnership` covers the same cases.
+
+### Performance
+
+`tests/perf/bench_str_calls.mkod` - 100 000 iterations, each with two
+`echo(str)` calls and two `sized(str)` calls - measured with the installed
+1.0.5 `markk.exe` and the 1.0.6 build on the same machine, 7 runs each,
+`calls_us` as printed by the program (`std.time.ticks_us`):
+
+| build | backend | median | min | 1.0.5 -> 1.0.6 |
+| --- | --- | ---: | ---: | ---: |
+| 1.0.5 | native | 12 868 us | 12 364 us | - |
+| 1.0.6 | native | 6 133 us | 5 883 us | 2.10x faster |
+| 1.0.5 | MSVC | 3 057 us | 2 932 us | - |
+| 1.0.6 | MSVC | 2 860 us | 2 762 us | 1.07x faster |
+
+The native gain comes from stage 1: a `str` parameter is a read, so the
+callee no longer clones the argument at entry, and a `str` result that is
+bound to a local is taken over instead of copied.
+
+### Tooling
+
+- **The runtime DLL is always rebuilt with the runtime library.** `mkod_rtlib`
+  and `mkod_rt` now compile the runtime sources once (one object library) and
+  both are dependencies of `markk` and of the test suite, so building the
+  compiler or the tests always rebuilds `mkod_rt.dll` together with
+  `mkod_rtlib.lib`. The native backend imports runtime helpers from
+  `mkod_rt.dll`, so a stale DLL next to the compiler used to make a fresh build
+  run an old runtime while `mkod_rtlib.lib` was already new.
+- **One version everywhere.** `markk --version`, `mkod doctor`, CMake, the VS
+  Code extension and the installer all report 1.0.6. The installer and the
+  source-archive scripts read the version from `installer/main.cpp`
+  (`kVersion`), so a version bump is one edit there: the default distribution
+  folder, the setup name, the VSIX name and the resource strings follow, and
+  `scripts/verify_clean_machine.ps1` takes the version folder from the same
+  place.
+- **`markk editors list|install|remove` (stage 5).** The installer's IDE step is
+  now a compiler command, so an already installed MKOD can configure the editors
+  without reinstalling: `list` shows every supported editor, its version (VS
+  Code family), its launcher path or configuration folder and whether the MKOD
+  support is present; `install` removes the stale `mkod.mkod-*` extension
+  folders and runs `<launcher> --install-extension <vsix> --force` for the VS
+  Code family, or writes the drop-in configuration of the other editors;
+  `remove` runs `--uninstall-extension mkod.mkod` or removes only the drop-in
+  files / block / JSON key again. Visual Studio is VSIX-only: its MKOD support
+  is the `MKOD.VisualStudio` package, so `install` and `remove` write no
+  configuration file for it and only delete the obsolete `mkod-lsp.json`
+  descriptor an earlier 1.0.6 build left in
+  `%APPDATA%\Microsoft\VisualStudio\mkod-lsp\` (a foreign file saved as
+  `mkod-lsp.json.mkod-backup` is restored), reporting the VSIX-only package
+  instead.
+  `--editors <list>` selects the editors and `--vsix <file>` names a package that is not next
+  to `markk.exe` (the default is `extensions\vscode\mkod-<version>.vsix`). A
+  missing package is MK6010, missing drop-in files are MK6012, naming an editor that is not installed is MK6011,
+  a launcher exit code other than 0 is reported and fails the command. The
+  launchers run through `cmd.exe /d /s /c "call "<launcher>" ..."`, so the
+  script's exit code is seen (the installer's IDE step had the same `call`
+  missing and reported a failed `--install-extension` as a success). Test:
+  `tests/integration/test_editors.ps1` (`mkod_cli_editors`, 220 checks on fake
+  editor folders - detection, selection, package lookup, install, remove, the
+  stale-folder cleanup, backups of foreign settings, the VSIX-only Visual
+  Studio behaviour and the error paths).
+- **Installer component and editor selection.** `--components <list>` chooses
+  which optional parts of the payload are installed - `examples`, `docs`,
+  `editors` (default: all three; `compiler`, `std` and `runtime` are always
+  installed, `all` and `none` are accepted too, and an unknown name is an
+  error before anything is written). `--editors <list>` chooses the editors
+  setup configures: the VS Code family - `vscode`, `insiders` (Visual Studio
+  Code Insiders), `cursor`, `codium` (VSCodium) and `windsurf` - is each
+  detected on its own (a machine with only Insiders no longer gets a "Visual
+  Studio Code" install), and the drop-in editors (`jetbrains`, `neovim`, `vim`,
+  `sublime`, `notepadpp`, `kate`, `zed`, `helix`, `emacs`) are configured with
+  the files from `extensions\<editor>\`; `visualstudio` is VSIX-only, so setup
+  writes nothing for it and only deletes the obsolete `mkod-lsp.json` descriptor
+  of an earlier 1.0.6 build; `none` (or `--no-editors`/`--no-extensions`) skips
+  the IDE step. The uninstall path
+  removes the extension from every selected editor and deletes only the MKOD
+  files / block / JSON key of a drop-in editor. The interactive flow asks
+  about the examples and the documents when `--components` was not given.
+  Test: `tests/versioning/test_installer_selection.ps1`
+  (`mkod_installer_selection`, 87 checks); `tests/versioning/test_installer_versions.ps1`
+  now takes the version under test from the installer instead of a hard-coded
+  1.0.5.
+- **Drop-in configuration that starts `markk lsp`.** Next
+  to the VS Code family the payload ships one folder per editor under
+  `extensions\` and the installer / `markk editors` copy or merge it into the
+  editor's per-user configuration:
+  `jetbrains` (`%APPDATA%\JetBrains\<product>\lsp4ij\mkod.json`),
+  `neovim` (`%LOCALAPPDATA%\nvim\lsp\mkod.lua`, `ftdetect\mkod.lua`),
+  `vim` (`%USERPROFILE%\vimfiles\plugin\mkod_lsp.vim`, `ftdetect\mkod.vim`),
+  `sublime` (`Packages\User\mkod.sublime-syntax`, `LSP-mkod.sublime-settings`),
+  `notepadpp` (`userDefineLangs\mkod.xml`, `plugins\Config\mkod-lsp.xml`),
+  `kate` (`lspclient\mkod.json`, `syntax\mkod.xml`),
+  `zed` (`settings.json`, the `lsp.mkod` key merged),
+  `helix` (`languages.toml`, a `>>> MKOD` ... `<<< MKOD` block) and
+  `emacs` (`mkod-lsp.el`, `init.el` block). A foreign file with the same name
+  is saved as `<file>.mkod-backup` first (the first backup is kept across
+  repeated installs); shared files are merged, never rewritten, and `remove`
+  deletes only what MKOD wrote (files, block, `lsp.mkod` key), restores a
+  backed-up foreign file and removes directories that became empty. The
+  detection of these editors uses their per-user configuration folder (or a
+  launcher on `PATH`) - `ProgramFiles` is not consulted, so a redirected
+  environment (tests) sees only its own fake folders.
+  `extensions\build_extensions.ps1` stages every `extensions\<editor>\` folder
+  into the payload (`visualstudio` receives its VSIX and no drop-in file, see
+  the Visual Studio extension entry below), `installer/build_installer.ps1` and
+  `scripts/release_gate.ps1` require them (the release gate also fails when the
+  obsolete `extensions\visualstudio\mkod-lsp.json` reappears), and the installer
+  selection test checks the drop-in install, backup and uninstall on fake
+  folders.
+- **Visual Studio extension (VSIX).** `extensions\visualstudio\MKOD.VisualStudio`
+  is a real Visual Studio extension (`mkod.visualstudio` 1.0.6, Visual Studio
+  2022 and 2026) and the only Visual Studio delivery - no drop-in descriptor is
+  shipped for it: the `.mkod`
+  content type with a lexical classifier (comments, strings, characters,
+  numbers, keywords, primitive type names, calls), the MKOD language server
+  through `ILanguageClient` - `markk lsp` started from the dispatcher
+  `<root>\bin\markk.exe`, so `.mkod-version`, `MKOD_VERSION` and `config.json`
+  select the version as on the command line and a change of `.mkod-version`
+  restarts the server -, **MKOD: Build**, **MKOD: Build and Run** and
+  **MKOD: Run** in the Tools menu, in the code editor context menu and on F5 /
+  Ctrl+F5 while a `.mkod` file has focus (compiler output in the **MKOD** output
+  pane, the parsed diagnostics in the Error List with navigation to the line and
+  column), and the **MKOD Project** project template
+  (`extensions\visualstudio\templates\MKODProject`: `main.mkod`, `mkod.json`, a
+  Makefile-based `.vcxproj` that builds with `markk build`).
+  `extensions\build_extensions.ps1` packs the template into `MKODProject.zip`,
+  builds the VSIX with the Visual Studio MSBuild (`-t:Restore`, then `-t:Build
+  -p:Configuration=Release`, zero warnings) and copies it to
+  `dist\mkod-1.0.6\extensions\visualstudio\mkod-visualstudio-1.0.6.vsix` (the
+  script deletes a stale `mkod-lsp.json` there); install it with
+  `VSIXInstaller.exe`. Visual Studio is VSIX-only in `markk editors` and in the
+  installer as well: `install` and `remove` write no configuration file, they
+  delete the obsolete `mkod-lsp.json` descriptor an earlier 1.0.6 build left in
+  `%APPDATA%\Microsoft\VisualStudio\mkod-lsp\` and point at the package.
+  `scripts\release_gate.ps1` checks the Visual Studio
+  manifest version, the `ProjectTemplate` asset, the `mkod-visualstudio-*.vsix`
+  name in `build_extensions.ps1` and the VSIX in the payload, opens the packaged
+  VSIX (the extension DLL, its pkgdef, the project template files, the packaged
+  manifest identity and version) and prints its SHA-256.
+  `tests/integration/test_editors.ps1` asserts the manifest version,
+  the `ProjectTemplate` asset, the template file and the VSIX name in
+  `build_extensions.ps1`, and that `visualstudio` writes no descriptor and
+  deletes a stale `mkod-lsp.json`; `tests/versioning/test_installer_selection.ps1`
+  asserts that an installed payload carries `mkod-visualstudio-<version>.vsix`
+  and no `mkod-lsp.json`, and that setup removes a stale descriptor.
+- **VS Code snippets for `std.webview`** (`import webview`, `webviewapp` - a
+  complete web UI skeleton with the page, the bridge script and the message
+  loop).
+
 ## 1.0.5 (2026-12-26)
 
 Patch release on top of 1.0.4. Every valid MKOD 1.0-1.0.4 program compiles to

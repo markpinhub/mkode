@@ -1,6 +1,7 @@
-# Builds dist\MKOD_1.0.5_Release.zip: the MKOD 1.0.5 source-release archive.
+# Builds dist\MKOD_<version>_Release.zip: the MKOD source-release archive. The
+# version follows installer\main.cpp (`kVersion`).
 #
-# The archive holds one top-level MKOD-1.0.5\ folder with the compiler, runtime,
+# The archive holds one top-level MKOD-<version>\ folder with the compiler, runtime,
 # standard library, examples, language extensions, installer sources and tests,
 # plus README.md, PROMPT_FOR_AI_MODELS.MD, CHANGELOG.md, VERSION.txt, LICENSE,
 # CMakeLists.txt and .gitignore. Build artefacts (.mkod-cache, build, dist,
@@ -20,7 +21,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $OutFile) { $OutFile = Join-Path $root 'dist\MKOD_1.0.5_Release.zip' }
+# The version follows installer\main.cpp (`kVersion`).
+$versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'main.cpp') -Raw),
+    'kVersion\[\] = L"([0-9]+\.[0-9]+\.[0-9]+)"')
+if (-not $versionMatch.Success) { throw 'cannot read kVersion from installer\main.cpp' }
+$version = $versionMatch.Groups[1].Value
+if (-not $OutFile) { $OutFile = Join-Path $root "dist\MKOD_${version}_Release.zip" }
 $OutFile = [System.IO.Path]::GetFullPath($OutFile)
 
 $layoutScript = Join-Path $root 'scripts\check_repo_layout.ps1'
@@ -33,7 +39,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $stageParent = Join-Path $PSScriptRoot 'build\source'
-$stageRoot = Join-Path $stageParent 'MKOD-1.0.5'
+$stageRoot = Join-Path $stageParent "MKOD-$version"
 if (Test-Path -LiteralPath $stageParent) {
     Remove-Item -LiteralPath $stageParent -Recurse -Force
 }
@@ -41,6 +47,9 @@ New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 
 $excludeDirs = @('.mkod-cache', 'build', 'dist', 'tests_scratch', '.git')
 $excludeExt = @('.exe', '.obj', '.lib', '.pdb', '.ilk', '.exp', '.vsix', '.zip')
+# MKOD 1.0.6: the WebView2 static loader is vendored source (runtime/third_party)
+# and must travel with the archive, or the tree cannot be built.
+$keepFiles = @('WebView2LoaderStatic.lib')
 
 function Copy-SourceFile([string]$source, [string]$destination) {
     $parent = Split-Path -Parent $destination
@@ -57,7 +66,8 @@ function Copy-SourceTree([string]$sourceDir, [string]$destinationDir) {
             Copy-SourceTree $item.FullName (Join-Path $destinationDir $item.Name)
             continue
         }
-        if ($excludeExt -contains $item.Extension.ToLowerInvariant()) { continue }
+        if ($excludeExt -contains $item.Extension.ToLowerInvariant() -and
+            -not ($keepFiles -contains $item.Name)) { continue }
         Copy-SourceFile $item.FullName (Join-Path $destinationDir $item.Name)
     }
 }

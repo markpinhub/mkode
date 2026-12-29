@@ -168,6 +168,42 @@
     "body": "import std.http as http",
     "description": "Import the HTTP client and server module"
   },
+  "Import std.webview": {
+    "prefix": "import webview",
+    "body": "import std.webview as webview",
+    "description": "Import the WebView2 window module (own window, page scripts, DevTools, messages)"
+  },
+  "Webview app": {
+    "prefix": "webviewapp",
+    "body": [
+      "import std.io",
+      "import std.webview",
+      "",
+      "fn app_page() -> str:",
+      "    return \"<!DOCTYPE html>\\n<html><head><meta charset=\\\"utf-8\\\"><title>${1:MKOD}</title></head>\\n\" +",
+      "        \"<body><p id=\\\"out\\\">waiting</p>\\n<script>\\n\" +",
+      "        \"  mkod.onMessage(function (text) {{ mkod.send(\\\"echo:\\\" + text); }});\\n\" +",
+      "        \"  mkod.send(\\\"page-ready\\\");\\n</script>\\n</body></html>\\n\"",
+      "",
+      "fn main() -> i32:",
+      "    let view = webview.WebView.from_html(app_page(), ${2:900}, ${3:640})",
+      "    if !view.valid():",
+      "        io.print_line(\"webview unavailable\")",
+      "        return 1",
+      "    var running = true",
+      "    while running && view.running():",
+      "        let text = view.poll(30)",
+      "        if text.len() == 0:",
+      "            continue",
+      "        if text == \"quit\":",
+      "            running = false",
+      "        else:",
+      "            view.send(text)",
+      "    view.close()",
+      "    return 0"
+    ],
+    "description": "A web UI in a WebView2 window of its own: page script, DevTools, message loop"
+  },
   "DEFLATE round trip": {
     "prefix": "deflate",
     "body": [

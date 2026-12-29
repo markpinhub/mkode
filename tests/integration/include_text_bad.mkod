@@ -1,0 +1,9 @@
+// include_text_bad.mkod - `include_text` diagnostics (MKOD 1.0.6).
+//
+// MK2043: the file does not exist next to this source file.
+// MK2042: the path is not a string literal, so it cannot be read at compile time.
+fn main() -> i32:
+    let missing = include_text("missing_text.txt")
+    let name = "also_missing.txt"
+    let computed = include_text(name)
+    return missing.len() + computed.len()

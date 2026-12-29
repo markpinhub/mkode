@@ -464,9 +464,12 @@ uint32_t deterministicTimestamp() {
 // ---------------------------------------------------------------------------
 struct ParamWriteScan {
     const std::string& name;
+    const SemaResult* sema = nullptr;
     bool written = false;
+    int declarations = 0;   // `let name` / `for name in` / pattern bindings
 
-    explicit ParamWriteScan(const std::string& n) : name(n) {}
+    explicit ParamWriteScan(const std::string& n, const SemaResult* s = nullptr)
+        : name(n), sema(s) {}
 
     bool mentions(const ExprPtr& e) const {
         if (!e) return false;
@@ -550,7 +553,22 @@ struct ParamWriteScan {
                 return;
             }
             case ExprKind::Member: expr(std::static_pointer_cast<MemberExpr>(e)->base); return;
-            case ExprKind::Cast: expr(std::static_pointer_cast<CastExpr>(e)->expr); return;
+            case ExprKind::Cast: {
+                auto cast = std::static_pointer_cast<CastExpr>(e);
+                // MKOD 1.0.6 stage 1b: a raw pointer into the object (`s as ptr
+                // u8`, `s as cstr`) lets the outside write to it, so the
+                // binding is not read-only.
+                if (sema != nullptr && mentions(cast->expr)) {
+                    const ConvKind conv = sema->convOf(e.get());
+                    if (conv == ConvKind::CStr || conv == ConvKind::BytePtr ||
+                        conv == ConvKind::Data || conv == ConvKind::VoidPtr) {
+                        written = true;
+                        return;
+                    }
+                }
+                expr(cast->expr);
+                return;
+            }
             case ExprKind::StructInit: {
                 auto si = std::static_pointer_cast<StructInitExpr>(e);
                 for (const FieldInit& f : si->fields) expr(f.value);
@@ -574,9 +592,10 @@ struct ParamWriteScan {
             case StmtKind::Let: {
                 auto let = std::static_pointer_cast<LetStmt>(s);
                 expr(let->init);
-                // A local with the same name shadows the parameter: assume the
-                // worst instead of tracking scopes.
-                if (let->name == name) written = true;
+                // A local with the same name shadows the parameter: count every
+                // declaration instead of tracking scopes, so `paramIsReadOnly`
+                // can tell a parameter from a binding that is never written.
+                if (let->name == name) ++declarations;
                 return;
             }
             case StmtKind::ExprStmt:
@@ -622,9 +641,12 @@ struct ParamWriteScan {
                 return;
             }
             case StmtKind::Return: {
-                // The value escapes to the caller: never share the object then.
+                // MKOD 1.0.6 stage 1b: returning the value is a read, not a write.
+                // The caller sees a borrowed result (`returnsBorrowed`) and makes
+                // its own copy when it stores it, so a parameter that is only
+                // returned can be shared instead of cloned at entry.
                 auto r = std::static_pointer_cast<ReturnStmt>(s);
-                if (mentions(r->value)) written = true;
+                expr(r->value);
                 return;
             }
             case StmtKind::Match: {
@@ -649,202 +671,43 @@ struct ParamWriteScan {
 };
 
 // True when the function body only reads the parameter `name`.
-bool paramIsReadOnly(const FuncInfo& fn, const std::string& name) {
+bool paramIsReadOnly(const FuncInfo& fn, const std::string& name, const SemaResult* sema) {
     if (name.empty() || !fn.decl || !fn.decl->body) return false;
-    ParamWriteScan scan(name);
+    ParamWriteScan scan(name, sema);
     scan.block(fn.decl->body);
-    return !scan.written;
+    return !scan.written && scan.declarations == 0;
 }
 
-// MKOD 1.0.4 - can a local str binding be released at the end of its block?
-//
-// Only when every use of the name is a read: a comparison, an interpolation
-// part, a read-only std method (`s.len()`, `s.substr(...)`) or an index read.
-// Anything that lets the object out - a call argument, an assignment to
-// something else, a return, `&s`, a struct field, a `c_str()`/`char_at()` raw
-// pointer into the buffer, a for-in/match binding - keeps the object alive (it
-// is leaked, exactly as before 1.0.4).
-struct StrLocalEscapeScan {
-    const std::string& name;
-    bool escaped = false;
-
-    explicit StrLocalEscapeScan(const std::string& n) : name(n) {}
-
-    bool mentions(const ExprPtr& e) const { return ParamWriteScan(name).mentions(e); }
-    bool rooted(const ExprPtr& e) const { return ParamWriteScan(name).rootedAtName(e); }
-
-    void expr(const ExprPtr& e) {
-        if (!e || escaped) return;
-        switch (e->kind) {
-            case ExprKind::InterpString: {
-                auto in = std::static_pointer_cast<InterpStringExpr>(e);
-                for (const ExprPtr& part : in->exprs) expr(part);
-                return;
-            }
-            case ExprKind::Unary: {
-                auto u = std::static_pointer_cast<UnaryExpr>(e);
-                if (u->op == Tok::Amp && rooted(u->operand)) { escaped = true; return; }
-                expr(u->operand);
-                return;
-            }
-            case ExprKind::Binary: {
-                auto b = std::static_pointer_cast<BinaryExpr>(e);
-                expr(b->lhs);
-                expr(b->rhs);
-                return;
-            }
-            case ExprKind::Call: {
-                auto c = std::static_pointer_cast<CallExpr>(e);
-                if (c->callee && c->callee->kind == ExprKind::Member) {
-                    auto m = std::static_pointer_cast<MemberExpr>(c->callee);
-                    // c_str()/char_at() hand out a raw pointer into the buffer.
-                    if (m->name == "c_str" || m->name == "char_at" || m->name == "chars" ||
-                        m->name == "data") {
-                        if (mentions(m->base)) { escaped = true; return; }
-                    }
-                    expr(m->base);   // a method receiver is a read
-                } else {
-                    expr(c->callee);
-                }
-                for (const ExprPtr& a : c->args) {
-                    if (mentions(a)) { escaped = true; return; }   // passed to a function
-                    expr(a);
-                }
-                return;
-            }
-            case ExprKind::Index: {
-                auto ix = std::static_pointer_cast<IndexExpr>(e);
-                expr(ix->base);
-                expr(ix->index);
-                return;
-            }
-            case ExprKind::Member: expr(std::static_pointer_cast<MemberExpr>(e)->base); return;
-            case ExprKind::Cast: expr(std::static_pointer_cast<CastExpr>(e)->expr); return;
-            case ExprKind::StructInit: {
-                auto si = std::static_pointer_cast<StructInitExpr>(e);
-                for (const FieldInit& f : si->fields) {
-                    if (mentions(f.value)) { escaped = true; return; }
-                    expr(f.value);
-                }
-                return;
-            }
-            default: return;
-        }
-    }
-
-    void block(const BlockPtr& b) {
-        if (!b || escaped) return;
-        for (const StmtPtr& s : b->stmts) {
-            stmt(s);
-            if (escaped) return;
-        }
-    }
-
-    void stmt(const StmtPtr& s) {
-        if (!s || escaped) return;
-        switch (s->kind) {
-            case StmtKind::Let: {
-                auto let = std::static_pointer_cast<LetStmt>(s);
-                if (mentions(let->init)) { escaped = true; return; }
-                expr(let->init);
-                return;
-            }
-            case StmtKind::ExprStmt:
-                expr(std::static_pointer_cast<ExprStmt>(s)->expr);
-                return;
-            case StmtKind::Assign: {
-                auto a = std::static_pointer_cast<AssignStmt>(s);
-                // `s = ...` / `s += ...` keeps the object inside the binding;
-                // writing `s` into anything else lets it out.
-                if (mentions(a->target)) { escaped = true; return; }
-                if (!rooted(a->target) && mentions(a->value)) {
-                    // `x = s.len()` / `x = s.substr(1)` read the string through a
-                    // method call; only a value that really hands the binding
-                    // out escapes.
-                    bool readOnly = false;
-                    if (a->value && a->value->kind == ExprKind::Call) {
-                        auto c = std::static_pointer_cast<CallExpr>(a->value);
-                        if (c->callee && c->callee->kind == ExprKind::Member) {
-                            auto m = std::static_pointer_cast<MemberExpr>(c->callee);
-                            if (m->base && m->base->kind == ExprKind::Ident &&
-                                std::static_pointer_cast<IdentExpr>(m->base)->name == name &&
-                                m->name != "c_str" && m->name != "char_at" && m->name != "chars" &&
-                                m->name != "data") {
-                                readOnly = true;
-                                for (const ExprPtr& arg : c->args) {
-                                    if (mentions(arg)) readOnly = false;
-                                }
-                            }
-                        }
-                    }
-                    if (!readOnly) { escaped = true; return; }
-                }
-                expr(a->target);
-                expr(a->value);
-                return;
-            }
-            case StmtKind::If: {
-                auto f = std::static_pointer_cast<IfStmt>(s);
-                expr(f->cond);
-                block(f->thenBlock);
-                for (const auto& elif : f->elifs) {
-                    expr(elif.first);
-                    block(elif.second);
-                }
-                block(f->elseBlock);
-                return;
-            }
-            case StmtKind::While: {
-                auto w = std::static_pointer_cast<WhileStmt>(s);
-                expr(w->cond);
-                block(w->body);
-                return;
-            }
-            case StmtKind::For: {
-                auto f = std::static_pointer_cast<ForStmt>(s);
-                stmt(f->init);
-                expr(f->cond);
-                stmt(f->step);
-                block(f->body);
-                return;
-            }
-            case StmtKind::ForIn: {
-                auto f = std::static_pointer_cast<ForInStmt>(s);
-                if (mentions(f->iterable) || f->varName == name) { escaped = true; return; }
-                expr(f->iterable);
-                block(f->body);
-                return;
-            }
-            case StmtKind::Return: {
-                auto r = std::static_pointer_cast<ReturnStmt>(s);
-                if (mentions(r->value)) { escaped = true; return; }
-                expr(r->value);
-                return;
-            }
-            case StmtKind::Match: {
-                auto m = std::static_pointer_cast<MatchStmt>(s);
-                if (mentions(m->value)) { escaped = true; return; }
-                expr(m->value);
-                for (const CaseClause& clause : m->cases) {
-                    if (clause.pattern.bindingName == name) { escaped = true; return; }
-                    block(clause.body);
-                }
-                block(m->defaultBlock);
-                return;
-            }
-            default: return;
-        }
-    }
-};
-
-// True when the whole function body only reads `name`, so the binding can be
-// released at the end of its block.
-bool strLocalCanRelease(const FuncInfo& fn, const std::string& name) {
+// MKOD 1.0.6 stage 1b: true when the `let name` binding is never written after
+// its declaration and no inner scope declares the same name (a `let` binding of
+// a string literal can then hold the pinned literal itself).
+bool letIsReadOnly(const FuncInfo& fn, const std::string& name, const SemaResult* sema) {
     if (name.empty() || !fn.decl || !fn.decl->body) return false;
-    StrLocalEscapeScan scan(name);
+    ParamWriteScan scan(name, sema);
     scan.block(fn.decl->body);
-    return !scan.escaped;
+    return !scan.written && scan.declarations == 1;
 }
+
+// MKOD 1.0.6: a value a function returns is either a fresh object the function
+// created or an object somebody else already owns (a shared parameter, a
+// global, a field, an array element, a payload of an Option/Result). Only the
+// first kind can be handed to the caller: a borrowed return keeps its owner.
+bool returnIsFreshValue(const ExprPtr& value) {
+    if (!value) return true;
+    switch (value->kind) {
+        case ExprKind::Call:
+        case ExprKind::StructInit:
+        case ExprKind::InterpString:
+        case ExprKind::Binary:
+        case ExprKind::Lambda:
+        case ExprKind::String:
+            return true;
+        default:
+            return false;
+    }
+}
+
+
 
 class NativeCompiler {
 public:
@@ -854,7 +717,19 @@ public:
     NativeResult run();
 
 private:
-    struct Local { std::string name; int offset = 0; TypePtr type; };
+    // MKOD 1.0.6: `release` marks a binding whose heap object is released when
+    // its scope ends (see localCanRelease).
+    struct Local {
+        std::string name;
+        int offset = 0;
+        TypePtr type;
+        bool release = false;
+    };
+    // MKOD 1.0.6: one entry per open block; `localMark` is the first local that
+    // belongs to the block, so leaving it releases exactly those bindings.
+    struct BlockScope {
+        size_t localMark = 0;
+    };
     struct JumpFix { size_t dispOffset = 0; int label = 0; };
     struct CallFix { size_t dispOffset = 0; const FuncInfo* target = nullptr; };
     struct AddrFix { size_t dispOffset = 0; const FuncInfo* target = nullptr; };
@@ -862,6 +737,9 @@ private:
     struct StringFix { size_t dispOffset = 0; int index = 0; };
     struct GlobalFix { size_t dispOffset = 0; int index = 0; };
     struct LitSlotFix { size_t dispOffset = 0; int index = 0; };
+    // MKOD 1.0.6 stage 1b: a block slot descriptor lives in .data and is
+    // referenced by a RIP-relative load, exactly like an interned string.
+    struct DescFix { size_t dispOffset = 0; int index = 0; };
 
     // MKOD 1.0.2 speed work: where a string value came from. `Fresh` values are
     // owned by the current expression (a literal slot, a runtime helper result
@@ -872,7 +750,11 @@ private:
     // a clone is safe too.
     enum class StrOrigin { Unknown, Fresh, Shared, Immutable };
 
-    enum class LMode { Slot64, Raw, StringObj, StructBlock };
+    // MKOD 1.0.6 stage 1b: `StructOwned` is a struct value that lives inline in a
+    // heap block the program owns (an array element or `self`), so a store
+    // replaces its fields (releasing the old ones); `StructBlock` is a struct in
+    // foreign memory (`*p`, `p[i]`), where a store leaves the old contents alone.
+    enum class LMode { Slot64, Raw, StringObj, StructBlock, StructOwned };
     struct LValue { LMode mode = LMode::Slot64; TypePtr type; };
 
     bool fail(const std::string& message) {
@@ -1124,6 +1006,17 @@ private:
     int internImport(const std::string& dllName, const std::string& functionName);
     int internString(const std::string& text);
     int internLitSlot(const std::string& text);
+    // MKOD 1.0.6 stage 1b: block slot descriptors (see the runtime's ObjHeader).
+    int internDesc(const std::vector<int64_t>& words);
+    int descForType(const TypePtr& type);
+    int descForEnumVariant(const TypePtr& type, int variant);
+    int descForCaptureList(const std::vector<CaptureInfo>& caps);
+    int descForRange();
+    int descForInterface();
+    int descForClosure();
+    void emitNewArray(const TypePtr& arrayType);
+    void emitDescArgIndex(int index, int slot);
+    void emitDescArg(const TypePtr& type, int slot);
     StrOrigin origin_ = StrOrigin::Unknown;
     void emitCallImport(int slot);
     void emitCallFunction(const FuncInfo* target);
@@ -1133,6 +1026,10 @@ private:
     int allocLocal(const std::string& name, const TypePtr& type);
     int allocTemp();
     int findLocal(const std::string& name) const;
+    // MKOD 1.0.6: true when `name` is a local declared as `ref T` (a `ref`
+    // parameter). Its slot holds the address of the caller's variable, so a read
+    // dereferences it and a store writes through it.
+    bool localIsReference(const std::string& name) const;
     const GlobalInfo* lookupGlobal(const std::string& emitName) const;
 
     int beginCall(int nArgs);
@@ -1148,12 +1045,16 @@ private:
     void emitSiteArg(const std::string& key, int slot);
     template <class Fill>
     void runtimeCall(const char* name, int nArgs, Fill&& fill) {
+        if (traceCalls_ != nullptr) traceCalls_->push_back(name);
         const int area = beginCall(nArgs);
         fill();
         loadIntArgs(nArgs);
         emitCallImport(internImport("mkod_rt.dll", name));
         endCall(area);
     }
+    // MKOD 1.0.6 debugging aid: MKOD_TRACE_CALLS=1 prints the runtime calls the
+    // code generator emitted, in order, to stderr.
+    std::vector<std::string>* traceCalls_ = nullptr;
     template <class Fill>
     void win64Call(const std::vector<TypePtr>& params, const TypePtr& ret,
                    const std::function<void()>& callTarget, Fill&& fill) {
@@ -1171,6 +1072,34 @@ private:
     bool compileEntry();
     bool compileBlock(const BlockPtr& block);
     bool compileStmt(const StmtPtr& stmt);
+    // MKOD 1.0.6: memory management. Every statement that can allocate runs
+    // between a temp mark and a temp release; bindings whose object nothing
+    // else can see are released when their scope ends and on every early exit.
+    bool compileStatementInScope(const StmtPtr& stmt);
+    bool stmtAllocates(const StmtPtr& stmt) const;
+    bool blockAllocates(const BlockPtr& block) const;
+    bool exprAllocates(const ExprPtr& expr) const;
+    bool localCanRelease(const FuncInfo& fn, const std::string& name, const TypePtr& type) const;
+    // MKOD 1.0.6: true when a `return` of this function can hand out an object
+    // the function does not own (a shared parameter, a global, a field or an
+    // element). The caller then keeps its hands off the result: it neither
+    // releases it at the end of the statement nor expects a private copy.
+    bool returnsBorrowed(const FuncInfo& fn) const;
+    mutable std::unordered_map<const FuncInfo*, bool> borrowedReturnCache_;
+    bool fnAllocates(const FuncInfo& fn) const;
+    mutable std::unordered_map<const FuncInfo*, bool> allocCache_;
+    mutable std::unordered_set<const FuncInfo*> allocInProgress_;
+    // MKOD 1.0.6 stage 1b: the function `fnAllocates` is examining, so its
+    // `return` statements are judged by that function's return type.
+    mutable const FuncInfo* allocTarget_ = nullptr;
+    bool typeIsOwning(const TypePtr& type) const;
+    void emitTempMarkToSlot(int slot);
+    void emitTempReleaseToSlot(int slot);
+    void emitKeepRax();
+    void emitTrackRax();
+    void emitOwnReleaseSlot(int slot);
+    void emitReleaseLocalsFrom(size_t fromIndex, int exceptIndex = -1);
+    void emitReleaseTempsForExit();
     bool compileIf(const IfStmt& stmt);
     bool compileWhile(const WhileStmt& stmt);
     bool compileFor(const ForStmt& stmt);
@@ -1191,11 +1120,15 @@ private:
     bool compileCondition(const ExprPtr& cond, int falseLabel);
     bool compileUnary(const UnaryExpr& unary);
     bool compileCall(const CallExpr& call);
+    // MKOD 1.0.6: `move(x)` - the object leaves the binding.
+    bool compileMove(const std::shared_ptr<CallExpr>& call);
     bool canInlineTiny(const FuncInfo* fn);
     bool inlineTiny(const FuncInfo* fn, const std::vector<int>& slots);
     bool compileBuiltinCall(const CallExpr& call, const BuiltinCall& builtin);
     // MKOD 1.0.5 stage 4: Option<T> / Result<T, E> constructors, methods and `?`.
     bool compileOptionBuiltin(const CallExpr& call, const BuiltinCall& builtin);
+    // MKOD 1.0.6 stage 3: Box<T> / Rc<T> / Weak<T> methods.
+    bool compileHeapBuiltin(const CallExpr& call, const BuiltinCall& builtin);
     bool compileCtorValue(const Expr* node, const std::string& op, const ExprPtr& arg);
     bool compileTry(const std::shared_ptr<TryExpr>& t);
     bool compileAssign(const std::shared_ptr<AssignStmt>& assign);
@@ -1251,6 +1184,9 @@ private:
     std::vector<GlobalFix> globalFixes_;
     std::vector<LitSlotFix> litSlotFixes_;
     std::vector<std::string> litSlotText_;   // interned text of each literal slot
+    std::vector<DescFix> descFixes_;
+    std::vector<std::vector<int64_t>> descs_;   // slot descriptors of blocks
+    std::unordered_map<std::string, int> descIndex_;
 
     std::vector<ImportDll> imports_;
     std::vector<ImportSlot> importSlots_;
@@ -1269,6 +1205,20 @@ private:
     std::vector<uint32_t> stringRvas_;  // -g map: data RVA of each interned string
     std::vector<Local> locals_;
     std::vector<std::pair<int, int>> loopStack_;
+    // MKOD 1.0.6: temp scope bookkeeping. `scopes_` mirrors the open blocks,
+    // `loopTempMarkSlot_` / `loopBodyLocalMark_` / `loopVarLocalMark_` are
+    // parallel to `loopStack_` and let `break` / `continue` release exactly the
+    // bindings and temporaries of the loop body.
+    std::vector<BlockScope> scopes_;
+    std::vector<int> loopTempMarkSlot_;
+    std::vector<size_t> loopBodyLocalMark_;
+    std::vector<size_t> loopVarLocalMark_;
+    int funcTempMarkSlot_ = -1;
+    int stmtTempMarkSlot_ = -1;
+    // Number of parameter (and environment) locals of the function being
+    // compiled: `return p` on one of them gives the object to the caller, so
+    // the shared function exit must not release it as a local.
+    size_t paramLocalCount_ = 0;
     int returnLabel_ = -1;
     int stackWords_ = 0;
     int maxLocalOffset_ = 0;
@@ -1289,6 +1239,701 @@ private:
     bool writePe();
     bool writeDebugMap();
 };
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.6: memory management.
+//
+// A value of an owning type (`str`, `[T]`, struct, closure, Option/Result,
+// enum with data, interface box, range) lives in its own heap object. Two
+// mechanisms release those objects:
+//
+//   * temporaries: every statement that can allocate runs between
+//     `mk_nat_temp_mark` and `mk_nat_temp_release`; an object created in
+//     between is released at the end of the statement unless it became the
+//     content of a binding, a struct field, an array element or a return value
+//     (`mk_nat_temp_keep` takes it off the temp list);
+//   * bindings: a local (or a `for ... in` variable) whose every use is a read
+//     is released when its block ends and on every early exit - `return`,
+//     `break`, `continue`, `?`. A binding that hands out a raw pointer (`&s`,
+//     `s as ptr u8`), passes its value to a function or loses it through an
+//     interface box keeps its object alive: those cases are never released
+//     (they leak, exactly like every binding did in MKOD 1.0.5).
+//
+// `return s` moves the object to the caller instead of releasing it, so
+// returning a local costs no copy. Values stored into a field or an array
+// element are copied (`cloneValue`), which is why a stored value never aliases
+// the binding it came from.
+// ---------------------------------------------------------------------------
+// True when some `return` of the function (or of a nested block / closure in
+// it) hands out a borrowed object. The scan lives in NativeCompiler: it needs
+// the escape analysis to tell a private binding (moved out) from a shared one.
+bool NativeCompiler::returnsBorrowed(const FuncInfo& fn) const {
+    auto found = borrowedReturnCache_.find(&fn);
+    if (found != borrowedReturnCache_.end()) return found->second;
+    bool borrowed = false;
+    struct Scan {
+        const NativeCompiler* self;
+        const FuncInfo* fn;
+        bool* borrowed;
+
+        bool paramIsCloned(const std::string& name) const {
+            for (const ParamInfo& p : fn->params) {
+                if (p.name != name) continue;
+                // MKOD 1.0.6 stage 1b: `self` is never cloned (it is the
+                // receiver's own block), so `return self` hands out a borrowed
+                // object like any other shared parameter.
+                if (p.isSelf) return false;
+                if (self->isStructTypeOf(p.type)) return true;
+                if (self->isStringTypeOf(p.type)) return !paramIsReadOnly(*fn, p.name, &self->sema_);
+                return false;
+            }
+            return false;
+        }
+        bool isParam(const std::string& name) const {
+            for (const ParamInfo& p : fn->params) {
+                if (p.name == name) return true;
+            }
+            return false;
+        }
+        // A value the function created itself, or a private binding it moves
+        // out, belongs to nobody else; everything else keeps its owner.
+        bool fresh(const ExprPtr& value) const {
+            if (!value) return true;
+            if (returnIsFreshValue(value)) return true;
+            if (value->kind != ExprKind::Ident) return false;
+            auto id = std::static_pointer_cast<IdentExpr>(value);
+            if (isParam(id->name)) return paramIsCloned(id->name);
+            // A global and a captured variable belong to someone else.
+            if (self->sema_.identNames.count(id.get()) != 0) return false;
+            if (self->sema_.captureIndex.count(value.get()) != 0) return false;
+            return self->localCanRelease(*fn, id->name, makeStringType());
+        }
+        void block(const BlockPtr& b) {
+            if (!b || *borrowed) return;
+            for (const StmtPtr& stmt : b->stmts) {
+                if (!stmt || *borrowed) return;
+                this->stmt(stmt);
+            }
+        }
+        void expr(const ExprPtr& e) {
+            if (!e || *borrowed) return;
+            if (e->kind == ExprKind::MatchExpr) {
+                auto match = std::static_pointer_cast<MatchExpr>(e);
+                for (const auto& arm : match->cases) expr(arm.second);
+                expr(match->defaultExpr);
+            }
+            // A lambda runs later: its own returns do not borrow from here.
+        }
+        void stmt(const StmtPtr& s) {
+            if (!s || *borrowed) return;
+            switch (s->kind) {
+                case StmtKind::Return: {
+                    auto ret = std::static_pointer_cast<ReturnStmt>(s);
+                    if (!fresh(ret->value)) *borrowed = true;
+                    return;
+                }
+                case StmtKind::Let: {
+                    auto let = std::static_pointer_cast<LetStmt>(s);
+                    expr(let->init);
+                    return;
+                }
+                case StmtKind::ExprStmt: {
+                    auto es = std::static_pointer_cast<ExprStmt>(s);
+                    expr(es->expr);
+                    return;
+                }
+                case StmtKind::Assign: {
+                    auto assign = std::static_pointer_cast<AssignStmt>(s);
+                    expr(assign->value);
+                    return;
+                }
+                case StmtKind::If: {
+                    auto branch = std::static_pointer_cast<IfStmt>(s);
+                    expr(branch->cond);
+                    block(branch->thenBlock);
+                    for (const auto& elif : branch->elifs) block(elif.second);
+                    block(branch->elseBlock);
+                    return;
+                }
+                case StmtKind::While: {
+                    auto loop = std::static_pointer_cast<WhileStmt>(s);
+                    expr(loop->cond);
+                    block(loop->body);
+                    return;
+                }
+                case StmtKind::For: {
+                    auto loop = std::static_pointer_cast<ForStmt>(s);
+                    stmt(loop->init);
+                    stmt(loop->step);
+                    block(loop->body);
+                    return;
+                }
+                case StmtKind::ForIn: {
+                    auto loop = std::static_pointer_cast<ForInStmt>(s);
+                    block(loop->body);
+                    return;
+                }
+                case StmtKind::Match: {
+                    auto match = std::static_pointer_cast<MatchStmt>(s);
+                    expr(match->value);
+                    for (const auto& clause : match->cases) block(clause.body);
+                    block(match->defaultBlock);
+                    return;
+                }
+                case StmtKind::Defer: {
+                    auto d = std::static_pointer_cast<DeferStmt>(s);
+                    stmt(d->stmt);
+                    return;
+                }
+                default:
+                    return;
+            }
+        }
+    };
+    if (fn.decl && fn.decl->body) {
+        Scan scan{this, &fn, &borrowed};
+        scan.block(fn.decl->body);
+    }
+    borrowedReturnCache_[&fn] = borrowed;
+    return borrowed;
+}
+
+bool NativeCompiler::typeIsOwning(const TypePtr& type) const {
+    if (!type) return false;
+    switch (type->kind) {
+        case TypeKind::String:
+        case TypeKind::Array:
+        case TypeKind::Struct:
+        case TypeKind::Function:
+        case TypeKind::Option:
+        case TypeKind::Result:
+        case TypeKind::Interface:
+        case TypeKind::Range:
+        case TypeKind::Box:
+        case TypeKind::Rc:
+        case TypeKind::Weak:
+            return true;
+        case TypeKind::Enum:
+            return isPayloadEnum(type);
+        default:
+            return false;
+    }
+}
+
+void NativeCompiler::emitTempMarkToSlot(int slot) {
+    runtimeCall("mk_nat_temp_mark", 0, []() {});
+    storeRaxLocal(slot);
+}
+
+void NativeCompiler::emitTempReleaseToSlot(int slot) {
+    runtimeCall("mk_nat_temp_release", 1, [&]() { loadRaxLocal(slot); putArg(0); });
+}
+
+void NativeCompiler::emitKeepRax() {
+    // The call clobbers RAX; every caller keeps the value in RAX across it.
+    pushRax();
+    runtimeCall("mk_nat_temp_keep", 1, [&]() { putArg(0); });
+    popRax();
+}
+
+void NativeCompiler::emitTrackRax() {
+    // Idempotent in the runtime: an object already on the temp list (or a
+    // pinned literal) is left alone, and RAX keeps the value.
+    pushRax();
+    runtimeCall("mk_nat_temp_track", 1, [&]() { putArg(0); });
+    popRax();
+}
+
+void NativeCompiler::emitOwnReleaseSlot(int slot) {
+    loadRaxLocal(slot);
+    runtimeCall("mk_nat_own_release", 1, [&]() { putArg(0); });
+}
+
+void NativeCompiler::emitReleaseLocalsFrom(size_t fromIndex, int exceptIndex) {
+    if (currentFunction_ == nullptr || inlineDepth_ > 0) return;
+    for (size_t i = locals_.size(); i > fromIndex; --i) {
+        const Local& local = locals_[i - 1];
+        if (!local.release) continue;
+        if (static_cast<int>(i - 1) == exceptIndex) continue;
+        emitOwnReleaseSlot(local.offset);
+    }
+}
+
+void NativeCompiler::emitReleaseTempsForExit() {
+    if (funcTempMarkSlot_ >= 0) emitTempReleaseToSlot(funcTempMarkSlot_);
+}
+
+// True for an expression that may create a heap object (a call, an interpolated
+// string, a string concatenation, a struct literal, a closure, a match
+// expression, `?`, or a conversion to `str`). Only statements that contain one
+// are bracketed by a runtime temp mark, which keeps `for i in 1..n: total += i`
+// free of runtime calls.
+bool NativeCompiler::exprAllocates(const ExprPtr& expr) const {
+    if (!expr) return false;
+    switch (expr->kind) {
+        case ExprKind::InterpString:
+        case ExprKind::StructInit:
+        case ExprKind::Lambda:
+        case ExprKind::MatchExpr:
+        case ExprKind::Try:
+            return true;
+        case ExprKind::Call: {
+            // MKOD 1.0.6: a call to a function whose body creates no heap
+            // object (`echo(s)`, `sized(s)`, a pure accessor) allocates nothing
+            // either, so the statement around it needs no temp mark at all.
+            auto call = std::static_pointer_cast<CallExpr>(expr);
+            if (exprAllocates(call->callee)) return true;
+            for (const ExprPtr& arg : call->args) {
+                if (exprAllocates(arg)) return true;
+            }
+            // MKOD 1.0.6 stage 1b: a builtin that does not hand out an owning
+            // value (`len`, `to_i32`, `starts_with`, `push`, `clear`, ...) leaves
+            // nothing on the temp list, so `total += sized(a) + sized(b)` in a
+            // tight loop needs no mark and no release either.
+            if (sema_.builtinCtors.count(call.get()) != 0) return true;
+            if (sema_.builtinCalls.count(call.get()) != 0) {
+                TypePtr result = sema_.typeOf(expr.get());
+                return result != nullptr && typeIsOwning(result);
+            }
+            auto found = sema_.calls.find(call.get());
+            if (found != sema_.calls.end()) {
+                const CallTarget& target = found->second;
+                const TypePtr result = sema_.typeOf(expr.get());
+                const bool direct = target.kind == CallTarget::Kind::Function ||
+                                    target.kind == CallTarget::Kind::Method ||
+                                    target.kind == CallTarget::Kind::InterfaceMethod;
+                if (direct && target.func != nullptr) {
+                    // Only the call whose fresh result the caller takes over (the
+                    // `emitTrackRax` case in compileExpr) leaves an object on the
+                    // calling statement's temp list; everything else the callee
+                    // created it already released at its own exit.
+                    return typeIsOwning(result) && fnAllocates(*target.func) &&
+                           !returnsBorrowed(*target.func);
+                }
+                if (target.kind == CallTarget::Kind::Indirect) return false;
+                return typeIsOwning(result);
+            }
+            return true;
+        }
+        case ExprKind::Await:
+            return exprAllocates(std::static_pointer_cast<AwaitExpr>(expr)->expr);
+        case ExprKind::Unary:
+            return exprAllocates(std::static_pointer_cast<UnaryExpr>(expr)->operand);
+        case ExprKind::Binary: {
+            auto bin = std::static_pointer_cast<BinaryExpr>(expr);
+            TypePtr type = sema_.typeOf(expr.get());
+            if (type && (isStringTypeOf(type) || isArrayTypeOf(type))) return true;
+            return exprAllocates(bin->lhs) || exprAllocates(bin->rhs);
+        }
+        case ExprKind::Index: {
+            auto index = std::static_pointer_cast<IndexExpr>(expr);
+            return exprAllocates(index->base) || exprAllocates(index->index);
+        }
+        case ExprKind::Member:
+            return exprAllocates(std::static_pointer_cast<MemberExpr>(expr)->base);
+        case ExprKind::Cast: {
+            auto cast = std::static_pointer_cast<CastExpr>(expr);
+            if (sema_.convOf(expr.get()) == ConvKind::Str) return true;
+            TypePtr type = sema_.typeOf(expr.get());
+            TypePtr from = sema_.typeOf(cast->expr.get());
+            if (type && from && isStringTypeOf(type) && !isStringTypeOf(from)) return true;
+            return exprAllocates(cast->expr);
+        }
+        default:
+            return false;
+    }
+}
+
+// MKOD 1.0.6: true when the body of `fn` can create a heap object. A function
+// that never does (a getter, a comparison helper, `echo(s)`) costs its caller
+// no temp mark and no release. A function without a visible body is assumed to
+// allocate, and so is one that is already being examined (recursion).
+bool NativeCompiler::fnAllocates(const FuncInfo& fn) const {
+    auto found = allocCache_.find(&fn);
+    if (found != allocCache_.end()) return found->second;
+    if (!allocInProgress_.insert(&fn).second) return true;
+    bool allocates = true;
+    if (!fn.isExtern && fn.decl && fn.decl->body) {
+        allocates = false;
+        const FuncInfo* saved = allocTarget_;
+        allocTarget_ = &fn;
+        for (const StmtPtr& stmt : fn.decl->body->stmts) {
+            if (stmtAllocates(stmt)) {
+                allocates = true;
+                break;
+            }
+        }
+        allocTarget_ = saved;
+    }
+    allocInProgress_.erase(&fn);
+    allocCache_[&fn] = allocates;
+    return allocates;
+}
+
+bool NativeCompiler::blockAllocates(const BlockPtr& block) const {
+    if (!block) return false;
+    for (const StmtPtr& stmt : block->stmts) {
+        if (stmtAllocates(stmt)) return true;
+    }
+    return false;
+}
+
+bool NativeCompiler::stmtAllocates(const StmtPtr& stmt) const {
+    if (!stmt) return false;
+    switch (stmt->kind) {
+        case StmtKind::Let: {
+            auto let = std::static_pointer_cast<LetStmt>(stmt);
+            // MKOD 1.0.6: the binding's own copy is taken off the temp list by
+            // `mk_nat_temp_keep`, so only an init expression that allocates
+            // needs a temp mark around the statement.
+            return exprAllocates(let->init);
+        }
+        case StmtKind::ExprStmt:
+            return exprAllocates(std::static_pointer_cast<ExprStmt>(stmt)->expr);
+        case StmtKind::Assign: {
+            auto assign = std::static_pointer_cast<AssignStmt>(stmt);
+            // The copy an assignment stores is kept by compileAssign, so only
+            // the value expression can leave temporaries behind.
+            return exprAllocates(assign->value) || exprAllocates(assign->target);
+        }
+        case StmtKind::If: {
+            auto s = std::static_pointer_cast<IfStmt>(stmt);
+            if (exprAllocates(s->cond) || blockAllocates(s->thenBlock) || blockAllocates(s->elseBlock))
+                return true;
+            for (const auto& elif : s->elifs) {
+                if (exprAllocates(elif.first) || blockAllocates(elif.second)) return true;
+            }
+            return false;
+        }
+        case StmtKind::While: {
+            auto s = std::static_pointer_cast<WhileStmt>(stmt);
+            return exprAllocates(s->cond) || blockAllocates(s->body);
+        }
+        case StmtKind::For: {
+            auto s = std::static_pointer_cast<ForStmt>(stmt);
+            return stmtAllocates(s->init) || exprAllocates(s->cond) || stmtAllocates(s->step) ||
+                   blockAllocates(s->body);
+        }
+        case StmtKind::ForIn: {
+            auto s = std::static_pointer_cast<ForInStmt>(stmt);
+            return exprAllocates(s->iterable) || blockAllocates(s->body);
+        }
+        case StmtKind::Return: {
+            auto s = std::static_pointer_cast<ReturnStmt>(stmt);
+            // MKOD 1.0.6 stage 1b: while `fnAllocates` examines another function
+            // the return type is that function's, not the one being compiled. An
+            // owning return type means the caller may receive a fresh object; the
+            // statement bracket around the `return` only needs a mark when the
+            // value expression itself allocates.
+            const FuncInfo* owner = allocTarget_ != nullptr ? allocTarget_ : currentFunction_;
+            TypePtr type = owner ? owner->ret : nullptr;
+            if (exprAllocates(s->value)) return true;
+            return allocTarget_ != nullptr && typeIsOwning(type);
+        }
+        case StmtKind::Match: {
+            auto s = std::static_pointer_cast<MatchStmt>(stmt);
+            if (exprAllocates(s->value) || blockAllocates(s->defaultBlock)) return true;
+            for (const CaseClause& clause : s->cases) {
+                if (blockAllocates(clause.body)) return true;
+            }
+            return false;
+        }
+        case StmtKind::Defer:
+            return stmtAllocates(std::static_pointer_cast<DeferStmt>(stmt)->stmt);
+        default:
+            return false;
+    }
+}
+
+// MKOD 1.0.6: can the binding `name` be released when its scope ends? Every
+// use must be a plain read: no `&name`, no raw pointer conversion (`name as ptr
+// u8`, `name as ptr`), no `name` passed as a function argument and no interface
+// box around it. Indexing, field reads, comparisons, interpolation, string and
+// array methods and stores (`let y = name`, `x = name`) are reads: every store
+// copies the value, so the copy is what escapes, not the binding.
+bool NativeCompiler::localCanRelease(const FuncInfo& fn, const std::string& name,
+                                     const TypePtr& type) const {
+    if (name.empty() || !fn.decl || !fn.decl->body) return false;
+    if (name.rfind("__", 0) == 0) return false;
+    if (!typeIsOwning(type)) return false;
+    struct Scan {
+        const NativeCompiler* self;
+        const std::string& name;
+        bool escaped = false;
+        // MKOD 1.0.6 stage 1b: how many places declare a binding with this name
+        // (the binding itself, a `for .. in` variable, a pattern binding).
+        int declarations = 0;
+
+        const SemaResult& sema() const { return self->sema_; }
+
+        bool mentions(const ExprPtr& e) const {
+            if (!e) return false;
+            switch (e->kind) {
+                case ExprKind::Ident:
+                    return std::static_pointer_cast<IdentExpr>(e)->name == name;
+                case ExprKind::InterpString: {
+                    auto in = std::static_pointer_cast<InterpStringExpr>(e);
+                    for (const ExprPtr& part : in->exprs) {
+                        if (mentions(part)) return true;
+                    }
+                    return false;
+                }
+                case ExprKind::Unary:
+                    return mentions(std::static_pointer_cast<UnaryExpr>(e)->operand);
+                case ExprKind::Binary: {
+                    auto bin = std::static_pointer_cast<BinaryExpr>(e);
+                    return mentions(bin->lhs) || mentions(bin->rhs);
+                }
+                case ExprKind::Call: {
+                    auto call = std::static_pointer_cast<CallExpr>(e);
+                    if (mentions(call->callee)) return true;
+                    for (const ExprPtr& arg : call->args) {
+                        if (mentions(arg)) return true;
+                    }
+                    return false;
+                }
+                case ExprKind::Index: {
+                    auto index = std::static_pointer_cast<IndexExpr>(e);
+                    return mentions(index->base) || mentions(index->index);
+                }
+                case ExprKind::Member:
+                    return mentions(std::static_pointer_cast<MemberExpr>(e)->base);
+                case ExprKind::Cast:
+                    return mentions(std::static_pointer_cast<CastExpr>(e)->expr);
+                case ExprKind::StructInit: {
+                    auto init = std::static_pointer_cast<StructInitExpr>(e);
+                    for (const FieldInit& field : init->fields) {
+                        if (mentions(field.value)) return true;
+                    }
+                    return false;
+                }
+                case ExprKind::MatchExpr: {
+                    auto match = std::static_pointer_cast<MatchExpr>(e);
+                    if (mentions(match->value)) return true;
+                    for (const auto& arm : match->cases) {
+                        if (arm.first.literal && mentions(arm.first.literal)) return true;
+                        if (arm.first.rangeHigh && mentions(arm.first.rangeHigh)) return true;
+                        if (arm.second && mentions(arm.second)) return true;
+                    }
+                    return mentions(match->defaultExpr);
+                }
+                case ExprKind::Try:
+                    return mentions(std::static_pointer_cast<TryExpr>(e)->expr);
+                case ExprKind::Await:
+                    return mentions(std::static_pointer_cast<AwaitExpr>(e)->expr);
+                default:
+                    // A lambda captures by value (cloneValue) and a literal
+                    // cannot mention a binding.
+                    return false;
+            }
+        }
+
+        // True when `e` is `name` itself or an element / field of it.
+        bool rooted(const ExprPtr& e) const {
+            if (!e) return false;
+            if (e->kind == ExprKind::Ident)
+                return std::static_pointer_cast<IdentExpr>(e)->name == name;
+            if (e->kind == ExprKind::Index)
+                return rooted(std::static_pointer_cast<IndexExpr>(e)->base);
+            if (e->kind == ExprKind::Member)
+                return rooted(std::static_pointer_cast<MemberExpr>(e)->base);
+            return false;
+        }
+
+        // A conversion of the binding itself (or of a value rooted at it, like
+        // `s.f`) into a raw pointer lets the alias out of the binding.
+        void checkRawConversion(const ExprPtr& value) {
+            if (!value || escaped) return;
+            const ConvKind conv = sema().convOf(value.get());
+            if (conv != ConvKind::CStr && conv != ConvKind::VoidPtr && conv != ConvKind::Data &&
+                conv != ConvKind::BytePtr) {
+                return;
+            }
+            // MKOD 1.0.6 stage 1b: a temporary that merely mentions the binding
+            // (an interpolation, a concatenation, a call result) has an object of
+            // its own, so converting it is not an escape. An interface box owns a
+            // copy of the struct, so boxing the binding is not one either.
+            const ExprPtr source = value->kind == ExprKind::Cast
+                                       ? std::static_pointer_cast<CastExpr>(value)->expr
+                                       : value;
+            if (rooted(source)) escaped = true;
+        }
+
+        void expr(const ExprPtr& e) {
+            if (!e || escaped) return;
+            switch (e->kind) {
+                case ExprKind::InterpString: {
+                    auto in = std::static_pointer_cast<InterpStringExpr>(e);
+                    for (const ExprPtr& part : in->exprs) expr(part);
+                    return;
+                }
+                case ExprKind::Unary: {
+                    auto unary = std::static_pointer_cast<UnaryExpr>(e);
+                    if (unary->op == Tok::Amp && rooted(unary->operand)) {
+                        escaped = true;   // a raw pointer to the object
+                        return;
+                    }
+                    expr(unary->operand);
+                    return;
+                }
+                case ExprKind::Binary: {
+                    auto bin = std::static_pointer_cast<BinaryExpr>(e);
+                    expr(bin->lhs);
+                    expr(bin->rhs);
+                    return;
+                }
+                case ExprKind::Call: {
+                    auto call = std::static_pointer_cast<CallExpr>(e);
+                    // MKOD 1.0.6 stage 1b: passing the value to a function is a
+                    // read. The callee clones whatever it stores (a field, an
+                    // element, a global, a capture), a returned pointer stays
+                    // borrowed (`returnsBorrowed`), and a struct parameter is
+                    // copied at entry. A raw pointer conversion of the value
+                    // (`s as ptr u8`, `s as cstr`, `&s`) is still an escape:
+                    // that pointer may outlive the call.
+                    for (const ExprPtr& arg : call->args) {
+                        checkRawConversion(arg);
+                        expr(arg);
+                    }
+                    if (call->callee && call->callee->kind == ExprKind::Member) {
+                        auto member = std::static_pointer_cast<MemberExpr>(call->callee);
+                        expr(member->base);   // a method receiver is a read
+                        return;
+                    }
+                    expr(call->callee);
+                    return;
+                }
+                case ExprKind::Index: {
+                    auto index = std::static_pointer_cast<IndexExpr>(e);
+                    expr(index->base);
+                    expr(index->index);
+                    return;
+                }
+                case ExprKind::Member:
+                    expr(std::static_pointer_cast<MemberExpr>(e)->base);
+                    return;
+                case ExprKind::Cast: {
+                    checkRawConversion(e);
+                    expr(std::static_pointer_cast<CastExpr>(e)->expr);
+                    return;
+                }
+                case ExprKind::StructInit: {
+                    auto init = std::static_pointer_cast<StructInitExpr>(e);
+                    for (const FieldInit& field : init->fields) expr(field.value);
+                    return;
+                }
+                case ExprKind::MatchExpr: {
+                    auto match = std::static_pointer_cast<MatchExpr>(e);
+                    expr(match->value);
+                    for (const auto& arm : match->cases) {
+                        if (arm.second) expr(arm.second);
+                    }
+                    expr(match->defaultExpr);
+                    return;
+                }
+                case ExprKind::Try:
+                    expr(std::static_pointer_cast<TryExpr>(e)->expr);
+                    return;
+                case ExprKind::Await:
+                    expr(std::static_pointer_cast<AwaitExpr>(e)->expr);
+                    return;
+                default:
+                    return;
+            }
+        }
+
+        void block(const BlockPtr& b) {
+            if (!b || escaped) return;
+            for (const StmtPtr& stmt : b->stmts) {
+                this->stmt(stmt);
+                if (escaped) return;
+            }
+        }
+
+        void stmt(const StmtPtr& s) {
+            if (!s || escaped) return;
+            switch (s->kind) {
+                case StmtKind::Let: {
+                    auto let = std::static_pointer_cast<LetStmt>(s);
+                    checkRawConversion(let->init);
+                    expr(let->init);
+                    if (let->name == name) ++declarations;
+                    return;
+                }
+                case StmtKind::ExprStmt:
+                    expr(std::static_pointer_cast<ExprStmt>(s)->expr);
+                    return;
+                case StmtKind::Assign: {
+                    auto assign = std::static_pointer_cast<AssignStmt>(s);
+                    checkRawConversion(assign->value);
+                    expr(assign->target);
+                    expr(assign->value);
+                    return;
+                }
+                case StmtKind::If: {
+                    auto branch = std::static_pointer_cast<IfStmt>(s);
+                    expr(branch->cond);
+                    block(branch->thenBlock);
+                    for (const auto& elif : branch->elifs) {
+                        expr(elif.first);
+                        block(elif.second);
+                    }
+                    block(branch->elseBlock);
+                    return;
+                }
+                case StmtKind::While: {
+                    auto loop = std::static_pointer_cast<WhileStmt>(s);
+                    expr(loop->cond);
+                    block(loop->body);
+                    return;
+                }
+                case StmtKind::For: {
+                    auto loop = std::static_pointer_cast<ForStmt>(s);
+                    stmt(loop->init);
+                    expr(loop->cond);
+                    stmt(loop->step);
+                    block(loop->body);
+                    return;
+                }
+                case StmtKind::ForIn: {
+                    auto loop = std::static_pointer_cast<ForInStmt>(s);
+                    // MKOD 1.0.6 stage 1b: the declaration of the binding itself
+                    // (`for c in ...` when we are scanning `c`) is not an escape -
+                    // the loop variable is released at the end of every iteration.
+                    if (loop->varName == name) ++declarations;
+                    expr(loop->iterable);
+                    block(loop->body);
+                    return;
+                }
+                case StmtKind::Return: {
+                    auto ret = std::static_pointer_cast<ReturnStmt>(s);
+                    // `return s` moves the object out (the return path skips the
+                    // release), so only a raw pointer conversion escapes here.
+                    checkRawConversion(ret->value);
+                    expr(ret->value);
+                    return;
+                }
+                case StmtKind::Match: {
+                    auto match = std::static_pointer_cast<MatchStmt>(s);
+                    expr(match->value);
+                    for (const CaseClause& clause : match->cases) {
+                        if (clause.pattern.bindingName == name) ++declarations;
+                        block(clause.body);
+                    }
+                    block(match->defaultBlock);
+                    return;
+                }
+                case StmtKind::Defer:
+                    stmt(std::static_pointer_cast<DeferStmt>(s)->stmt);
+                    return;
+                default:
+                    return;
+            }
+        }
+    } scan{this, name};
+    scan.block(fn.decl->body);
+    return !scan.escaped;
+}
 
 int NativeCompiler::internImport(const std::string& dllName, const std::string& functionName) {
     const std::string key = lowerText(dllName) + "!" + functionName;
@@ -1326,6 +1971,131 @@ int NativeCompiler::internLitSlot(const std::string& text) {
     }
     litSlotText_.push_back(text);
     return static_cast<int>(litSlotText_.size() - 1);
+}
+
+// MKOD 1.0.6 stage 1b: "<file.mkod>:<line>:<col>|<fn>" for the runtime `*_at` helpers.
+int NativeCompiler::internDesc(const std::vector<int64_t>& words) {
+    std::string key;
+    for (int64_t word : words) {
+        key += std::to_string(word);
+        key += ',';
+    }
+    auto found = descIndex_.find(key);
+    if (found != descIndex_.end()) return found->second;
+    const int index = static_cast<int>(descs_.size());
+    descs_.push_back(words);
+    descIndex_[key] = index;
+    return index;
+}
+
+// Descriptor of a block type: slot 0 of the table is the slot count, slot 1 + i
+// is the kind of slot i (0 scalar, 2 an owned heap object).
+int NativeCompiler::descForType(const TypePtr& type) {
+    if (!type) return -1;
+    switch (type->kind) {
+        case TypeKind::Struct: {
+            const auto* info = static_cast<const StructInfo*>(type->decl);
+            const size_t slots = info == nullptr ? 0 : info->fields.size();
+            std::vector<int64_t> words;
+            words.push_back(static_cast<int64_t>(slots));
+            for (size_t i = 0; i < slots; ++i) {
+                words.push_back(typeIsOwning(info->fields[i].type) ? 2 : 0);
+            }
+            return internDesc(words);
+        }
+        case TypeKind::Function: {
+            // {code, environment}: the environment block is shared by every
+            // closure value that points at it.
+            return internDesc({2, 0, 1});
+        }
+        case TypeKind::Option: {
+            return internDesc({2, 0, typeIsOwning(type->elem) ? 2 : 0});
+        }
+        case TypeKind::Result: {
+            return internDesc({3, 0, typeIsOwning(type->elem) ? 2 : 0,
+                               typeIsOwning(type->elem2) ? 2 : 0});
+        }
+        case TypeKind::Interface: {
+            // {data, tag}: the box owns its copy of the struct.
+            return internDesc({2, 2, 0});
+        }
+        case TypeKind::Range:
+            return internDesc({2, 0, 0});
+        // MKOD 1.0.6 stage 3: a `Box<T>` is a one-slot block `{value}`; an
+        // `Rc<T>` control block is `{weak count, value}`. A `Weak<T>` handle is
+        // allocated by the runtime itself (see mk_nat_rc_downgrade).
+        case TypeKind::Box:
+            return internDesc({1, typeIsOwning(type->elem) ? 2 : 0});
+        case TypeKind::Rc:
+            return internDesc({2, 0, typeIsOwning(type->elem) ? 2 : 0});
+        default:
+            // A payload enum carries the descriptor of its variant in the block
+            // header (see descForEnumVariant); everything else is not a block.
+            return -1;
+    }
+}
+
+int NativeCompiler::descForEnumVariant(const TypePtr& type, int variant) {
+    if (!isPayloadEnum(type)) return -1;
+    const auto* info = static_cast<const EnumInfo*>(type->decl);
+    if (info == nullptr || variant < 0 || static_cast<size_t>(variant) >= info->variants.size())
+        return -1;
+    const VariantInfo& v = info->variants[static_cast<size_t>(variant)];
+    std::vector<int64_t> words;
+    words.push_back(1 + info->payloadSlots);
+    words.push_back(0);   // the tag
+    for (int i = 0; i < info->payloadSlots; ++i) {
+        const bool owning = static_cast<size_t>(i) < v.payloadTypes.size() &&
+                            typeIsOwning(v.payloadTypes[i]);
+        words.push_back(owning ? 2 : 0);
+    }
+    return internDesc(words);
+}
+
+int NativeCompiler::descForCaptureList(const std::vector<CaptureInfo>& caps) {
+    std::vector<int64_t> words;
+    words.push_back(static_cast<int64_t>(caps.size()));
+    for (const CaptureInfo& cap : caps) words.push_back(typeIsOwning(cap.type) ? 2 : 0);
+    return internDesc(words);
+}
+
+int NativeCompiler::descForRange() { return internDesc({2, 0, 0}); }
+
+int NativeCompiler::descForInterface() { return internDesc({2, 2, 0}); }
+
+int NativeCompiler::descForClosure() { return internDesc({2, 0, 1}); }
+
+// MKOD 1.0.6 stage 1b: a new array of struct values gets the descriptor of its
+// element struct, so its elements' owning fields are released with the array.
+void NativeCompiler::emitNewArray(const TypePtr& arrayType) {
+    TypePtr elem = arrayType ? arrayType->elem : nullptr;
+    const int kind = elementKind(elem);
+    if (isStructTypeOf(elem)) {
+        const int desc = descForType(elem);
+        runtimeCall("mk_nat_arr_new_desc", 2, [&]() {
+            movRegImm64(RAX, static_cast<uint64_t>(kind)); putArg(0);
+            emitDescArgIndex(desc, 1);
+        });
+        return;
+    }
+    runtimeCall("mk_nat_arr_new", 1, [&]() {
+        movRegImm64(RAX, static_cast<uint64_t>(kind)); putArg(0);
+    });
+}
+
+void NativeCompiler::emitDescArgIndex(int index, int slot) {
+    if (index < 0) {
+        xorEaxEax();
+        putArg(slot);
+        return;
+    }
+    const size_t at = leaRegRip(RAX);
+    descFixes_.push_back({at, index});
+    putArg(slot);
+}
+
+void NativeCompiler::emitDescArg(const TypePtr& type, int slot) {
+    emitDescArgIndex(descForType(type), slot);
 }
 
 // MKOD 1.0.2: "<file.mkod>:<line>:<col>|<fn>" for the runtime `*_at` helpers.
@@ -1377,8 +2147,9 @@ void NativeCompiler::emitLoadFuncAddress(const FuncInfo* target) {
     // MKOD 1.0.5 stage 5: a function value is a {code, env} fat pointer, so a
     // named function becomes a closure with a null environment.
     const int slot = allocTemp();
-    runtimeCall("mk_nat_alloc", 1, [&]() {
+    runtimeCall("mk_nat_block_alloc", 2, [&]() {
         movRegImm64(RAX, 16); putArg(0);
+        emitDescArgIndex(descForClosure(), 1);
     });
     storeRaxLocal(slot);
     const size_t at = leaRegRip(RAX);
@@ -1478,6 +2249,16 @@ int NativeCompiler::findLocal(const std::string& name) const {
     return -1;
 }
 
+bool NativeCompiler::localIsReference(const std::string& name) const {
+    for (size_t i = locals_.size(); i > 0; --i) {
+        if (locals_[i - 1].name == name) {
+            const TypePtr& type = locals_[i - 1].type;
+            return type != nullptr && type->kind == TypeKind::Reference;
+        }
+    }
+    return false;
+}
+
 const GlobalInfo* NativeCompiler::lookupGlobal(const std::string& emitName) const {
     auto found = globalsByEmit_.find(emitName);
     return found == globalsByEmit_.end() ? nullptr : found->second;
@@ -1536,12 +2317,35 @@ int NativeCompiler::elementKind(const TypePtr& elem) {
             return 6;
         case TypeKind::Float: return elem->bits <= 32 ? 8 : 9;
         case TypeKind::String: return 10;
+        case TypeKind::Struct: {
+            // MKOD 1.0.6: a struct element keeps its fields inline in the array
+            // (`kStructKindBase + slots` in the runtime), so `arr` is a
+            // contiguous run of field blocks and converts to `ptr T`.
+            const auto* info = static_cast<const StructInfo*>(elem->decl);
+            int slots = info == nullptr ? 1 : static_cast<int>(info->fields.size());
+            if (slots < 1) slots = 1;
+            return 100 + slots;
+        }
         case TypeKind::Enum: {
-            // MKOD 1.0.5 stage 3(b): an enum with data is a block pointer.
-            if (isPayloadEnum(elem)) return 11;
+            // MKOD 1.0.5 stage 3(b): an enum with data is a block pointer; the
+            // array owns those blocks since MKOD 1.0.6 stage 1b.
+            if (isPayloadEnum(elem)) return 12;
             TypePtr base = enumBase(elem);
             return base ? elementKind(base) : 5;
         }
+        case TypeKind::Array:
+        case TypeKind::Function:
+        case TypeKind::Option:
+        case TypeKind::Result:
+        case TypeKind::Interface:
+        case TypeKind::Range:
+        case TypeKind::Box:
+        case TypeKind::Rc:
+        case TypeKind::Weak:
+            // MKOD 1.0.6 stage 1b: the element owns a heap object (K_OBJ), so
+            // the array releases it when it is destroyed, cleared or shrunk.
+            return 12;
+        case TypeKind::Pointer: return 11;
         default: return 11;
     }
 }
@@ -1569,13 +2373,28 @@ bool NativeCompiler::compileEnumCtor(const EnumCtorInfo& ctor, const std::vector
     for (size_t i = 0; i < args.size() && i < v.payloadTypes.size(); ++i) {
         if (!compileExprCoerced(args[i], v.payloadTypes[i])) return false;
         cloneValue(v.payloadTypes[i]);
+        // MKOD 1.0.6 stage 1b: the payload slot owns the value, so it is taken
+        // off the temp list when the expression handed out a temporary.
+        if (typeIsOwning(v.payloadTypes[i]) && exprAllocates(args[i])) emitKeepRax();
         const int slot = allocTemp();
         storeRaxLocal(slot);
         slots.push_back(slot);
     }
-    runtimeCall("mk_nat_alloc", 1, [&]() {
+    // MKOD 1.0.6 stage 1b: the block carries the descriptor of this variant, so
+    // the payload slots it owns are released with it.
+    std::vector<int64_t> descWords;
+    descWords.push_back(1 + ctor.info->payloadSlots);
+    descWords.push_back(0);   // the tag
+    for (int i = 0; i < ctor.info->payloadSlots; ++i) {
+        const bool owning = static_cast<size_t>(i) < v.payloadTypes.size() &&
+                            typeIsOwning(v.payloadTypes[i]);
+        descWords.push_back(owning ? 2 : 0);
+    }
+    const int variantDesc = internDesc(descWords);
+    runtimeCall("mk_nat_block_alloc", 2, [&]() {
         movRegImm64(RAX, static_cast<uint64_t>(size));
         putArg(0);
+        emitDescArgIndex(variantDesc, 1);
     });
     const int blockSlot = allocTemp();
     storeRaxLocal(blockSlot);
@@ -1604,10 +2423,16 @@ bool NativeCompiler::bindCasePayload(const CasePattern& pattern, int subjectSlot
         if (pattern.bindings[i].empty()) continue;   // '_'
         loadRaxLocal(subjectSlot);
         loadRegMem64(RAX, RAX, static_cast<int32_t>(8 * (i + 1)));
+        origin_ = StrOrigin::Unknown;
         cloneValue(v->payloadTypes[i]);
+        // MKOD 1.0.6 stage 1b: the bound value is a copy owned by the new local.
+        const bool owning = typeIsOwning(v->payloadTypes[i]);
         const int offset = allocLocal(pattern.bindings[i], v->payloadTypes[i]);
         if (offset < 0) return false;
         storeRaxLocal(offset);
+        if (owning && currentFunction_ != nullptr && inlineDepth_ == 0)
+            locals_.back().release =
+                localCanRelease(*currentFunction_, pattern.bindings[i], v->payloadTypes[i]);
     }
     return true;
 }
@@ -1686,6 +2511,14 @@ bool NativeCompiler::writePe() {
         litSlotOffset[l] = cursor;
         cursor += 8;
     }
+    cursor = alignUp(cursor, 8);
+    // MKOD 1.0.6 stage 1b: the slot descriptors of the block types the program
+    // uses (see the runtime's ObjHeader).
+    std::vector<uint32_t> descOffset(descs_.size(), 0);
+    for (size_t d = 0; d < descs_.size(); ++d) {
+        descOffset[d] = cursor;
+        cursor += static_cast<uint32_t>(descs_[d].size() * 8);
+    }
     const uint32_t dataVirtualSize = std::max<uint32_t>(cursor, 1);
     const uint32_t dataRawSize = alignUp(dataVirtualSize, kFileAlign);
     std::vector<uint8_t> data(dataVirtualSize, 0);
@@ -1714,6 +2547,12 @@ bool NativeCompiler::writePe() {
     for (size_t s = 0; s < strings_.size(); ++s) {
         std::memcpy(data.data() + stringOffset[s], strings_[s].data(), strings_[s].size());
     }
+    for (size_t d = 0; d < descs_.size(); ++d) {
+        for (size_t i = 0; i < descs_[d].size(); ++i) {
+            const int64_t word = descs_[d][i];
+            std::memcpy(data.data() + descOffset[d] + i * 8, &word, sizeof(word));
+        }
+    }
     stringRvas_.resize(strings_.size(), 0);
     for (size_t s = 0; s < strings_.size(); ++s) stringRvas_[s] = dataRva + stringOffset[s];
     for (const IatFix& fix : iatFixes_) {
@@ -1741,6 +2580,13 @@ bool NativeCompiler::writePe() {
         if (fix.index < 0 || static_cast<size_t>(fix.index) >= litSlotOffset.size())
             return fail("native backend internal error: bad literal slot index");
         const int32_t disp = static_cast<int32_t>(dataRva + litSlotOffset[static_cast<size_t>(fix.index)]) -
+                             static_cast<int32_t>(textRva + fix.dispOffset + 4);
+        putU32(code_, fix.dispOffset, static_cast<uint32_t>(disp));
+    }
+    for (const DescFix& fix : descFixes_) {
+        if (fix.index < 0 || static_cast<size_t>(fix.index) >= descOffset.size())
+            return fail("native backend internal error: bad descriptor index");
+        const int32_t disp = static_cast<int32_t>(dataRva + descOffset[static_cast<size_t>(fix.index)]) -
                              static_cast<int32_t>(textRva + fix.dispOffset + 4);
         putU32(code_, fix.dispOffset, static_cast<uint32_t>(disp));
     }
@@ -1995,34 +2841,51 @@ bool NativeCompiler::defaultInit(const TypePtr& type) {
         return true;
     }
     if (isArrayTypeOf(type)) {
-        const int kind = elementKind(type->elem);
-        runtimeCall("mk_nat_arr_new", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(kind)); putArg(0); });
+        emitNewArray(type);
         return true;
     }
     if (isStructTypeOf(type)) {
         const int size = structSize(type);
-        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0); });
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
+            movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0);
+            emitDescArg(type, 1);
+        });
         return true;
     }
     // MKOD 1.0.5 stage 5: a closure is a heap block of {code, env}; an
     // uninitialised one is a zeroed block, so calling it panics like the MSVC
     // backend instead of jumping through a null pointer.
     if (isFunctionType(type)) {
-        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, 16); putArg(0); });
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
+            movRegImm64(RAX, 16); putArg(0);
+            emitDescArgIndex(descForClosure(), 1);
+        });
         return true;
     }
     // MKOD 1.0.5 stage 4: an uninitialised Option / Result is the empty one
     // (None / Err), a zeroed block of 2 / 3 slots.
     if (isOptionType(type) || isResultType(type)) {
         const int size = isResultType(type) ? 24 : 16;
-        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0); });
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
+            movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0);
+            emitDescArg(type, 1);
+        });
         return true;
     }
     // MKOD 1.0.5 stage 3(b): an enum with data is a zeroed `{tag, payload...}`
     // block (the first variant with no values).
     if (isPayloadEnum(type)) {
         const int size = enumBlockSize(type);
-        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0); });
+        // The default value is the first variant with no payload, so its
+        // descriptor only has scalar slots.
+        std::vector<int64_t> words;
+        words.push_back(size / 8);
+        for (int i = 0; i < size / 8; ++i) words.push_back(0);
+        const int desc = internDesc(words);
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
+            movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0);
+            emitDescArgIndex(desc, 1);
+        });
         return true;
     }
     xorEaxEax();
@@ -2043,7 +2906,10 @@ bool NativeCompiler::cloneValue(const TypePtr& type) {
     }
     if (isArrayTypeOf(type)) {
         const int kind = elementKind(type->elem);
-        runtimeCall("mk_nat_arr_clone", 2, [&]() {
+        // MKOD 1.0.6 stage 1b: the copy belongs to the binding, field or element
+        // the compiler stores it in (`mk_nat_arr_clone_owned`), so it is owned
+        // from the start and needs no temp keep.
+        runtimeCall("mk_nat_arr_clone_owned", 2, [&]() {
             putArg(0);
             movRegImm64(RAX, static_cast<uint64_t>(kind));
             putArg(1);
@@ -2051,11 +2917,11 @@ bool NativeCompiler::cloneValue(const TypePtr& type) {
         return true;
     }
     if (isStructTypeOf(type)) {
-        const int size = structSize(type);
-        runtimeCall("mk_nat_memdup", 2, [&]() {
+        // MKOD 1.0.6 stage 1b: the copy owns clones of the fields the struct
+        // owns (`desc`), so a struct copy never shares a mutable field.
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
             putArg(0);
-            movRegImm64(RAX, static_cast<uint64_t>(size));
-            putArg(1);
+            emitDescArg(type, 1);
         });
         return true;
     }
@@ -2066,33 +2932,82 @@ bool NativeCompiler::cloneValue(const TypePtr& type) {
         const int skip = newLabel();
         testRaxRax();
         jumpIfZero(skip);
-        runtimeCall("mk_nat_memdup", 2, [&]() {
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
             putArg(0);
-            movRegImm64(RAX, 16);
-            putArg(1);
+            emitDescArgIndex(descForClosure(), 1);
         });
         bindLabel(skip);
         return true;
     }
     // MKOD 1.0.5 stage 4: an Option / Result value is a block of 2 / 3 slots.
+    // MKOD 1.0.6 stage 3: a block a constructor or `upgrade()` just built is
+    // already the binding's own block, so it needs no copy.
     if (isOptionType(type) || isResultType(type)) {
-        const int size = isResultType(type) ? 24 : 16;
-        runtimeCall("mk_nat_memdup", 2, [&]() {
+        if (origin_ == StrOrigin::Fresh) return true;
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
             putArg(0);
-            movRegImm64(RAX, static_cast<uint64_t>(size));
-            putArg(1);
+            emitDescArg(type, 1);
         });
         return true;
     }
-    // MKOD 1.0.5 stage 3(b): an enum with data is a block too - copy it so the
-    // variant and its values keep value semantics.
-    if (isPayloadEnum(type)) {
-        const int size = enumBlockSize(type);
-        runtimeCall("mk_nat_memdup", 2, [&]() {
+    // MKOD 1.0.6: an interface value is a {data, tag} box and a range is a
+    // {low, high} block - both are copied so a binding owns its own box.
+    if (type->kind == TypeKind::Interface || type->kind == TypeKind::Range) {
+        const int skip = newLabel();
+        testRaxRax();
+        jumpIfZero(skip);
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
             putArg(0);
-            movRegImm64(RAX, static_cast<uint64_t>(size));
+            emitDescArg(type, 1);
+        });
+        bindLabel(skip);
+        return true;
+    }
+    // MKOD 1.0.6 stage 3: a `Box<T>` copy owns its own slot, so it is a deep
+    // copy of the one-slot block. A fresh box (`Box(v)`) is already the binding's
+    // own block and needs no copy.
+    if (type->kind == TypeKind::Box) {
+        if (origin_ == StrOrigin::Fresh) return true;
+        const int skip = newLabel();
+        testRaxRax();
+        jumpIfZero(skip);
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
+            putArg(0);
+            emitDescArg(type, 1);
+        });
+        bindLabel(skip);
+        return true;
+    }
+    // An `Rc<T>` copy is another handle to the same control block (one more
+    // strong count); a `Weak<T>` copy is another handle to the same control
+    // block too, so both only retain the handle they already have. A fresh
+    // handle (`Rc(v)`, `clone()`, `downgrade()`, `upgrade()`) already counts
+    // its own handle, so it is not retained a second time.
+    if (type->kind == TypeKind::Rc) {
+        if (origin_ == StrOrigin::Fresh) return true;
+        runtimeCall("mk_nat_rc_clone", 1, [&]() { putArg(0); });
+        origin_ = StrOrigin::Fresh;
+        return true;
+    }
+    if (type->kind == TypeKind::Weak) {
+        if (origin_ == StrOrigin::Fresh) return true;
+        runtimeCall("mk_nat_weak_clone", 1, [&]() { putArg(0); });
+        origin_ = StrOrigin::Fresh;
+        return true;
+    }
+    // MKOD 1.0.5 stage 3(b): an enum with data is a block too - copy it so the
+    // variant and its values keep value semantics. The source block carries the
+    // descriptor of its variant in its header, so no descriptor is passed here.
+    if (isPayloadEnum(type)) {
+        const int skip = newLabel();
+        testRaxRax();
+        jumpIfZero(skip);
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
+            putArg(0);
+            xorEaxEax();
             putArg(1);
         });
+        bindLabel(skip);
         return true;
     }
     return true;
@@ -2103,7 +3018,8 @@ void NativeCompiler::loadFromAddress(LMode mode, const TypePtr& type) {
         case LMode::Slot64: loadRegMem64(RAX, RAX, 0); break;
         case LMode::Raw: loadRawFromRax(type); break;
         case LMode::StringObj:
-        case LMode::StructBlock: break;
+        case LMode::StructBlock:
+        case LMode::StructOwned: break;
     }
 }
 
@@ -2127,14 +3043,18 @@ void NativeCompiler::storeToAddress(LMode mode, const TypePtr& type, int addrSlo
         });
         return;
     }
-    if (mode == LMode::StructBlock) {
+    if (mode == LMode::StructBlock || mode == LMode::StructOwned) {
+        // MKOD 1.0.6 stage 1b: the fields of the value are copied into the struct
+        // block (a field the block owns is released first when the block belongs
+        // to the program), so the target owns its own fields.
         const int valueSlot = allocTemp();
         storeRaxLocal(valueSlot);
-        const int size = structSize(type);
-        runtimeCall("mk_nat_memcpy", 3, [&]() {
+        const int releaseOld = mode == LMode::StructOwned ? 1 : 0;
+        runtimeCall("mk_nat_struct_store", 4, [&]() {
             loadRaxLocal(addrSlot); putArg(0);
             loadRaxLocal(valueSlot); putArg(1);
-            movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(2);
+            emitDescArg(type, 2);
+            movRegImm64(RAX, static_cast<uint64_t>(releaseOld)); putArg(3);
         });
     }
 }
@@ -2232,6 +3152,16 @@ NativeCompiler::LValue NativeCompiler::compileLValue(const ExprPtr& expr, bool& 
         }
         const int offset = findLocal(id->name);
         if (offset >= 0) {
+            if (localIsReference(id->name)) {
+                // MKOD 1.0.6: the slot of a `ref T` local holds the address of the
+                // caller's variable, so it *is* the address of the target.
+                loadRaxLocal(offset);
+                const TypePtr pointee = (type && type->kind == TypeKind::Reference) ? type->elem : type;
+                lv.type = pointee;
+                lv.mode = LMode::Slot64;
+                ok = true;
+                return lv;
+            }
             leaRegMem(RAX, RBP, -offset);
             lv.type = type; lv.mode = LMode::Slot64; ok = true; return lv;
         }
@@ -2249,7 +3179,7 @@ NativeCompiler::LValue NativeCompiler::compileLValue(const ExprPtr& expr, bool& 
     if (expr->kind == ExprKind::Self) {
         const TypePtr type = sema_.typeOf(expr.get());
         compileExpr(expr);
-        lv.type = type; lv.mode = LMode::StructBlock; ok = true; return lv;
+        lv.type = type; lv.mode = LMode::StructOwned; ok = true; return lv;
     }
     if (expr->kind == ExprKind::Member) {
         auto m = std::static_pointer_cast<MemberExpr>(expr);
@@ -2289,8 +3219,8 @@ NativeCompiler::LValue NativeCompiler::compileLValue(const ExprPtr& expr, bool& 
             TypePtr elem = baseType->elem;
             lv.type = elem;
             if (isStringTypeOf(elem)) lv.mode = LMode::StringObj;
-            else if (isStructTypeOf(elem) || isArrayTypeOf(elem) || isPointerType(elem) || isFunctionType(elem))
-                lv.mode = LMode::Slot64;
+            else if (isStructTypeOf(elem)) lv.mode = LMode::StructOwned;   // fields live inline
+            else if (typeIsOwning(elem) || isPointerType(elem)) lv.mode = LMode::Slot64;
             else lv.mode = LMode::Raw;
             ok = true; return lv;
         }
@@ -2420,7 +3350,12 @@ bool NativeCompiler::compileAddressOf(const ExprPtr& expr) {
         LValue lv = compileLValue(expr, ok);
         if (!ok) return fail("native backend: cannot take address of index expression");
         if (isArrayTypeOf(baseType)) {
-            if (isStructTypeOf(lv.type) || isArrayTypeOf(lv.type)) loadRegMem64(RAX, RAX, 0);
+            // A struct element lives inline, so the computed address already is
+            // the address of its fields; every other block element sits in a
+            // pointer slot that has to be loaded.
+            if (lv.mode != LMode::StructBlock && lv.mode != LMode::StructOwned &&
+                (isStructTypeOf(lv.type) || isArrayTypeOf(lv.type)))
+                loadRegMem64(RAX, RAX, 0);
         }
         return true;
     }
@@ -2460,10 +3395,19 @@ bool NativeCompiler::compileExprCoerced(const ExprPtr& expr, const TypePtr& to) 
         const int tag = sema_.implTagOf(iface, st);
         if (iface == nullptr || st == nullptr || tag == 0)
             return fail("native backend: interface conversion without an impl block");
+        // MKOD 1.0.6 stage 1b: the box owns its own copy of the struct value
+        // (the box descriptor clones it again whenever the box itself is copied,
+        // and releases it when the box dies), so the binding a struct came from
+        // can be released at the end of its block.
+        runtimeCall("mk_nat_block_clone", 2, [&]() {
+            putArg(0);
+            emitDescArg(from, 1);
+        });
         const int dataSlot = allocTemp();
         storeRaxLocal(dataSlot);
-        runtimeCall("mk_nat_alloc", 1, [&]() {
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
             movRegImm64(RAX, 16); putArg(0);
+            emitDescArgIndex(descForInterface(), 1);
         });
         const int boxSlot = allocTemp();
         storeRaxLocal(boxSlot);
@@ -2485,6 +3429,12 @@ bool NativeCompiler::compileExprCoerced(const ExprPtr& expr, const TypePtr& to) 
 
 bool NativeCompiler::compileExpr(const ExprPtr& expr) {
     if (!expr) return fail("native backend: missing expression");
+    // MKOD 1.0.6: `include_text("path")` is a pinned literal whose text the
+    // semantic pass read from the file.
+    if (sema_.includedTexts.count(expr.get()) != 0) {
+        origin_ = StrOrigin::Unknown;
+        return compileStringLiteral(sema_.includedTexts.at(expr.get()));
+    }
     // MKOD 1.0.2: the origin of a string value is only valid for the expression
     // that just produced it; never let a stale `Fresh` leak into the next one.
     origin_ = StrOrigin::Unknown;
@@ -2575,7 +3525,16 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                 return true;
             }
             const int offset = findLocal(id->name);
-            if (offset >= 0) { loadRaxLocal(offset); return true; }
+            if (offset >= 0) {
+                loadRaxLocal(offset);
+                // MKOD 1.0.6: a `ref T` local holds the address of the caller's
+                // variable, so reading it loads the value the reference points at.
+                if (localIsReference(id->name)) {
+                    loadRegMem64(RAX, RAX, 0);
+                    origin_ = StrOrigin::Unknown;
+                }
+                return true;
+            }
             auto found = sema_.identNames.find(id.get());
             if (found != sema_.identNames.end()) {
                 const GlobalInfo* g = lookupGlobal(found->second);
@@ -2603,7 +3562,80 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
         }
         case ExprKind::Unary: return compileUnary(*std::static_pointer_cast<UnaryExpr>(expr));
         case ExprKind::Binary: return compileBinary(*std::static_pointer_cast<BinaryExpr>(expr));
-        case ExprKind::Call: return compileCall(*std::static_pointer_cast<CallExpr>(expr));
+        case ExprKind::Call: {
+            auto call = std::static_pointer_cast<CallExpr>(expr);
+            // MKOD 1.0.6: `move(x)` hands the object of a binding over: the slot
+            // is cleared and the value is the result (no copy).
+            if (sema_.moveCalls.count(call.get()) != 0) return compileMove(call);
+            if (!compileCall(*call)) return false;
+            // MKOD 1.0.6 stage 1b: the origin of a call result is not the origin
+            // of the last argument the call compiled (`"a".replace("b", "c")`
+            // left `Immutable` behind from the literal `"c"`).
+            origin_ = StrOrigin::Unknown;
+            // MKOD 1.0.6: a user function hands a fresh object to the caller
+            // (see the `return` code in compileStmt), so the result joins the
+            // temp list of the calling statement: it is released at the end of
+            // the statement unless the value became the content of a binding,
+            // a field or an element. Foreign and builtin calls register their
+            // own objects, so they are not tracked twice.
+            if (typeIsOwning(sema_.typeOf(expr.get()))) {
+                auto found = sema_.calls.find(call.get());
+                if (found != sema_.calls.end()) {
+                    const CallTarget& target = found->second;
+                    // Only a call to a known function that returns a fresh
+                    // object hands ownership to the caller. A function whose
+                    // `return` can hand out a borrowed object (a shared
+                    // parameter, a global, a field, an element), an indirect
+                    // (closure) call and a builtin keep their hands off the
+                    // result: the object still belongs to its owner, so the
+                    // statement must not release it.
+                    const bool direct = target.kind == CallTarget::Kind::Function ||
+                                        target.kind == CallTarget::Kind::Method ||
+                                        target.kind == CallTarget::Kind::InterfaceMethod;
+                    if (direct && target.func != nullptr && fnAllocates(*target.func) &&
+                        !returnsBorrowed(*target.func)) {
+                        emitTrackRax();
+                        // MKOD 1.0.6 stage 1b: the caller owns a brand-new string,
+                        // so a binding needs no second copy of it.
+                        origin_ = StrOrigin::Fresh;
+                    }
+                }
+            }
+            // MKOD 1.0.6 stage 3: `Box(v)` / `Rc(v)` build a brand-new block (and
+            // `Rc(v)` a control block with one strong handle), so a binding may
+            // take the result over without a copy.
+            if (origin_ == StrOrigin::Unknown && sema_.builtinCtors.count(call.get()) != 0) {
+                TypePtr ctorType = sema_.typeOf(expr.get());
+                if (ctorType && (ctorType->kind == TypeKind::Box ||
+                                 ctorType->kind == TypeKind::Rc ||
+                                 ctorType->kind == TypeKind::Weak ||
+                                 ctorType->kind == TypeKind::Option ||
+                                 ctorType->kind == TypeKind::Result)) {
+                    origin_ = StrOrigin::Fresh;
+                }
+            }
+            // MKOD 1.0.6 stage 3: every `Rc<T>` / `Weak<T>` method hands out a
+            // fresh handle (`clone()`, `downgrade()`, `upgrade()`) or a count.
+            if (origin_ == StrOrigin::Unknown) {
+                auto builtinIt = sema_.builtinCalls.find(call.get());
+                if (builtinIt != sema_.builtinCalls.end()) {
+                    TypePtr recvType = builtinIt->second.receiverType;
+                    if (recvType && (recvType->kind == TypeKind::Rc ||
+                                     recvType->kind == TypeKind::Weak)) {
+                        origin_ = StrOrigin::Fresh;
+                    }
+                }
+            }
+            // MKOD 1.0.6 stage 1b: every string builtin (`replace`, `trim`,
+            // `sub`, `repeat`, `upper`, `lower`, `join`, ...) builds a brand-new
+            // string object, so a binding may take it over without a copy.
+            if (origin_ == StrOrigin::Unknown &&
+                sema_.builtinCalls.count(call.get()) != 0 &&
+                isStringTypeOf(sema_.typeOf(expr.get()))) {
+                origin_ = StrOrigin::Fresh;
+            }
+            return true;
+        }
         case ExprKind::Cast: {
             auto cast = std::static_pointer_cast<CastExpr>(expr);
             TypePtr to = sema_.typeOf(expr.get());
@@ -2659,10 +3691,13 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                 // index outside [0, len) calls the runtime helper, which
                 // reports the panic with its source location. `[str]` keeps
                 // the helper: its elements are std::string objects, not
-                // machine words. The vector layout used here is the MSVC
-                // std::vector one (_Myfirst at +0, _Mylast at +8); the runtime
-                // and the generated code are always built with the same toolset.
-                if (kind != 10) {
+                // machine words. A struct element (kind >= 100) is also loaded
+                // through the helper: the helper returns the address of the
+                // element's fields, and an element is several words wide. The
+                // vector layout used here is the MSVC std::vector one (_Myfirst
+                // at +0, _Mylast at +8); the runtime and the generated code are
+                // always built with the same toolset.
+                if (kind != 10 && kind < 100) {
                     int shift = 3;
                     if (kind == 0 || kind == 1) shift = 0;
                     else if (kind == 2 || kind == 3) shift = 1;
@@ -2702,6 +3737,7 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                         emitSiteArg(site, 3);
                     });
                     bindLabel(done);
+                    origin_ = StrOrigin::Unknown;
                     return true;
                 }
                 runtimeCall("mk_nat_arr_get_at", 4, [&]() {
@@ -2710,6 +3746,8 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                     compileExpr(ix->index); putArg(2);
                     emitSiteArg(site, 3);
                 });
+                // MKOD 1.0.6 stage 1b: an element is borrowed from its array.
+                origin_ = StrOrigin::Unknown;
                 return true;
             }
             if (isStringTypeOf(baseType)) {
@@ -2719,12 +3757,14 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                     emitSiteArg(site, 2);
                 });
                 canonicalize(makeCharType());
+                origin_ = StrOrigin::Unknown;
                 return true;
             }
             bool ok = false;
             LValue lv = compileLValue(expr, ok);
             if (!ok) return fail("native backend: invalid index expression");
             loadLValue(lv);
+            origin_ = StrOrigin::Unknown;
             return true;
         }
         case ExprKind::Member: {
@@ -2764,6 +3804,8 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                 const int offset = ref.fieldIndex * 8;
                 if (offset != 0) addRegImm(RAX, offset);
                 loadRegMem64(RAX, RAX, 0);
+                // MKOD 1.0.6 stage 1b: a field is borrowed from its struct.
+                origin_ = StrOrigin::Unknown;
                 return true;
             }
             return fail("native backend: unsupported member value '" + m->name + "'");
@@ -2781,13 +3823,19 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
             if (capIt != sema_.lambdaCaptures.end()) caps = capIt->second;
             int envSlot = -1;
             if (!caps.empty()) {
-                runtimeCall("mk_nat_alloc", 1, [&]() {
+                const int envDesc = descForCaptureList(caps);
+                runtimeCall("mk_nat_block_alloc_owned", 2, [&]() {
                     movRegImm64(RAX, static_cast<uint64_t>(caps.size() * 8)); putArg(0);
+                    emitDescArgIndex(envDesc, 1);
                 });
+                // MKOD 1.0.6 stage 1b: every closure value that points at this
+                // block shares the environment (the closure descriptor retains
+                // it); the block is released with the last closure that uses it.
                 envSlot = allocTemp();
                 storeRaxLocal(envSlot);
                 for (size_t i = 0; i < caps.size(); ++i) {
                     if (!emitCaptureValue(caps[i])) return false;
+                    origin_ = StrOrigin::Unknown;
                     cloneValue(caps[i].type);
                     const int valueSlot = allocTemp();
                     storeRaxLocal(valueSlot);
@@ -2797,8 +3845,9 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                 }
             }
             const int blockSlot = allocTemp();
-            runtimeCall("mk_nat_alloc", 1, [&]() {
+            runtimeCall("mk_nat_block_alloc", 2, [&]() {
                 movRegImm64(RAX, 16); putArg(0);
+                emitDescArgIndex(descForClosure(), 1);
             });
             storeRaxLocal(blockSlot);
             const size_t at = leaRegRip(RAX);
@@ -2812,10 +3861,18 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
             origin_ = StrOrigin::Unknown;
             return true;
         }
-        case ExprKind::MatchExpr:
-            return compileMatchExpr(std::static_pointer_cast<MatchExpr>(expr));
-        case ExprKind::Try:
-            return compileTry(std::static_pointer_cast<TryExpr>(expr));
+        case ExprKind::MatchExpr: {
+            if (!compileMatchExpr(std::static_pointer_cast<MatchExpr>(expr))) return false;
+            // MKOD 1.0.6 stage 1b: the value comes from an arm, so the origin the
+            // last compiled arm left behind says nothing about the result.
+            origin_ = StrOrigin::Unknown;
+            return true;
+        }
+        case ExprKind::Try: {
+            if (!compileTry(std::static_pointer_cast<TryExpr>(expr))) return false;
+            origin_ = StrOrigin::Unknown;
+            return true;
+        }
         case ExprKind::Await:
             // MKOD 1.0.5 stage 8: an eager task already holds its value, so
             // `await` compiles to the operand.
@@ -2828,8 +3885,15 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
             const StructInfo* info = found->second;
             const int size = static_cast<int>(info->fields.size() * 8);
             const int blockSlot = allocTemp();
-            runtimeCall("mk_nat_alloc", 1, [&]() {
+            // MKOD 1.0.6 stage 1b: the block carries the descriptor of its slots,
+            // so a release frees the fields and a copy clones them. The initialiser
+            // of `new T{...}` is compiled without a type of its own on the node, so
+            // the descriptor is taken from the struct itself in that case.
+            TypePtr blockType = sema_.typeOf(expr.get());
+            if (!blockType) blockType = makeStructType(info->name, info->emitName, info);
+            runtimeCall("mk_nat_block_alloc", 2, [&]() {
                 movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0);
+                emitDescArg(blockType, 1);
             });
             storeRaxLocal(blockSlot);
             for (const FieldInit& fi : si->fields) {
@@ -2837,6 +3901,10 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                 if (field == nullptr || !fi.value) continue;
                 if (!compileExprCoerced(fi.value, field->type)) return false;
                 cloneValue(field->type);
+                // MKOD 1.0.6 stage 1b: a value the expression left on the temp
+                // list (a concatenation, an interpolation, a call result) is
+                // taken off it - the field owns it now.
+                if (typeIsOwning(field->type) && exprAllocates(fi.value)) emitKeepRax();
                 const int valueSlot = allocTemp();
                 storeRaxLocal(valueSlot);
                 loadRegMem64(RCX, RBP, -blockSlot);
@@ -2844,6 +3912,9 @@ bool NativeCompiler::compileExpr(const ExprPtr& expr) {
                 storeRegMem64(RCX, field->index * 8, RAX);
             }
             loadRaxLocal(blockSlot);
+            // MKOD 1.0.6 stage 1b: the block is not a string; the origin the last
+            // field initialiser left behind must not leak into `Point{..}.name`.
+            origin_ = StrOrigin::Unknown;
             return true;
         }
     }
@@ -3279,7 +4350,7 @@ bool NativeCompiler::compileAssign(const std::shared_ptr<AssignStmt>& assign) {
         // per iteration (the concat object was leaked right after being copied
         // into `s`). Only when the right-hand side does not mention `s` itself:
         // that keeps the runtime call away from appending a string to itself.
-        if (offset >= 0 && isStringTypeOf(slotT) &&
+        if (offset >= 0 && isStringTypeOf(slotT) && !localIsReference(id->name) &&
             (assign->op == Tok::PlusEq || assign->op == Tok::Assign)) {
             ExprPtr rhs;
             if (assign->op == Tok::PlusEq) {
@@ -3305,8 +4376,11 @@ bool NativeCompiler::compileAssign(const std::shared_ptr<AssignStmt>& assign) {
                 }
             }
         }
-        const bool localScalar = offset >= 0 && slotT && !isStringTypeOf(slotT) &&
-                                 !isArrayTypeOf(slotT) && !isStructTypeOf(slotT);
+        // MKOD 1.0.6: every owning type (str, array, struct, closure, Option,
+        // Result, enum with data, interface box, range) is a heap object, so an
+        // assignment to such a local goes through the copying path below.
+        const bool localScalar = offset >= 0 && slotT && !typeIsOwning(slotT) &&
+                                 !localIsReference(id->name);
         if (localScalar) {
             if (assign->op == Tok::Assign) {
                 if (!compileExprCoerced(assign->value, slotT)) return false;
@@ -3350,8 +4424,71 @@ bool NativeCompiler::compileAssign(const std::shared_ptr<AssignStmt>& assign) {
     const TypePtr targetT = lv.type;
     if (assign->op == Tok::Assign) {
         if (!compileExprCoerced(assign->value, targetT)) return false;
-        if (targetT && (isStringTypeOf(targetT) || isArrayTypeOf(targetT) || isStructTypeOf(targetT))) {
-            if (lv.mode != LMode::StringObj && lv.mode != LMode::StructBlock) cloneValue(targetT);
+        const bool owning = typeIsOwning(targetT);
+        if (owning && lv.mode != LMode::StringObj && lv.mode != LMode::StructBlock &&
+            lv.mode != LMode::StructOwned)
+            cloneValue(targetT);
+        if (owning && lv.mode == LMode::Slot64) {
+            // MKOD 1.0.6: a plain store (`x = v`, `p.f = v`, `a[i] = v`) makes
+            // the target own the value: the value is taken off the temp list
+            // and the old object of a releasable local target is released. Any
+            // other old object is left alone, it may still be referenced.
+            const int newSlot = allocTemp();
+            storeRaxLocal(newSlot);
+            int oldOffset = -1;
+            bool refTarget = false;
+            if (assign->target->kind == ExprKind::Ident) {
+                const std::string& name = std::static_pointer_cast<IdentExpr>(assign->target)->name;
+                // MKOD 1.0.6: an assignment through a `ref T` parameter replaces
+                // the caller's value, so the object the caller owned is released
+                // through the address instead of the reference slot itself.
+                if (localIsReference(name)) {
+                    refTarget = true;
+                } else {
+                    for (size_t i = locals_.size(); i > 0; --i) {
+                        if (locals_[i - 1].name == name && locals_[i - 1].release) {
+                            oldOffset = locals_[i - 1].offset;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (oldOffset >= 0) emitOwnReleaseSlot(oldOffset);
+            if (refTarget) {
+                loadRaxLocal(addrSlot);
+                loadRegMem64(RAX, RAX, 0);
+                runtimeCall("mk_nat_own_release", 1, [&]() { putArg(0); });
+            }
+            // MKOD 1.0.6 stage 1b: a struct field or an array element owns its
+            // object, so the old one is released before the new one is stored.
+            bool ownedSlot = false;
+            if (assign->target->kind == ExprKind::Member) {
+                auto member = std::static_pointer_cast<MemberExpr>(assign->target);
+                auto it = sema_.members.find(member.get());
+                // MKOD 1.0.6 stage 1b: a field of a struct reached through a
+                // pointer (`p.f = v`, the object of a `new`) owns its value just
+                // like a field of a struct binding does, so the old object is
+                // released before the new one is stored.
+                const TypePtr baseT = member->base ? sema_.typeOf(member->base.get()) : nullptr;
+                ownedSlot = it != sema_.members.end() &&
+                            it->second.kind == MemberRef::Kind::Field && baseT != nullptr &&
+                            (isStructTypeOf(baseT) || isPointerType(baseT));
+            } else if (assign->target->kind == ExprKind::Index) {
+                auto index = std::static_pointer_cast<IndexExpr>(assign->target);
+                ownedSlot = index->base && isArrayTypeOf(sema_.typeOf(index->base.get()));
+            }
+            if (oldOffset < 0 && ownedSlot) {
+                loadRaxLocal(addrSlot);
+                loadRegMem64(RAX, RAX, 0);
+                runtimeCall("mk_nat_own_release", 1, [&]() { putArg(0); });
+            }
+            loadRaxLocal(newSlot);
+            // MKOD 1.0.6 stage 1b: only a value the statement tracked (a call
+            // that hands over a fresh object) needs the keep; a copy the
+            // compiler made for this store is owned from the start. A `Weak<T>`
+            // copy is the exception again: it is a fresh handle on the temp list.
+            const bool weakCopy = targetT != nullptr && targetT->kind == TypeKind::Weak;
+            if (weakCopy || exprAllocates(assign->value)) emitKeepRax();
         }
         storeToAddress(lv.mode, targetT, addrSlot);
         return true;
@@ -3416,6 +4553,41 @@ bool NativeCompiler::compileAssign(const std::shared_ptr<AssignStmt>& assign) {
 bool NativeCompiler::compileCtorValue(const Expr* node, const std::string& op, const ExprPtr& arg) {
     const TypePtr type = sema_.typeOf(node);
     if (!type) return fail("native backend: untyped Option/Result constructor");
+    // MKOD 1.0.6 stage 3: `Box(v)` / `Rc(v)`. A `Box<T>` is a one-slot block that
+    // owns the value; an `Rc<T>` is the runtime's control block `{weak, value}`
+    // with one strong handle.
+    if (op == "boxNew" || op == "rcNew") {
+        const TypePtr want = type->elem;
+        if (!arg) return fail("native backend: Box/Rc constructor without a value");
+        if (!compileExprCoerced(arg, want)) return false;
+        cloneValue(want);
+        // The payload slot owns the value.
+        if (typeIsOwning(want) && exprAllocates(arg)) emitKeepRax();
+        const int valueSlot = allocTemp();
+        storeRaxLocal(valueSlot);
+        if (op == "boxNew") {
+            runtimeCall("mk_nat_block_alloc", 2, [&]() {
+                movRegImm64(RAX, 8);
+                putArg(0);
+                emitDescArg(type, 1);
+            });
+            const int blockSlot = allocTemp();
+            storeRaxLocal(blockSlot);
+            loadRegMem64(RCX, RBP, -blockSlot);
+            loadRaxLocal(valueSlot);
+            storeRegMem64(RCX, 0, RAX);
+            loadRaxLocal(blockSlot);
+        } else {
+            runtimeCall("mk_nat_rc_new", 2, [&]() {
+                loadRaxLocal(valueSlot);
+                putArg(0);
+                emitDescArg(type, 1);
+            });
+        }
+        // The handle is a fresh one: a binding that takes it over keeps it as it is.
+        origin_ = StrOrigin::Fresh;
+        return true;
+    }
     const bool result = isResultType(type);
     const bool isErr = op == "resErr";
     const bool carries = op == "optSome" || op == "resOk" || isErr;
@@ -3426,12 +4598,15 @@ bool NativeCompiler::compileCtorValue(const Expr* node, const std::string& op, c
         if (!arg) return fail("native backend: Option/Result constructor without a value");
         if (!compileExprCoerced(arg, want)) return false;
         cloneValue(want);
+        // MKOD 1.0.6 stage 1b: the payload slot owns the value.
+        if (typeIsOwning(want) && exprAllocates(arg)) emitKeepRax();
         valueSlot = allocTemp();
         storeRaxLocal(valueSlot);
     }
-    runtimeCall("mk_nat_alloc", 1, [&]() {
+    runtimeCall("mk_nat_block_alloc", 2, [&]() {
         movRegImm64(RAX, static_cast<uint64_t>(size));
         putArg(0);
+        emitDescArg(type, 1);
     });
     const int blockSlot = allocTemp();
     storeRaxLocal(blockSlot);
@@ -3486,7 +4661,11 @@ bool NativeCompiler::compileOptionBuiltin(const CallExpr& call, const BuiltinCal
         jumpCc(unwrapErr ? 0x5 : 0x4, bad);   // unwrap_err fails on Ok
         loadRaxLocal(recvSlot);
         loadRegMem64(RAX, RAX, unwrapErr ? 16 : 8);
+        origin_ = StrOrigin::Unknown;
         cloneValue(unwrapErr ? errType : payload);
+        // MKOD 1.0.6 stage 1b: the copy is a temporary of this expression until a
+        // binding or a field takes it over.
+        if (typeIsOwning(unwrapErr ? errType : payload)) emitTrackRax();
         jumpTo(done);
         bindLabel(bad);
         const std::string site = siteKey(call.loc);
@@ -3509,15 +4688,136 @@ bool NativeCompiler::compileOptionBuiltin(const CallExpr& call, const BuiltinCal
         jumpIfZero(fallback);
         loadRaxLocal(recvSlot);
         loadRegMem64(RAX, RAX, 8);
+        origin_ = StrOrigin::Unknown;
         cloneValue(payload);
+        if (typeIsOwning(payload)) emitTrackRax();
         jumpTo(done);
         bindLabel(fallback);
         if (!compileExprCoerced(call.args[0], payload)) return false;
         cloneValue(payload);
+        if (typeIsOwning(payload)) emitTrackRax();
         bindLabel(done);
         return true;
     }
     return fail("native backend: unknown Option/Result method '" + op + "'");
+}
+
+// MKOD 1.0.6 stage 3: `Box<T>` / `Rc<T>` / `Weak<T>` methods.
+//
+// A `Box<T>` is a one-slot block `{value}`; an `Rc<T>` is the runtime's control
+// block `{weak count, value}` whose header counts the strong handles; a
+// `Weak<T>` handle is a one-slot block pointing at that control block. `get()`
+// hands out a copy of the value (the block keeps owning the one it holds), so
+// the result joins the statement temp list until a binding takes it over.
+bool NativeCompiler::compileHeapBuiltin(const CallExpr& call, const BuiltinCall& builtin) {
+    const std::string& op = builtin.op;
+    const TypePtr recvType = builtin.receiverType;
+    if (!recvType) return fail("native backend: Box/Rc/Weak method without a receiver type");
+    ExprPtr recv;
+    if (call.callee && call.callee->kind == ExprKind::Member) {
+        recv = std::static_pointer_cast<MemberExpr>(call.callee)->base;
+    }
+    if (!recv) return fail("native backend: Box/Rc/Weak method without a receiver");
+    if (!compileExpr(recv)) return false;
+    const int recvSlot = allocTemp();
+    storeRaxLocal(recvSlot);
+    const TypePtr valueType = recvType->elem;
+
+    auto valueFromSlot = [&](int offset) {
+        loadRaxLocal(recvSlot);
+        loadRegMem64(RAX, RAX, offset);
+        origin_ = StrOrigin::Unknown;
+        cloneValue(valueType);
+        if (typeIsOwning(valueType)) emitTrackRax();
+    };
+    auto storeValue = [&](const char* helper, int descSlot) -> bool {
+        if (call.args.empty()) return fail("native backend: " + op + " without an argument");
+        if (!compileExprCoerced(call.args[0], valueType)) return false;
+        cloneValue(valueType);
+        // The slot owns the copy the compiler just made.
+        if (typeIsOwning(valueType) && exprAllocates(call.args[0])) emitKeepRax();
+        const int valueSlot = allocTemp();
+        storeRaxLocal(valueSlot);
+        runtimeCall(helper, 3, [&]() {
+            loadRaxLocal(recvSlot); putArg(0);
+            loadRaxLocal(valueSlot); putArg(1);
+            emitDescArg(recvType, 2);
+        });
+        (void)descSlot;
+        return true;
+    };
+
+    if (op == "boxGet") {
+        valueFromSlot(0);
+        return true;
+    }
+    if (op == "boxSet") return storeValue("mk_nat_box_set_value", 0);
+    if (op == "rcGet") {
+        valueFromSlot(8);
+        return true;
+    }
+    if (op == "rcSet") return storeValue("mk_nat_rc_set_value", 0);
+    if (op == "rcClone") {
+        runtimeCall("mk_nat_rc_clone", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        // The clone is one more strong handle; nothing was allocated, so the
+        // statement's temp list has to be told about it explicitly.
+        emitTrackRax();
+        origin_ = StrOrigin::Fresh;
+        return true;
+    }
+    if (op == "rcDowngrade") {
+        runtimeCall("mk_nat_rc_downgrade", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        origin_ = StrOrigin::Fresh;
+        return true;
+    }
+    if (op == "rcStrongCount") {
+        runtimeCall("mk_nat_rc_strong_count", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        return true;
+    }
+    if (op == "rcWeakCount") {
+        runtimeCall("mk_nat_rc_weak_count", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        return true;
+    }
+    if (op == "weakStrongCount") {
+        runtimeCall("mk_nat_weak_strong_count", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        return true;
+    }
+    if (op == "weakWeakCount") {
+        runtimeCall("mk_nat_weak_weak_count", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        return true;
+    }
+    if (op == "weakUpgrade") {
+        // `upgrade()` is `Some(rc)` while a strong handle exists and `None` once
+        // the value is gone. The block is a two-slot Option the statement owns
+        // until a binding or a field takes it over.
+        const TypePtr optionType = sema_.typeOf(&call);
+        if (!optionType) return fail("native backend: untyped upgrade()");
+        runtimeCall("mk_nat_weak_upgrade", 1, [&]() { loadRaxLocal(recvSlot); putArg(0); });
+        const int handleSlot = allocTemp();
+        storeRaxLocal(handleSlot);
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
+            movRegImm64(RAX, 16);
+            putArg(0);
+            emitDescArg(optionType, 1);
+        });
+        const int blockSlot = allocTemp();
+        storeRaxLocal(blockSlot);
+        const int skip = newLabel();
+        loadRaxLocal(handleSlot);
+        testRaxRax();
+        jumpIfZero(skip);
+        loadRegMem64(RCX, RBP, -blockSlot);
+        movRegImm64(RAX, 1);
+        storeRegMem64(RCX, 0, RAX);
+        loadRegMem64(RCX, RBP, -blockSlot);
+        loadRaxLocal(handleSlot);
+        storeRegMem64(RCX, 8, RAX);
+        bindLabel(skip);
+        loadRaxLocal(blockSlot);
+        origin_ = StrOrigin::Fresh;
+        return true;
+    }
+    return fail("native backend: unknown Box/Rc/Weak method '" + op + "'");
 }
 
 // `expr?`: unwrap the payload, or return the function's own None / Err.
@@ -3538,15 +4838,20 @@ bool NativeCompiler::compileTry(const std::shared_ptr<TryExpr>& t) {
     jumpIfZero(failLabel);
     loadRaxLocal(srcSlot);
     loadRegMem64(RAX, RAX, 8);
+    origin_ = StrOrigin::Unknown;
     cloneValue(inner->elem);
+    // MKOD 1.0.6 stage 1b: the payload copy is a temporary of this expression
+    // until a binding or a field takes it over.
+    if (typeIsOwning(inner->elem)) emitTrackRax();
     jumpTo(doneLabel);
     bindLabel(failLabel);
     {
         const bool resultRet = isResultType(fnRet);
         const int size = resultRet ? 24 : 16;
-        runtimeCall("mk_nat_alloc", 1, [&]() {
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
             movRegImm64(RAX, static_cast<uint64_t>(size));
             putArg(0);
+            emitDescArg(fnRet, 1);
         });
         const int blockSlot = allocTemp();
         storeRaxLocal(blockSlot);
@@ -3554,6 +4859,7 @@ bool NativeCompiler::compileTry(const std::shared_ptr<TryExpr>& t) {
             // The error travels with the value: copy it into the new block.
             loadRaxLocal(srcSlot);
             loadRegMem64(RAX, RAX, 16);
+            origin_ = StrOrigin::Unknown;
             cloneValue(fnRet->elem2);
             const int errSlot = allocTemp();
             storeRaxLocal(errSlot);
@@ -3569,6 +4875,18 @@ bool NativeCompiler::compileTry(const std::shared_ptr<TryExpr>& t) {
         if (!emitDefersFrom(0)) return false;
         loadRaxLocal(valueSlot);
     }
+    // MKOD 1.0.6: `?` returns from the function here, so the live bindings and
+    // the temporaries are released before the jump. The None / Err block the
+    // caller receives is taken off the temp list first.
+    if (currentFunction_ != nullptr && inlineDepth_ == 0) {
+        const int valueSlot = allocTemp();
+        storeRaxLocal(valueSlot);
+        loadRaxLocal(valueSlot);
+        emitKeepRax();
+        emitReleaseLocalsFrom(0);
+        emitReleaseTempsForExit();
+        loadRaxLocal(valueSlot);
+    }
     jumpTo(returnLabel_);
     bindLabel(doneLabel);
     return true;
@@ -3578,6 +4896,11 @@ bool NativeCompiler::compileBuiltinCall(const CallExpr& call, const BuiltinCall&
     // MKOD 1.0.5 stage 4: Option<T> / Result<T, E> methods.
     if (builtin.op.rfind("opt", 0) == 0 || builtin.op.rfind("res", 0) == 0) {
         return compileOptionBuiltin(call, builtin);
+    }
+    // MKOD 1.0.6 stage 3: Box<T> / Rc<T> / Weak<T> methods.
+    if (builtin.op.rfind("box", 0) == 0 || builtin.op.rfind("rc", 0) == 0 ||
+        builtin.op.rfind("weak", 0) == 0) {
+        return compileHeapBuiltin(call, builtin);
     }
     ExprPtr recv;
     if (call.callee && call.callee->kind == ExprKind::Member) {
@@ -3633,8 +4956,17 @@ bool NativeCompiler::compileBuiltinCall(const CallExpr& call, const BuiltinCall&
         TypePtr elemT = builtin.receiverType->elem;
         int valSlot = -1;
         if (!evalSlot(call.args[0], elemT, valSlot)) return false;
-        if (isStructTypeOf(elemT) || isArrayTypeOf(elemT)) {
-            loadRaxLocal(valSlot); cloneValue(elemT); storeRaxLocal(valSlot);
+        const bool owningElem = typeIsOwning(elemT) && !isStringTypeOf(elemT);
+        if (owningElem) {
+            // MKOD 1.0.6 stage 1b: the copy is owned by the array element. A
+            // value the statement tracked (`Rc(v)`, `Box(v)`, `clone()`) is
+            // taken off the temp list, and a `Weak<T>` copy is a new handle on
+            // that list even when the source is a plain binding, so both are
+            // kept; a copy the compiler made is owned from the start.
+            loadRaxLocal(valSlot); cloneValue(elemT);
+            const bool weakCopy = elemT != nullptr && elemT->kind == TypeKind::Weak;
+            if (weakCopy || exprAllocates(call.args[0])) emitKeepRax();
+            storeRaxLocal(valSlot);
         }
         runtimeCall("mk_nat_arr_push", 3, [&]() {
             loadArg(recvSlot, 0);
@@ -3674,8 +5006,14 @@ bool NativeCompiler::compileBuiltinCall(const CallExpr& call, const BuiltinCall&
         int idxSlot = -1, valSlot = -1;
         if (!evalSlot(call.args[0], makeIntType(32, true), idxSlot)) return false;
         if (!evalSlot(call.args[1], elemT, valSlot)) return false;
-        if (isStructTypeOf(elemT) || isArrayTypeOf(elemT)) {
-            loadRaxLocal(valSlot); cloneValue(elemT); storeRaxLocal(valSlot);
+        const bool owningElem = typeIsOwning(elemT) && !isStringTypeOf(elemT);
+        if (owningElem) {
+            // MKOD 1.0.6 stage 3: same rule as `push` - the inserted element owns
+            // the value, so a tracked handle and a `Weak<T>` copy are kept.
+            loadRaxLocal(valSlot); cloneValue(elemT);
+            const bool weakCopy = elemT != nullptr && elemT->kind == TypeKind::Weak;
+            if (weakCopy || exprAllocates(call.args[1])) emitKeepRax();
+            storeRaxLocal(valSlot);
         }
         const std::string site = siteKey(call.loc);
         runtimeCall("mk_nat_arr_insert_at", 5, [&]() {
@@ -3742,6 +5080,16 @@ bool NativeCompiler::compileBuiltinCall(const CallExpr& call, const BuiltinCall&
         int countSlot = -1, valSlot = -1;
         if (!evalSlot(call.args[0], makeIntType(32, true), countSlot)) return false;
         if (!evalSlot(call.args[1], elemT, valSlot)) return false;
+        const bool owningElem = typeIsOwning(elemT) && !isStringTypeOf(elemT);
+        if (owningElem) {
+            // MKOD 1.0.6 stage 3: the first new element takes the value, so the
+            // same rule as `push` applies - a tracked handle and a `Weak<T>` copy
+            // are kept by the array.
+            loadRaxLocal(valSlot); cloneValue(elemT);
+            const bool weakCopy = elemT != nullptr && elemT->kind == TypeKind::Weak;
+            if (weakCopy || exprAllocates(call.args[1])) emitKeepRax();
+            storeRaxLocal(valSlot);
+        }
         const std::string site = siteKey(call.loc);
         runtimeCall("mk_nat_arr_resize_at", 5, [&]() {
             loadArg(recvSlot, 0);
@@ -3888,7 +5236,7 @@ bool NativeCompiler::canInlineTiny(const FuncInfo* fn) {
     if (isFloatTypeOf(fn->ret) || isArrayTypeOf(fn->ret) || isStructTypeOf(fn->ret)) return false;
     for (const ParamInfo& p : fn->params) {
         if (isArrayTypeOf(p.type) || isStructTypeOf(p.type)) return false;
-        if (isStringTypeOf(p.type) && !paramIsReadOnly(*fn, p.name)) return false;
+        if (isStringTypeOf(p.type) && !paramIsReadOnly(*fn, p.name, &sema_)) return false;
     }
     return true;
 }
@@ -3922,6 +5270,28 @@ bool NativeCompiler::inlineTiny(const FuncInfo* fn, const std::vector<int>& slot
     return true;
 }
 
+bool NativeCompiler::compileMove(const std::shared_ptr<CallExpr>& call) {
+    if (!call || call->args.size() != 1 || !call->args[0])
+        return fail("native backend: move expects one argument");
+    bool ok = false;
+    LValue lv = compileLValue(call->args[0], ok);
+    if (!ok || lv.mode != LMode::Slot64)
+        return fail("native backend: move expects a binding or a field");
+    const int addrSlot = allocTemp();
+    storeRaxLocal(addrSlot);
+    loadRaxLocal(addrSlot);
+    loadFromAddress(lv.mode, lv.type);
+    const int valueSlot = allocTemp();
+    storeRaxLocal(valueSlot);
+    // The source binding is empty now: its block-exit release is a no-op.
+    xorEaxEax();
+    storeToAddress(lv.mode, lv.type, addrSlot);
+    loadRaxLocal(valueSlot);
+    // The value is a fresh result: a binding that takes it over does not copy.
+    origin_ = StrOrigin::Fresh;
+    return true;
+}
+
 bool NativeCompiler::compileCall(const CallExpr& call) {
     // MKOD 1.0.5 stage 3(b): `Shape.Circle(2.0)`.
     auto enumCtor = sema_.enumCtors.find(&call);
@@ -3943,6 +5313,19 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
         slots.clear();
         for (size_t i = 0; i < args.size(); ++i) {
             TypePtr want = i < types.size() ? types[i] : nullptr;
+            // MKOD 1.0.6: a `ref T` parameter receives the address of the
+            // caller's variable instead of its value.
+            if (want && want->kind == TypeKind::Reference) {
+                bool lvOk = false;
+                LValue lv = compileLValue(args[i], lvOk);
+                if (!lvOk || lv.mode != LMode::Slot64) {
+                    return fail("native backend: a 'ref' argument must be a variable or a field");
+                }
+                const int slot = allocTemp();
+                storeRaxLocal(slot);
+                slots.push_back(slot);
+                continue;
+            }
             if (want) {
                 if (!compileExprCoerced(args[i], want)) return false;
             } else {
@@ -3962,7 +5345,10 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
 
     if (target.kind == CallTarget::Kind::Range) {
         const int blockSlot = allocTemp();
-        runtimeCall("mk_nat_alloc", 1, [&]() { movRegImm64(RAX, 16); putArg(0); });
+        runtimeCall("mk_nat_block_alloc", 2, [&]() {
+            movRegImm64(RAX, 16); putArg(0);
+            emitDescArgIndex(descForRange(), 1);
+        });
         storeRaxLocal(blockSlot);
         for (size_t i = 0; i < call.args.size() && i < 2; ++i) {
             if (!compileExpr(call.args[i])) return false;
@@ -3981,13 +5367,20 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
         TypePtr elemT = arrayType ? arrayType->elem : nullptr;
         const int kind = elementKind(elemT);
         const int vecSlot = allocTemp();
-        runtimeCall("mk_nat_arr_new", 1, [&]() {
-            movRegImm64(RAX, static_cast<uint64_t>(kind)); putArg(0);
-        });
+        emitNewArray(arrayType);
         storeRaxLocal(vecSlot);
         for (const ExprPtr& arg : call.args) {
             if (!compileExprCoerced(arg, elemT)) return false;
-            if (isStructTypeOf(elemT) || isArrayTypeOf(elemT)) cloneValue(elemT);
+            // MKOD 1.0.6: an element of a struct, array, closure, Option,
+            // Result, payload-enum, interface or range kind is a block pointer:
+            // the array owns a copy (a `str` element is stored by value already).
+            const bool owningElem = typeIsOwning(elemT) && !isStringTypeOf(elemT);
+            if (owningElem) cloneValue(elemT);
+            // MKOD 1.0.6 stage 1b: the element owns the value.
+            // MKOD 1.0.6 stage 3: a `Weak<T>` copy is a new handle on the temp
+            // list even when the source is a plain binding, so it is kept too.
+            const bool weakCopy = elemT != nullptr && elemT->kind == TypeKind::Weak;
+            if (owningElem && (weakCopy || exprAllocates(arg))) emitKeepRax();
             const int valSlot = allocTemp();
             storeRaxLocal(valSlot);
             runtimeCall("mk_nat_arr_push", 3, [&]() {
@@ -4002,11 +5395,22 @@ bool NativeCompiler::compileCall(const CallExpr& call) {
     if (target.kind == CallTarget::Kind::New) {
         const StructInfo* info = target.structType;
         if (info == nullptr) return fail("native backend: 'new' without a struct type");
-        if (!call.args.empty() && call.args[0] && call.args[0]->kind == ExprKind::StructInit)
-            return compileExpr(call.args[0]);
+        // MKOD 1.0.6 stage 1b: the block of a `new` object belongs to the
+        // program until `delete` releases it (and the fields its descriptor
+        // names), so it is never a temporary of the statement that created it.
+        if (!call.args.empty() && call.args[0] && call.args[0]->kind == ExprKind::StructInit) {
+            if (!compileExpr(call.args[0])) return false;
+            emitKeepRax();
+            return true;
+        }
         const int size = static_cast<int>(info->fields.size() * 8);
-        runtimeCall("mk_nat_alloc", 1, [&]() {
+        std::vector<int64_t> descWords;
+        descWords.push_back(static_cast<int64_t>(info->fields.size()));
+        for (const FieldInfo& field : info->fields) descWords.push_back(typeIsOwning(field.type) ? 2 : 0);
+        const int desc = internDesc(descWords);
+        runtimeCall("mk_nat_block_alloc_owned", 2, [&]() {
             movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(0);
+            emitDescArgIndex(desc, 1);
         });
         return true;
     }
@@ -4187,9 +5591,27 @@ bool NativeCompiler::emitDefersFrom(size_t depth) {
         // vector we are iterating.
         const std::vector<StmtPtr> list = deferStack_[i - 1];
         for (size_t j = list.size(); j > 0; --j) {
-            if (!compileStmt(list[j - 1])) return false;
+            if (!compileStatementInScope(list[j - 1])) return false;
         }
     }
+    return true;
+}
+
+// MKOD 1.0.6: a statement that can allocate runs between a temp mark and a temp
+// release, so the objects it created but did not hand to a binding are freed
+// before the next statement starts. A statement without a call, a concatenation
+// or a literal allocates nothing and pays no runtime call at all.
+bool NativeCompiler::compileStatementInScope(const StmtPtr& stmt) {
+    if (!stmt) return true;
+    if (currentFunction_ == nullptr || inlineDepth_ > 0) return compileStmt(stmt);
+    if (!stmtAllocates(stmt)) return compileStmt(stmt);
+    const int markSlot = allocTemp();
+    const int savedMark = stmtTempMarkSlot_;
+    emitTempMarkToSlot(markSlot);
+    stmtTempMarkSlot_ = markSlot;
+    if (!compileStmt(stmt)) return false;
+    stmtTempMarkSlot_ = savedMark;
+    emitTempReleaseToSlot(markSlot);
     return true;
 }
 
@@ -4198,26 +5620,19 @@ bool NativeCompiler::compileBlock(const BlockPtr& block) {
     const size_t mark = locals_.size();
     // MKOD 1.0.5 stage 4: every block owns the `defer` statements written in it.
     deferStack_.emplace_back();
+    scopes_.push_back(BlockScope{mark});
     for (const StmtPtr& stmt : block->stmts) {
-        if (!compileStmt(stmt)) return false;
+        if (!compileStatementInScope(stmt)) return false;
     }
     // The deferred statements run when the block is left, in reverse order.
     const size_t depth = deferStack_.size() - 1;
     if (!emitDefersFrom(depth)) return false;
     deferStack_.pop_back();
-    // MKOD 1.0.4: release the str bindings declared in this block that nothing
-    // else can reference (see StrLocalEscapeScan). A `return`/`break`/`continue`
-    // that leaves the block early skips the release, which only leaks.
-    if (currentFunction_ != nullptr && inlineDepth_ == 0) {
-        for (size_t i = mark; i < locals_.size(); ++i) {
-            const Local& local = locals_[i];
-            if (!local.type || !isStringTypeOf(local.type)) continue;
-            if (local.name.rfind("__mkot_", 0) == 0) continue;
-            if (!strLocalCanRelease(*currentFunction_, local.name)) continue;
-            loadRaxLocal(local.offset);
-            runtimeCall("mk_nat_str_release", 1, [&]() { putArg(0); });
-        }
-    }
+    scopes_.pop_back();
+    // MKOD 1.0.6: release the bindings of this block. Every early exit
+    // (`return`, `break`, `continue`, `?`) emits the same release before it
+    // leaves, so the objects of a block end with the block on every path.
+    emitReleaseLocalsFrom(mark);
     locals_.resize(mark);
     return true;
 }
@@ -4231,15 +5646,34 @@ bool NativeCompiler::compileStmt(const StmtPtr& stmt) {
             auto found = sema_.letTypes.find(let.get());
             if (found != sema_.letTypes.end()) type = found->second;
             if (!type && let->init) type = sema_.typeOf(let->init.get());
+            // MKOD 1.0.6 stage 1b: a binding that only ever reads a string
+            // literal keeps the pinned literal itself - no copy is made and
+            // there is nothing to release.
+            bool pinnedBinding = false;
             if (let->init) {
                 if (!compileExprCoerced(let->init, type)) return false;
-                cloneValue(type);
+                pinnedBinding = isStringTypeOf(type) && origin_ == StrOrigin::Immutable &&
+                                let->init->kind == ExprKind::String &&
+                                currentFunction_ != nullptr && inlineDepth_ == 0 &&
+                                letIsReadOnly(*currentFunction_, let->name, &sema_);
+                if (!pinnedBinding) cloneValue(type);
             } else {
                 defaultInit(type);
             }
+            // MKOD 1.0.6: the binding owns the object now, so a value the
+            // statement tracked is taken off its temp list (a copy the compiler
+            // made is owned from the start) and released when the block ends.
+            // A `Weak<T>` copy is the exception: `mk_nat_weak_clone` allocates a
+            // new handle on the temp list even when the source is a plain binding.
+            const bool owning = typeIsOwning(type);
+            const bool weakCopy = type != nullptr && type->kind == TypeKind::Weak;
+            if (owning && !pinnedBinding && (weakCopy || !let->init || exprAllocates(let->init)))
+                emitKeepRax();
             const int offset = allocLocal(let->name, type);
             if (offset < 0) return false;
             storeRaxLocal(offset);
+            if (owning && !pinnedBinding && currentFunction_ != nullptr && inlineDepth_ == 0)
+                locals_.back().release = localCanRelease(*currentFunction_, let->name, type);
             return true;
         }
         case StmtKind::ExprStmt:
@@ -4255,26 +5689,68 @@ bool NativeCompiler::compileStmt(const StmtPtr& stmt) {
             auto ret = std::static_pointer_cast<ReturnStmt>(stmt);
             TypePtr retT = currentFunction_ ? currentFunction_->ret : nullptr;
             const bool hasDefers = !deferStack_.empty();
+            // MKOD 1.0.6: `return s` moves the object of `s` to the caller, so
+            // the binding is not released on this path; every other live
+            // binding and all temporaries are released before the jump.
+            int movedIndex = -1;
+            if (ret->value && ret->value->kind == ExprKind::Ident) {
+                const std::string& name = std::static_pointer_cast<IdentExpr>(ret->value)->name;
+                for (size_t i = locals_.size(); i > 0; --i) {
+                    if (locals_[i - 1].name == name && locals_[i - 1].release) {
+                        movedIndex = static_cast<int>(i - 1);
+                        break;
+                    }
+                }
+            }
+            // A returned parameter is handed to the caller as well, so the
+            // function exit (which shares one label for every path) must stop
+            // treating it as a binding of its own.
+            if (movedIndex >= 0 && static_cast<size_t>(movedIndex) < paramLocalCount_)
+                locals_[movedIndex].release = false;
+            bool anyRelease = false;
+            for (size_t i = locals_.size(); i > 0; --i) {
+                if (locals_[i - 1].release) {
+                    anyRelease = true;
+                    break;
+                }
+            }
+            const bool release = currentFunction_ != nullptr && inlineDepth_ == 0 &&
+                                 (hasDefers || funcTempMarkSlot_ >= 0 || anyRelease);
             int returnSlot = -1;
             if (ret->value) {
                 if (!compileExprCoerced(ret->value, retT)) return false;
-                if (hasDefers) {
-                    // The deferred statements may clobber RAX: park the value.
+                if (typeIsOwning(retT) && exprAllocates(ret->value)) {
+                    // MKOD 1.0.6: the returned object leaves the function, so the
+                    // temp release of this statement must not free it. A private
+                    // binding is moved (`movedIndex`), a value created here is
+                    // handed over as it is, and a borrowed object (a shared
+                    // parameter, a global, a field or an array element) keeps its
+                    // owner: the caller sees `returnsBorrowed` and does not take
+                    // ownership of the result. A value that allocates nothing (a
+                    // pinned literal, a moved binding, a copy the compiler made)
+                    // is not on the temp list, so it costs no keep call.
+                    emitKeepRax();
+                }
+                if (hasDefers || release) {
+                    // The deferred statements and the release calls clobber RAX.
                     returnSlot = allocTemp();
                     storeRaxLocal(returnSlot);
                 }
-                if (isFloatTypeOf(retT)) loadXmmGpr(0, RAX, retT->bits != 32);
             } else {
                 xorEaxEax();
             }
             if (hasDefers) {
                 if (!emitDefersFrom(0)) return false;
-                if (returnSlot >= 0) {
-                    loadRaxLocal(returnSlot);
-                    if (isFloatTypeOf(retT)) loadXmmGpr(0, RAX, retT->bits != 32);
-                } else {
-                    xorEaxEax();
-                }
+            }
+            if (release) {
+                emitReleaseLocalsFrom(0, movedIndex);
+                emitReleaseTempsForExit();
+            }
+            if (returnSlot >= 0) {
+                loadRaxLocal(returnSlot);
+                if (isFloatTypeOf(retT)) loadXmmGpr(0, RAX, retT->bits != 32);
+            } else if (!ret->value) {
+                xorEaxEax();
             }
             jumpTo(returnLabel_);
             return true;
@@ -4283,12 +5759,20 @@ bool NativeCompiler::compileStmt(const StmtPtr& stmt) {
             if (loopStack_.empty()) return fail("native backend: break outside loop");
             if (!loopDeferDepth_.empty() && !emitDefersFrom(loopDeferDepth_.back()))
                 return false;
+            // MKOD 1.0.6: release the bindings of the loop body and the loop
+            // variable, plus the temporaries of the loop statement.
+            if (!loopVarLocalMark_.empty()) emitReleaseLocalsFrom(loopVarLocalMark_.back());
+            if (!loopTempMarkSlot_.empty() && loopTempMarkSlot_.back() >= 0)
+                emitTempReleaseToSlot(loopTempMarkSlot_.back());
             jumpTo(loopStack_.back().first);
             return true;
         case StmtKind::Continue:
             if (loopStack_.empty()) return fail("native backend: continue outside loop");
             if (!loopDeferDepth_.empty() && !emitDefersFrom(loopDeferDepth_.back()))
                 return false;
+            // The loop variable stays alive for the next iteration: it is
+            // released by the loop epilogue, after the continue label.
+            if (!loopBodyLocalMark_.empty()) emitReleaseLocalsFrom(loopBodyLocalMark_.back());
             jumpTo(loopStack_.back().second);
             return true;
         case StmtKind::Defer: {
@@ -4327,13 +5811,20 @@ bool NativeCompiler::compileIf(const IfStmt& stmt) {
 bool NativeCompiler::compileWhile(const WhileStmt& stmt) {
     const int startLabel = newLabel();
     const int endLabel = newLabel();
+    const size_t loopVarMark = locals_.size();
     bindLabel(startLabel);
     if (!compileCondition(stmt.cond, endLabel)) return false;
     loopDeferDepth_.push_back(deferStack_.size());
-        loopStack_.push_back({endLabel, startLabel});
+    loopStack_.push_back({endLabel, startLabel});
+    loopTempMarkSlot_.push_back(stmtTempMarkSlot_);
+    loopVarLocalMark_.push_back(loopVarMark);
+    loopBodyLocalMark_.push_back(locals_.size());
     const bool ok = compileBlock(stmt.body);
     loopStack_.pop_back();
-        loopDeferDepth_.pop_back();
+    loopDeferDepth_.pop_back();
+    loopTempMarkSlot_.pop_back();
+    loopVarLocalMark_.pop_back();
+    loopBodyLocalMark_.pop_back();
     if (!ok) return false;
     jumpTo(startLabel);
     bindLabel(endLabel);
@@ -4342,7 +5833,7 @@ bool NativeCompiler::compileWhile(const WhileStmt& stmt) {
 
 bool NativeCompiler::compileFor(const ForStmt& stmt) {
     const size_t mark = locals_.size();
-    if (stmt.init && !compileStmt(stmt.init)) return false;
+    if (stmt.init && !compileStatementInScope(stmt.init)) return false;
     const int startLabel = newLabel();
     const int endLabel = newLabel();
     const int continueLabel = newLabel();
@@ -4351,15 +5842,23 @@ bool NativeCompiler::compileFor(const ForStmt& stmt) {
         if (!compileCondition(stmt.cond, endLabel)) return false;
     }
     loopDeferDepth_.push_back(deferStack_.size());
-        loopStack_.push_back({endLabel, continueLabel});
+    loopStack_.push_back({endLabel, continueLabel});
+    loopTempMarkSlot_.push_back(stmtTempMarkSlot_);
+    loopVarLocalMark_.push_back(mark);
+    loopBodyLocalMark_.push_back(locals_.size());
     const bool ok = compileBlock(stmt.body);
     loopStack_.pop_back();
-        loopDeferDepth_.pop_back();
+    loopDeferDepth_.pop_back();
+    loopTempMarkSlot_.pop_back();
+    loopVarLocalMark_.pop_back();
+    loopBodyLocalMark_.pop_back();
     if (!ok) return false;
     bindLabel(continueLabel);
-    if (stmt.step && !compileStmt(stmt.step)) return false;
+    if (stmt.step && !compileStatementInScope(stmt.step)) return false;
     jumpTo(startLabel);
     bindLabel(endLabel);
+    // A `for` statement whose init declared a binding releases it here too.
+    emitReleaseLocalsFrom(mark);
     locals_.resize(mark);
     return true;
 }
@@ -4397,9 +5896,15 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
         jumpIfZero(endLabel);
         loopDeferDepth_.push_back(deferStack_.size());
         loopStack_.push_back({endLabel, continueLabel});
+        loopTempMarkSlot_.push_back(stmtTempMarkSlot_);
+        loopVarLocalMark_.push_back(mark);
+        loopBodyLocalMark_.push_back(locals_.size());
         const bool ok = compileBlock(stmt.body);
         loopStack_.pop_back();
         loopDeferDepth_.pop_back();
+        loopTempMarkSlot_.pop_back();
+        loopVarLocalMark_.pop_back();
+        loopBodyLocalMark_.pop_back();
         if (!ok) return false;
         bindLabel(continueLabel);
         loadRaxLocal(varOffset);
@@ -4430,6 +5935,7 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
         storeRaxLocal(idxSlot);
         const int varOffset = allocLocal(stmt.varName, elemT);
         if (varOffset < 0) return false;
+        const size_t varIndex = locals_.size() - 1;
         const int startLabel = newLabel();
         const int continueLabel = newLabel();
         const int endLabel = newLabel();
@@ -4444,15 +5950,30 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
             movRegImm64(RAX, static_cast<uint64_t>(kind)); putArg(1);
             loadRaxLocal(idxSlot); putArg(2);
         });
+        origin_ = StrOrigin::Unknown;
         cloneValue(elemT);
+        // MKOD 1.0.6: the loop variable owns its copy of the element: the copy is
+        // owned from the start and released at the end of every iteration.
+        const bool owningElem = typeIsOwning(elemT);
         storeRaxLocal(varOffset);
+        if (owningElem && currentFunction_ != nullptr && inlineDepth_ == 0)
+            locals_[varIndex].release = localCanRelease(*currentFunction_, stmt.varName, elemT);
         loopDeferDepth_.push_back(deferStack_.size());
         loopStack_.push_back({endLabel, continueLabel});
+        loopTempMarkSlot_.push_back(stmtTempMarkSlot_);
+        loopVarLocalMark_.push_back(mark);
+        loopBodyLocalMark_.push_back(locals_.size());
         const bool ok = compileBlock(stmt.body);
         loopStack_.pop_back();
         loopDeferDepth_.pop_back();
+        loopTempMarkSlot_.pop_back();
+        loopVarLocalMark_.pop_back();
+        loopBodyLocalMark_.pop_back();
         if (!ok) return false;
         bindLabel(continueLabel);
+        // The iteration ends here: release the loop variable (a `break` above
+        // already released it, which the header makes a no-op).
+        emitReleaseLocalsFrom(mark);
         loadRaxLocal(idxSlot);
         addRegImm(RAX, 1);
         canonicalize(makeIntType(32, true));
@@ -4494,9 +6015,15 @@ bool NativeCompiler::compileForIn(const ForInStmt& stmt) {
         storeRaxLocal(varOffset);
         loopDeferDepth_.push_back(deferStack_.size());
         loopStack_.push_back({endLabel, continueLabel});
+        loopTempMarkSlot_.push_back(stmtTempMarkSlot_);
+        loopVarLocalMark_.push_back(mark);
+        loopBodyLocalMark_.push_back(locals_.size());
         const bool ok = compileBlock(stmt.body);
         loopStack_.pop_back();
         loopDeferDepth_.pop_back();
+        loopTempMarkSlot_.pop_back();
+        loopVarLocalMark_.pop_back();
+        loopBodyLocalMark_.pop_back();
         if (!ok) return false;
         bindLabel(continueLabel);
         loadRaxLocal(idxSlot);
@@ -4593,6 +6120,7 @@ bool NativeCompiler::compileMatchExpr(const std::shared_ptr<MatchExpr>& expr) {
         if (!compileCaseCondition(arm.first, subjectSlot, subjectT, nextLabel)) return false;
         if (arm.first.kind == PatternKind::Binding) {
             loadRaxLocal(subjectSlot);
+            origin_ = StrOrigin::Unknown;
             cloneValue(subjectT);
             const int bindingOffset = allocLocal(arm.first.bindingName, subjectT);
             if (bindingOffset < 0) return false;
@@ -4630,6 +6158,7 @@ bool NativeCompiler::compileMatch(const std::shared_ptr<MatchStmt>& stmt) {
         if (!compileCaseCondition(pattern, subjectSlot, subjectT, nextLabel)) return false;
         if (pattern.kind == PatternKind::Binding) {
             loadRaxLocal(subjectSlot);
+            origin_ = StrOrigin::Unknown;
             cloneValue(subjectT);
             const int bindingOffset = allocLocal(pattern.bindingName, subjectT);
             if (bindingOffset < 0) return false;
@@ -4650,10 +6179,17 @@ bool NativeCompiler::compileMatch(const std::shared_ptr<MatchStmt>& stmt) {
 }
 
 bool NativeCompiler::compileFunction(const FuncInfo& fn) {
+    if (traceCalls_ != nullptr) traceCalls_->push_back("== fn " + fn.name);
     locals_.clear();
     loopStack_.clear();
     deferStack_.clear();
     loopDeferDepth_.clear();
+    scopes_.clear();
+    loopTempMarkSlot_.clear();
+    loopBodyLocalMark_.clear();
+    loopVarLocalMark_.clear();
+    funcTempMarkSlot_ = -1;
+    stmtTempMarkSlot_ = -1;
     stackWords_ = 0;
     maxLocalOffset_ = 0;
     currentFunction_ = &fn;
@@ -4710,18 +6246,39 @@ bool NativeCompiler::compileFunction(const FuncInfo& fn) {
         if (isStringTypeOf(pt)) {
             // MKOD 1.0.4: a str parameter the body only reads is shared with
             // the caller instead of being cloned (see ParamWriteScan above).
-            if (paramIsReadOnly(fn, p.name)) continue;
+            if (paramIsReadOnly(fn, p.name, &sema_)) continue;
             loadRaxLocal(offset);
             runtimeCall("mk_nat_str_clone", 1, [&]() { putArg(0); });
+            // MKOD 1.0.6 stage 1b: the clone is owned by the callee (it is
+            // released at the function exit when nothing escapes).
             storeRaxLocal(offset);
         } else if (isStructTypeOf(pt)) {
-            const int size = structSize(pt);
             loadRaxLocal(offset);
-            runtimeCall("mk_nat_memdup", 2, [&]() {
+            runtimeCall("mk_nat_block_clone", 2, [&]() {
                 putArg(0);
-                movRegImm64(RAX, static_cast<uint64_t>(size)); putArg(1);
+                emitDescArg(pt, 1);
             });
             storeRaxLocal(offset);
+        }
+    }
+    // MKOD 1.0.6: the function's own temp scope. Parameter clones are taken
+    // before the mark so statement releases never touch them; the exit path
+    // releases the cloned parameters and everything above the mark.
+    if (inlineDepth_ == 0) {
+        paramLocalCount_ = locals_.size();
+        funcTempMarkSlot_ = allocTemp();
+        emitTempMarkToSlot(funcTempMarkSlot_);
+        for (const ParamInfo& p : fn.params) {
+            if (p.isSelf) continue;
+            const bool cloned = isStringTypeOf(p.type) ? !paramIsReadOnly(fn, p.name, &sema_)
+                                                       : isStructTypeOf(p.type);
+            if (!cloned) continue;
+            for (Local& local : locals_) {
+                if (local.name == p.name) {
+                    local.release = localCanRelease(fn, p.name, p.type);
+                    break;
+                }
+            }
         }
     }
     if (options_.debug) {
@@ -4748,6 +6305,16 @@ bool NativeCompiler::compileFunction(const FuncInfo& fn) {
         popRax();
         if (isFloatTypeOf(fn.ret)) loadXmmGpr(0, RAX, fn.ret->bits != 32);
     }
+    // MKOD 1.0.6: the exit path releases the cloned parameters and everything
+    // still on the temp list (a statement that returned early already released
+    // its own bindings; the header makes the second release a no-op).
+    if (funcTempMarkSlot_ >= 0) {
+        pushRax();
+        emitReleaseLocalsFrom(0);
+        emitReleaseTempsForExit();
+        popRax();
+        if (isFloatTypeOf(fn.ret)) loadXmmGpr(0, RAX, fn.ret->bits != 32);
+    }
     const uint32_t frameSize = alignUp(static_cast<uint32_t>(maxLocalOffset_ + 16), 16);
     putU32(code_, framePatch_, frameSize);
     u8(0xC9);
@@ -4764,6 +6331,13 @@ bool NativeCompiler::compileEntry() {
     envLocal_ = -1;
     currentLambda_ = nullptr;
     returnLabel_ = -1;
+    funcTempMarkSlot_ = -1;
+    stmtTempMarkSlot_ = -1;
+    paramLocalCount_ = 0;
+    scopes_.clear();
+    loopTempMarkSlot_.clear();
+    loopBodyLocalMark_.clear();
+    loopVarLocalMark_.clear();
     tempCounter_ = 0;
     u8(0x55);
     movRegReg(RBP, RSP);
@@ -4782,6 +6356,9 @@ bool NativeCompiler::compileEntry() {
         } else {
             defaultInit(gt);
         }
+        // MKOD 1.0.6: a global lives for the whole run - take a tracked value
+        // off the temp list so no statement release can free it.
+        if (typeIsOwning(gt) && (!g->decl || !g->decl->init || exprAllocates(g->decl->init))) emitKeepRax();
         size_t at = 0;
         storeRaxRip(at);
         globalFixes_.push_back({at, globalIndex_[g]});
@@ -4796,6 +6373,9 @@ bool NativeCompiler::compileEntry() {
     }
     const int exitOffset = allocLocal("__exit_code", makeIntType(32, true));
     storeRaxLocal(exitOffset);
+    // `markk run --memory-report` sets MKOD_MEMORY_REPORT=1 for the program; the
+    // helper prints nothing unless the variable is set.
+    runtimeCall("mk_nat_mem_report", 1, [&]() { xorEaxEax(); putArg(0); });
     runtimeCall("mk_rt_stdout_flush", 0, []() {});
     const int exitSlot = internImport("kernel32.dll", "ExitProcess");
     {
@@ -4869,6 +6449,8 @@ bool NativeCompiler::writeDebugMap() {
 
 NativeResult NativeCompiler::run() {
     NativeResult result;
+    std::vector<std::string> trace;
+    if (std::getenv("MKOD_TRACE_CALLS") != nullptr) traceCalls_ = &trace;
     std::unordered_set<const FuncInfo*> seenFunctions;
     for (const ModuleInfo* mod : sema_.modules) {
         if (!mod || !mod->mod) continue;
@@ -4930,6 +6512,10 @@ NativeResult NativeCompiler::run() {
             return result;
         }
         funcEnds_[fn] = code_.size();
+    }
+    if (traceCalls_ != nullptr) {
+        for (const std::string& name : trace) std::fprintf(stderr, "call %s\n", name.c_str());
+        traceCalls_ = nullptr;
     }
     for (const JumpFix& jump : jumps_) {
         if (jump.label < 0 || static_cast<size_t>(jump.label) >= labels_.size() ||

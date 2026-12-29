@@ -67,6 +67,17 @@ struct Range {
     T hi{};
 };
 
+// MKOD 1.0.6: `move(x)` - the value leaves the binding. The result is the value
+// itself and the source is reset to a default value, so its destructor and its
+// release see an empty object. A moved-out binding must not be used again
+// (`--strict` reports that as MK3066).
+template <class T>
+T take(T& value) {
+    T out = static_cast<T&&>(value);
+    value = T{};
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Fail-fast helpers
 // ---------------------------------------------------------------------------
@@ -389,6 +400,116 @@ struct Result {
     }
     T unwrap_or(const T& fallback) const { return ok ? value : fallback; }
 };
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.6 stage 3: `Box<T>`, `Rc<T>` and `Weak<T>`.
+//
+// Box<T> is a value that owns one heap slot; copying a Box copies the value it
+// holds. Rc<T> shares one control block between every handle: `clone()` makes a
+// second strong handle, `downgrade()` a weak one, and the value dies when the
+// last strong handle goes away. Weak<T> never keeps the value alive; `upgrade()`
+// returns the handle again as long as a strong one exists.
+// ---------------------------------------------------------------------------
+template <class T>
+struct Box {
+    // A Box owns its value: copying a Box copies the value it holds, so two
+    // bindings never share one slot. `get()` hands out a copy for the same
+    // reason, and `set()` replaces the value in place.
+    T value{};
+    Box() = default;
+    explicit Box(const T& v) : value(v) {}
+    T get() const { return value; }
+    void set(const T& v) { value = v; }
+};
+
+template <class T>
+struct RcBlock {
+    int64_t strong = 1;
+    int64_t weak = 0;
+    T value{};
+};
+
+template <class T>
+struct Rc;
+template <class T>
+struct Weak;
+
+template <class T>
+struct Rc {
+    RcBlock<T>* block = nullptr;
+    Rc() = default;
+    explicit Rc(const T& v) : block(new RcBlock<T>()) { block->value = v; }
+    explicit Rc(RcBlock<T>* existing) : block(existing) {
+        if (block != nullptr) ++block->strong;
+    }
+    Rc(const Rc& other) : block(other.block) {
+        if (block != nullptr) ++block->strong;
+    }
+    Rc& operator=(const Rc& other) {
+        if (this == &other) return *this;
+        releaseBlock();
+        block = other.block;
+        if (block != nullptr) ++block->strong;
+        return *this;
+    }
+    ~Rc() { releaseBlock(); }
+    void releaseBlock() {
+        if (block == nullptr) return;
+        if (--block->strong <= 0) {
+            // The value dies with the last strong handle; the control block is
+            // kept while a Weak<T> still points at it, so `upgrade()` can still
+            // answer None instead of reading freed memory.
+            block->strong = 0;
+            block->value = T{};
+            if (block->weak <= 0) delete block;
+        }
+        block = nullptr;
+    }
+    T get() const { return block != nullptr ? block->value : T{}; }
+    void set(const T& v) {
+        if (block != nullptr && block->strong > 0) block->value = v;
+    }
+    Rc<T> clone() const { return Rc<T>(block); }
+    Weak<T> downgrade() const;
+    int64_t strong_count() const { return block != nullptr ? block->strong : 0; }
+    int64_t weak_count() const { return block != nullptr ? block->weak : 0; }
+};
+
+template <class T>
+struct Weak {
+    RcBlock<T>* block = nullptr;
+    Weak() = default;
+    explicit Weak(RcBlock<T>* existing) : block(existing) {
+        if (block != nullptr) ++block->weak;
+    }
+    Weak(const Weak& other) : block(other.block) {
+        if (block != nullptr) ++block->weak;
+    }
+    Weak& operator=(const Weak& other) {
+        if (this == &other) return *this;
+        releaseBlock();
+        block = other.block;
+        if (block != nullptr) ++block->weak;
+        return *this;
+    }
+    ~Weak() { releaseBlock(); }
+    void releaseBlock() {
+        if (block == nullptr) return;
+        if (--block->weak <= 0 && block->strong <= 0) delete block;
+        block = nullptr;
+    }
+    Option<Rc<T>> upgrade() const {
+        if (block == nullptr || block->strong <= 0) return Option<Rc<T>>::none();
+        return Option<Rc<T>>::some(Rc<T>(block));
+    }
+    int64_t strong_count() const { return block != nullptr ? block->strong : 0; }
+    int64_t weak_count() const { return block != nullptr ? block->weak : 0; }
+};
+
+template <class T>
+Weak<T> Rc<T>::downgrade() const {
+    return Weak<T>(block);
+}
 
 // ---------------------------------------------------------------------------
 // MKOD 1.0.5 stage 4: `defer`. The MSVC backend lowers `defer <stmt>` to this

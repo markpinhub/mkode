@@ -165,6 +165,22 @@ TypePtr Analyzer::resolveType(const TypeExprPtr& te, const ModuleInfo* m) {
                 // MKOD 1.0.5 stage 4: the built-in generic types.
                 const bool isOption = nt->path.size() == 1 && nt->path[0] == "Option";
                 const bool isResult = nt->path.size() == 1 && nt->path[0] == "Result";
+                const bool isBox = nt->path.size() == 1 && nt->path[0] == "Box";
+                const bool isRc = nt->path.size() == 1 && nt->path[0] == "Rc";
+                const bool isWeak = nt->path.size() == 1 && nt->path[0] == "Weak";
+                if (isBox || isRc || isWeak) {
+                    if (nt->typeArgs.size() != 1) {
+                        error(te->loc, "MK3045",
+                              "'" + nt->path[0] + "' takes exactly one type argument.",
+                              "Write '" + nt->path[0] + "<i32>'.");
+                        return makeErrorType();
+                    }
+                    TypePtr inner = resolveType(nt->typeArgs[0], m);
+                    if (!inner) inner = makeErrorType();
+                    if (isBox) return makeBoxType(inner);
+                    if (isRc) return makeRcType(inner);
+                    return makeWeakType(inner);
+                }
                 if (isOption) {
                     if (nt->typeArgs.size() != 1) {
                         error(te->loc, "MK3045", "'Option' takes exactly one type argument.",
@@ -187,7 +203,8 @@ TypePtr Analyzer::resolveType(const TypeExprPtr& te, const ModuleInfo* m) {
                 }
                 error(te->loc, "MK3045",
                       "Type '" + nt->path.back() + "' does not take type arguments.",
-                      "Only 'Option<T>' and 'Result<T, E>' are generic types.");
+                      "Only 'Option<T>', 'Result<T, E>', 'Box<T>', 'Rc<T>' and 'Weak<T>' are "
+                      "generic types.");
                 return makeErrorType();
             }
             return resolveNamedType(nt->path, te->loc, m);

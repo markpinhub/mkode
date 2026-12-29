@@ -97,6 +97,12 @@ ProcessResult runProgramWithTimeout(const std::string& exePath,
                                     const std::vector<std::string>& args, int timeoutMs,
                                     size_t maxOutputBytes = 1024 * 1024);
 
+// MKOD 1.0.6: runs a command line that is already quoted for cmd.exe and
+// captures its combined output (`markk editors` drives the `.cmd` launchers of
+// the VS Code family).
+ProcessResult runCommandLine(const std::string& commandLine, int timeoutMs,
+                             size_t maxOutputBytes = 64 * 1024);
+
 // True when the host platform can build native executables.
 bool backendAvailable(const ToolchainPaths& toolchain);
 

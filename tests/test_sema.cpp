@@ -1050,6 +1050,98 @@ MKOD_TEST(Sema, ChecksStrictOwnership) {
         "fn main() -> i32:\n"
         "    return 0\n",
         distinct));
+
+    // MKOD 1.0.6 stage 2: MK3063 - a binding that owns an object hands out its
+    // address, so the native backend never releases it.
+    const std::string leakAddress =
+        "fn take(p: ptr str) -> i32:\n"
+        "    if p == null:\n"
+        "        return 0\n"
+        "    return 1\n"
+        "fn bad() -> i32:\n"
+        "    let s = \"a\" + \"b\"\n"
+        "    return take(&s)\n"
+        "fn main() -> i32:\n"
+        "    return 0\n";
+    Analyzed addrLeak;
+    CHECK(!analyzeStrict(leakAddress, addrLeak));
+    CHECK(mkodtest::hasDiag(addrLeak.diags, "MK3063"));
+    Analyzed addrLeakLax;
+    CHECK(analyze(leakAddress, addrLeakLax));
+
+    // ... and so does a raw byte pointer handed to a call.
+    Analyzed rawLeak;
+    CHECK(!analyzeStrict(
+        "fn raw(p: ptr u8) -> i32:\n"
+        "    if p == null:\n"
+        "        return 0\n"
+        "    return 1\n"
+        "fn bad() -> i32:\n"
+        "    let s = \"c\" + \"d\"\n"
+        "    return raw(s)\n"
+        "fn main() -> i32:\n"
+        "    return 0\n",
+        rawLeak));
+    CHECK(mkodtest::hasDiag(rawLeak.diags, "MK3063"));
+
+    // A pinned literal has no heap object to keep alive, and `&x` of a number is
+    // not an owning binding.
+    Analyzed noLeak;
+    CHECK(analyzeStrict(
+        "fn peek(p: ptr i32) -> i32:\n"
+        "    if p == null:\n"
+        "        return 0\n"
+        "    return *p\n"
+        "fn ok() -> i32:\n"
+        "    let s = \"literal\"\n"
+        "    var x = 1\n"
+        "    let n = peek(&x)\n"
+        "    return s.len() + n\n"
+        "fn main() -> i32:\n"
+        "    return ok()\n",
+        noLeak));
+
+    // MK3064: the result of an indirect (closure) call is owned by nobody.
+    Analyzed closureLeak;
+    CHECK(!analyzeStrict(
+        "fn bad() -> i32:\n"
+        "    let f = fn() -> str: \"x\" + \"y\"\n"
+        "    let s = f()\n"
+        "    return s.len()\n"
+        "fn main() -> i32:\n"
+        "    return 0\n",
+        closureLeak));
+    CHECK(mkodtest::hasDiag(closureLeak.diags, "MK3064"));
+
+    // A closure that returns a number owns nothing, so it stays clean.
+    Analyzed closureNumber;
+    CHECK(analyzeStrict(
+        "fn ok() -> i32:\n"
+        "    let f = fn() -> i32: 2 + 3\n"
+        "    return f()\n"
+        "fn main() -> i32:\n"
+        "    return ok()\n",
+        closureNumber));
+
+    // MK3065: a global of an owning type lives until the process ends.
+    const std::string globalLeak =
+        "var names: [str]\n"
+        "fn main() -> i32:\n"
+        "    names.push(\"a\")\n"
+        "    return names.len()\n";
+    Analyzed globLeak;
+    CHECK(!analyzeStrict(globalLeak, globLeak));
+    CHECK(mkodtest::hasDiag(globLeak.diags, "MK3065"));
+    Analyzed globLeakLax;
+    CHECK(analyze(globalLeak, globLeakLax));
+
+    // A global that holds a pinned string literal allocates nothing.
+    Analyzed literalGlobal;
+    CHECK(analyzeStrict(
+        "var label: str = \"ready\"\n"
+        "fn main() -> i32:\n"
+        "    return label.len()\n",
+        literalGlobal));
 }
 // MKOD 1.0.5 stage 8: `async fn` and `await`.
 //

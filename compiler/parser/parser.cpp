@@ -649,8 +649,11 @@ TypeExprPtr Parser::parseType() {
         return a;
     }
     // MKOD 1.0.5 stage 4: the built-in generic types `Option<T>` and
-    // `Result<T, E>`. Only those two names take type arguments today.
-    if (at(Tok::Ident) && (cur().text == "Option" || cur().text == "Result") &&
+    // `Result<T, E>`; MKOD 1.0.6 stage 3 adds `Box<T>`, `Rc<T>` and `Weak<T>`.
+    // Only those names take type arguments today.
+    if (at(Tok::Ident) &&
+        (cur().text == "Option" || cur().text == "Result" || cur().text == "Box" ||
+         cur().text == "Rc" || cur().text == "Weak") &&
         peek(1).type == Tok::Lt) {
         const Token& t = cur();
         auto n = std::make_shared<NamedTypeExpr>();

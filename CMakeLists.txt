@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(MKOD
-    VERSION 1.0.5
-    DESCRIPTION "MKOD (Mark Kod) programming language and MarkK 1.0.5 compiler"
+    VERSION 1.0.6
+    DESCRIPTION "MKOD (Mark Kod) programming language and MarkK 1.0.6 compiler"
     LANGUAGES CXX
 )
 

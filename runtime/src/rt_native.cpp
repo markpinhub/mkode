@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <psapi.h>
 #include <shellapi.h>
 #include <string>
 #include <type_traits>
@@ -93,21 +94,127 @@ std::string& strMut(void* handle) {
 }
 
 // ---------------------------------------------------------------------------
-// String object pool (MKOD 1.0.2).
+// Object headers and ownership bookkeeping (MKOD 1.0.6).
 //
-// The native backend gives every `str` binding its own heap std::string object
-// and never calls destructors (the runtime leaked string objects before 1.0.2
-// too), so one operator new per clone/concat is pure overhead. These small
+// Every heap object the native backend owns - a `str` (std::string object), a
+// `[T]` (std::vector<T> object) or a raw block (struct, enum with data,
+// Option/Result, closure, range) - is preceded by a 32-byte header. The header
+// lets the runtime release an object from the pointer alone (no side table):
+// it says what the object is, whether it may be released at all (string
+// literals are pinned) and how many bytes it occupies for the memory report.
+// A released object gets the `dead` magic, so a second release of the same
+// pointer is a no-op instead of a double free.
+// ---------------------------------------------------------------------------
+enum ObjKind : uint16_t {
+    OBJ_STR = 1,
+    OBJ_RAW = 2,
+    OBJ_ARR = 3,
+    // MKOD 1.0.6 stage 3: a `Weak<T>` handle - a one-slot block that points at
+    // the `Rc<T>` control block without keeping its value alive.
+    OBJ_WEAK = 4
+};
+constexpr uint32_t kObjAlive = 0x4D4B4F42u;   // live object
+constexpr uint32_t kObjDead = 0x4D4B4F44u;    // released object
+constexpr uint16_t kObjFlagPinned = 1u;       // never released (literal / static)
+// MKOD 1.0.6 stage 1b: an object the code generator created as the content of a
+// binding, a field or an element. It is counted by the memory report but never
+// joins the statement temp list, so a store needs no `mk_nat_temp_keep` call.
+constexpr uint16_t kObjFlagOwned = 2u;
+// MKOD 1.0.6 stage 3: an `Rc<T>` control block. Its two payload slots are
+// `{weak count, value}` and the header's `refs` field is the strong count.
+constexpr uint16_t kObjFlagRc = 4u;
+
+struct ObjHeader {
+    uint32_t magic;
+    uint16_t kind;
+    uint16_t flags;
+    int32_t elemKind;          // array element kind, or the variant of an enum block
+    int32_t refs;              // reference count (1 = one owner)
+    int64_t bytes;
+    const int64_t* desc;       // slot descriptor of a block / of a struct array's elements
+};
+static_assert(sizeof(ObjHeader) == 32, "the object header keeps 16-byte alignment");
+constexpr size_t kObjHeaderSize = sizeof(ObjHeader);
+
+// MKOD 1.0.6 stage 1b: a block (struct, Option/Result, enum with data, closure,
+// interface box, range, closure environment) carries a descriptor of its slots:
+//
+//   desc[0]     = number of 8-byte slots (the payload size / 8)
+//   desc[1 + i] = kSlotNone / kSlotShare / kSlotClone for slot i
+//
+// The descriptor is emitted by the code generator as a static .data table and
+// referenced from the object header, so a release or a copy of a block needs no
+// type information at run time: it walks the descriptor instead.
+constexpr int64_t kSlotNone = 0;    // scalar (number, pointer, enum value)
+constexpr int64_t kSlotShare = 1;   // shared object: retain on copy, release on drop
+constexpr int64_t kSlotClone = 2;   // owned object: deep copy on copy, release on drop
+
+ObjHeader* objHeader(void* object) {
+    return reinterpret_cast<ObjHeader*>(static_cast<char*>(object) - kObjHeaderSize);
+}
+
+// Per-thread ownership state: the list of temporary objects created by the
+// current statement plus the counters behind `markk run --memory-report`.
+struct OwnState {
+    std::vector<void*> temps;
+    int64_t allocObjects = 0;
+    int64_t allocBytes = 0;
+    int64_t freeObjects = 0;
+    int64_t freeBytes = 0;
+    int64_t liveObjects = 0;
+    int64_t liveBytes = 0;
+    int64_t peakObjects = 0;
+    int64_t peakBytes = 0;
+    size_t peakTemps = 0;
+};
+
+OwnState& ownState() {
+    static thread_local OwnState state;
+    return state;
+}
+
+void noteObjectCreated(void* object, ObjHeader* header, bool temporary) {
+    if ((header->flags & kObjFlagPinned) != 0) return;  // static literals are not heap objects
+    OwnState& state = ownState();
+    ++state.allocObjects;
+    state.allocBytes += header->bytes;
+    ++state.liveObjects;
+    state.liveBytes += header->bytes;
+    if (state.liveObjects > state.peakObjects) state.peakObjects = state.liveObjects;
+    if (state.liveBytes > state.peakBytes) state.peakBytes = state.liveBytes;
+    // MKOD 1.0.6 stage 1b: an object the compiler created for a binding, field or
+    // element is owned by that store from the start, so it never joins the temp
+    // list (no `mk_nat_temp_keep` call is needed for it).
+    if (temporary && (header->flags & kObjFlagOwned) == 0) {
+        state.temps.push_back(object);
+        if (state.temps.size() > state.peakTemps) state.peakTemps = state.temps.size();
+    }
+}
+
+void noteObjectReleased(const ObjHeader* header) {
+    OwnState& state = ownState();
+    ++state.freeObjects;
+    state.freeBytes += header->bytes;
+    --state.liveObjects;
+    state.liveBytes -= header->bytes;
+}
+
+// ---------------------------------------------------------------------------
+// String object pool (MKOD 1.0.2, header-aware since 1.0.6).
+//
+// The native backend gives every `str` binding its own heap std::string object,
+// so one operator new per clone/concat would be pure overhead. These small
 // per-thread slabs carve std::string storage without touching the CRT heap for
 // every operation; short strings stay entirely inside the object.
 // ---------------------------------------------------------------------------
 constexpr size_t kStringPoolSlots = 64;
+constexpr size_t kStringSlotStride = ((sizeof(std::string) + kObjHeaderSize + 15) / 16) * 16;
 
 // MKOD 1.0.4: a released object goes back to a per-thread free list, so a
 // string dropped at the end of a loop iteration is rebuilt in the same slot
 // (and the heap buffer of a long string is really freed by the destructor).
 struct StringPoolState {
-    std::string* block = nullptr;
+    char* block = nullptr;
     size_t used = kStringPoolSlots;
     std::vector<std::string*> freeSlots;
 };
@@ -125,21 +232,55 @@ std::string* allocStringObject() {
         return slot;
     }
     if (state.used >= kStringPoolSlots) {
-        state.block = static_cast<std::string*>(std::malloc(sizeof(std::string) * kStringPoolSlots));
+        state.block = static_cast<char*>(std::malloc(kStringSlotStride * kStringPoolSlots));
         if (state.block == nullptr) nativePanic("out of memory");
         state.used = 0;
     }
-    return state.block + state.used++;
+    return reinterpret_cast<std::string*>(state.block + state.used++ * kStringSlotStride +
+                                          kObjHeaderSize);
 }
-std::string* makeString() { return new (allocStringObject()) std::string(); }
-std::string* makeString(const std::string& value) {
-    return new (allocStringObject()) std::string(value);
+
+// `temporary` objects go on the statement temp list; pinned objects (string
+// literals) are shared by the whole process and are never released.
+std::string* makeStringValue(std::string&& value, bool temporary) {
+    std::string* object = new (allocStringObject()) std::string(std::move(value));
+    ObjHeader* header = objHeader(object);
+    header->magic = kObjAlive;
+    header->kind = OBJ_STR;
+    header->flags = temporary ? 0u : kObjFlagPinned;
+    header->elemKind = 0;
+    header->refs = 1;
+    header->bytes = static_cast<int64_t>(sizeof(std::string) + object->capacity());
+    header->desc = nullptr;
+    noteObjectCreated(object, header, temporary);
+    return object;
 }
-std::string* makeString(std::string&& value) {
-    return new (allocStringObject()) std::string(std::move(value));
-}
+std::string* makeString() { return makeStringValue(std::string(), true); }
+std::string* makeString(const std::string& value) { return makeStringValue(std::string(value), true); }
+std::string* makeString(std::string&& value) { return makeStringValue(std::move(value), true); }
 std::string* makeString(const char* text) {
-    return new (allocStringObject()) std::string(text == nullptr ? "" : text);
+    return makeStringValue(std::string(text == nullptr ? "" : text), true);
+}
+// MKOD 1.0.6 stage 1b: a copy the compiler made for a binding, field or element.
+// It is owned by that store immediately, so it never joins the temp list.
+std::string* makeOwnedString(const std::string& value) {
+    std::string* object = new (allocStringObject()) std::string(value);
+    ObjHeader* header = objHeader(object);
+    header->magic = kObjAlive;
+    header->kind = OBJ_STR;
+    header->flags = kObjFlagOwned;
+    header->elemKind = 0;
+    header->refs = 1;
+    header->bytes = static_cast<int64_t>(sizeof(std::string) + object->capacity());
+    header->desc = nullptr;
+    noteObjectCreated(object, header, false);
+    return object;
+}
+std::string* makePinnedString(const std::string& value) {
+    return makeStringValue(std::string(value), false);
+}
+std::string* makePinnedString(const char* text) {
+    return makeStringValue(std::string(text == nullptr ? "" : text), false);
 }
 
 std::string formatInt64(int64_t value) {
@@ -168,8 +309,295 @@ std::string formatF64(double value) {
 // ---------------------------------------------------------------------------
 enum ElementKind : int32_t {
     K_U8 = 0, K_I8 = 1, K_U16 = 2, K_I16 = 3, K_U32 = 4, K_I32 = 5,
-    K_U64 = 6, K_I64 = 7, K_F32 = 8, K_F64 = 9, K_STR = 10, K_PTR = 11
+    K_U64 = 6, K_I64 = 7, K_F32 = 8, K_F64 = 9, K_STR = 10, K_PTR = 11,
+    // MKOD 1.0.6 stage 1b: an array element that owns a heap object (a closure,
+    // an Option/Result, an enum with data, an interface box, a range). The array
+    // releases those objects when it is destroyed, cleared or shrunk.
+    K_OBJ = 12
 };
+
+// MKOD 1.0.6: an array of struct values keeps the fields of every element
+// inline, `slots` machine words per element, so the elements are contiguous
+// and `arr` converts to `ptr Struct` exactly like the MSVC backend's
+// std::vector<T>. The compiler encodes that kind as `kStructKindBase + slots`
+// (a struct is never smaller than one slot, so 100 + n never collides with the
+// kinds above); `mk_nat_arr_data` then returns the address of the first
+// element's fields.
+constexpr int32_t kStructKindBase = 100;
+
+bool isStructKind(int32_t kind) { return kind >= kStructKindBase; }
+size_t structKindSlots(int32_t kind) { return static_cast<size_t>(kind - kStructKindBase); }
+
+// ---------------------------------------------------------------------------
+// Object release (MKOD 1.0.6).
+//
+// `releaseObject` is the single release path: it looks at the header, refuses
+// foreign or pinned pointers, marks the object dead and dispatches on the kind.
+// String objects go back to the pool, array objects run their vector
+// destructor, raw blocks are simply freed.
+// ---------------------------------------------------------------------------
+template <class T>
+void destroyVectorObject(void* object) {
+    using Vec = std::vector<T>;
+    static_cast<Vec*>(object)->~Vec();
+}
+
+void destroyArrayObject(void* object, int32_t kind) {
+    if (isStructKind(kind)) {
+        destroyVectorObject<uint64_t>(object);
+        return;
+    }
+    switch (kind) {
+        case K_U8: destroyVectorObject<uint8_t>(object); return;
+        case K_I8: destroyVectorObject<int8_t>(object); return;
+        case K_U16: destroyVectorObject<uint16_t>(object); return;
+        case K_I16: destroyVectorObject<int16_t>(object); return;
+        case K_U32: destroyVectorObject<uint32_t>(object); return;
+        case K_I32: destroyVectorObject<int32_t>(object); return;
+        case K_U64: destroyVectorObject<uint64_t>(object); return;
+        case K_I64: destroyVectorObject<int64_t>(object); return;
+        case K_F32: destroyVectorObject<float>(object); return;
+        case K_F64: destroyVectorObject<double>(object); return;
+        case K_STR: destroyVectorObject<std::string>(object); return;
+        case K_PTR: destroyVectorObject<uint64_t>(object); return;
+        case K_OBJ: destroyVectorObject<uint64_t>(object); return;
+        default: destroyVectorObject<uint8_t>(object); return;
+    }
+}
+
+void releaseArrayElements(void* object, const ObjHeader* header);
+void* cloneObject(void* object);
+void consumeBlockShell(void* block);
+
+bool releaseObject(void* object) {
+    if (object == nullptr) return false;
+    ObjHeader* header = objHeader(object);
+    if (header->magic != kObjAlive) return false;
+    if ((header->flags & kObjFlagPinned) != 0) return false;
+    // MKOD 1.0.6 stage 1b: a shared object (a closure environment) survives until
+    // the last owner drops it; every other object has exactly one owner.
+    if (header->refs > 1) {
+        --header->refs;
+        return false;
+    }
+    // MKOD 1.0.6 stage 3: the last strong handle of an `Rc<T>` drops the value.
+    // The control block itself stays alive while a `Weak<T>` still points at it,
+    // so `upgrade()` can still answer `None` instead of reading freed memory.
+    if ((header->flags & kObjFlagRc) != 0) {
+        auto* words = static_cast<uint64_t*>(object);
+        const int64_t* rcDesc = header->desc;
+        if (rcDesc != nullptr && rcDesc[2] != kSlotNone) {
+            releaseObject(reinterpret_cast<void*>(words[1]));
+        }
+        words[1] = 0;
+        header->refs = 0;
+        if (static_cast<int64_t>(words[0]) > 0) return false;   // weak handles remain
+        header->magic = kObjDead;
+        noteObjectReleased(header);
+        std::free(header);
+        return true;
+    }
+    header->magic = kObjDead;
+    noteObjectReleased(header);
+    switch (header->kind) {
+        case OBJ_STR: {
+            auto* text = static_cast<std::string*>(object);
+            text->~basic_string();
+            stringPoolState().freeSlots.push_back(text);
+            return true;
+        }
+        case OBJ_ARR: {
+            releaseArrayElements(object, header);
+            destroyArrayObject(object, header->elemKind);
+            std::free(header);
+            return true;
+        }
+        case OBJ_WEAK: {
+            // MKOD 1.0.6 stage 3: the last copy of a `Weak<T>` handle goes away;
+            // the control block dies with it when no strong handle is left.
+            void* control = reinterpret_cast<void*>(static_cast<uint64_t*>(object)[0]);
+            std::free(header);
+            if (control != nullptr) {
+                ObjHeader* ch = objHeader(control);
+                if (ch->magic == kObjAlive) {
+                    auto* cwords = static_cast<uint64_t*>(control);
+                    if (static_cast<int64_t>(cwords[0]) > 0) --cwords[0];
+                    if (cwords[0] == 0 && ch->refs == 0) {
+                        ch->magic = kObjDead;
+                        noteObjectReleased(ch);
+                        std::free(ch);
+                    }
+                }
+            }
+            return true;
+        }
+        case OBJ_RAW:
+        default: {
+            const int64_t* desc = header->desc;
+            if (desc != nullptr) {
+                const int64_t slots = desc[0];
+                auto* words = static_cast<void**>(object);
+                for (int64_t i = 0; i < slots; ++i) {
+                    if (desc[1 + i] == kSlotNone) continue;
+                    releaseObject(words[i]);
+                }
+            }
+            std::free(header);
+            return true;
+        }
+    }
+}
+
+// MKOD 1.0.6 stage 1b: retain / clone / release of one object a descriptor slot
+// points at. `cloneObject` is the deep copy a value copy needs: a string gets
+// its own buffer, an array a copy of its elements, a block a copy of its slots.
+void retainObject(void* object) {
+    if (object == nullptr) return;
+    ObjHeader* header = objHeader(object);
+    if (header->magic != kObjAlive) return;
+    if ((header->flags & kObjFlagPinned) != 0) return;
+    ++header->refs;
+}
+
+// MKOD 1.0.6 stage 1b: adds a copy the runtime made for an expression result
+// (`pop()` of an owned element) to the statement temp list, so the calling
+// statement releases it unless a binding takes it over.
+void trackTemp(void* object) {
+    if (object == nullptr) return;
+    ObjHeader* header = objHeader(object);
+    if (header->magic != kObjAlive) return;
+    if ((header->flags & kObjFlagPinned) != 0) return;
+    OwnState& state = ownState();
+    for (void* existing : state.temps) {
+        if (existing == object) return;
+    }
+    state.temps.push_back(object);
+    if (state.temps.size() > state.peakTemps) state.peakTemps = state.temps.size();
+}
+
+// MKOD 1.0.6 stage 1b: an array whose elements own heap objects (`K_OBJ`) or are
+// struct blocks with owning fields (`kStructKindBase + slots`) has to release
+// them before the vector goes away.
+void releaseArrayElements(void* object, const ObjHeader* header) {
+    const int32_t kind = header->elemKind;
+    if (kind == K_OBJ) {
+        auto* p = static_cast<std::vector<uint64_t>*>(object);
+        for (uint64_t& slot : *p) releaseObject(reinterpret_cast<void*>(slot));
+        return;
+    }
+    const int64_t* desc = header->desc;
+    if (!isStructKind(kind) || desc == nullptr) return;
+    const int64_t slots = desc[0];
+    if (slots <= 0) return;
+    auto* p = static_cast<std::vector<uint64_t>*>(object);
+    for (size_t at = 0; at + static_cast<size_t>(slots) <= p->size();
+         at += static_cast<size_t>(slots)) {
+        for (int64_t i = 0; i < slots; ++i) {
+            if (desc[1 + i] == kSlotNone) continue;
+            releaseObject(reinterpret_cast<void*>(p->data()[at + static_cast<size_t>(i)]));
+        }
+    }
+}
+
+// Releases the memory of a block whose slots were moved into another container
+// (an array element or a struct field): the fields are NOT released, they were
+// handed over.
+void consumeBlockShell(void* block) {
+    if (block == nullptr) return;
+    ObjHeader* header = objHeader(block);
+    if (header->magic != kObjAlive) return;
+    if ((header->flags & kObjFlagPinned) != 0) return;
+    header->magic = kObjDead;
+    noteObjectReleased(header);
+    std::free(header);
+}
+
+// Allocates a block with a descriptor. `owned` blocks belong to the store the
+// compiler put them in (see kObjFlagOwned); every other block is a temporary of
+// the current statement.
+void* blockAlloc(int64_t size, const int64_t* desc, bool owned) {
+    if (size <= 0) size = 8;
+    void* raw = std::calloc(1, kObjHeaderSize + static_cast<size_t>(size));
+    if (raw == nullptr) nativePanic("out of memory");
+    auto* header = static_cast<ObjHeader*>(raw);
+    header->magic = kObjAlive;
+    header->kind = OBJ_RAW;
+    header->flags = owned ? kObjFlagOwned : 0u;
+    header->elemKind = 0;
+    header->refs = 1;
+    header->bytes = size;
+    header->desc = desc;
+    void* object = static_cast<char*>(raw) + kObjHeaderSize;
+    noteObjectCreated(object, header, !owned);
+    return object;
+}
+
+// Copies a block described by `desc`. A null `desc` takes the descriptor of the
+// source's own header (a payload enum block knows its variant), which makes the
+// copy valid even when the source is an interior pointer of an array element.
+// `owned` copies belong to the binding/field/element the compiler stores them
+// in; every other copy is a temporary of the current statement.
+void* blockClone(const void* source, const int64_t* desc, bool owned = true) {
+    if (source == nullptr) return nullptr;
+    if (desc == nullptr) {
+        const ObjHeader* src = objHeader(const_cast<void*>(source));
+        if (src->magic != kObjAlive) return nullptr;
+        desc = src->desc;
+        if (desc == nullptr) return nullptr;
+    }
+    const int64_t slots = desc[0];
+    void* out = blockAlloc(slots * 8, desc, owned);
+    std::memcpy(out, source, static_cast<size_t>(slots) * 8);
+    auto* words = static_cast<uint64_t*>(out);
+    for (int64_t i = 0; i < slots; ++i) {
+        const int64_t kind = desc[1 + i];
+        if (kind == kSlotNone) continue;
+        void* child = reinterpret_cast<void*>(words[i]);
+        if (child == nullptr) continue;
+        if (kind == kSlotShare) {
+            retainObject(child);
+        } else {
+            words[i] = reinterpret_cast<uint64_t>(cloneObject(child));
+        }
+    }
+    return out;
+}
+
+// Element kind of a vector<T>, used when an array object is created.
+template <class T>
+struct KindOf;
+template <> struct KindOf<uint8_t> { static constexpr int32_t value = K_U8; };
+template <> struct KindOf<int8_t> { static constexpr int32_t value = K_I8; };
+template <> struct KindOf<uint16_t> { static constexpr int32_t value = K_U16; };
+template <> struct KindOf<int16_t> { static constexpr int32_t value = K_I16; };
+template <> struct KindOf<uint32_t> { static constexpr int32_t value = K_U32; };
+template <> struct KindOf<int32_t> { static constexpr int32_t value = K_I32; };
+template <> struct KindOf<uint64_t> { static constexpr int32_t value = K_U64; };
+template <> struct KindOf<int64_t> { static constexpr int32_t value = K_I64; };
+template <> struct KindOf<float> { static constexpr int32_t value = K_F32; };
+template <> struct KindOf<double> { static constexpr int32_t value = K_F64; };
+template <> struct KindOf<std::string> { static constexpr int32_t value = K_STR; };
+
+// Allocates a std::vector<T> object inside an array header. The object starts
+// empty; the caller fills it. It is registered as a temporary of the statement
+// that created it (see mk_nat_temp_mark / mk_nat_temp_release).
+template <class Vec>
+Vec* newArrayObject(int32_t kind, const int64_t* desc = nullptr, bool owned = false) {
+    void* raw = std::malloc(kObjHeaderSize + sizeof(Vec));
+    if (raw == nullptr) nativePanic("out of memory");
+    auto* header = static_cast<ObjHeader*>(raw);
+    void* object = static_cast<char*>(raw) + kObjHeaderSize;
+    Vec* value = new (object) Vec();
+    header->magic = kObjAlive;
+    header->kind = OBJ_ARR;
+    header->flags = owned ? kObjFlagOwned : 0u;
+    header->elemKind = kind;
+    header->refs = 1;
+    header->bytes = static_cast<int64_t>(sizeof(Vec));
+    header->desc = desc;
+    noteObjectCreated(value, header, !owned);
+    return value;
+}
 
 template <class T>
 struct Bits {
@@ -290,20 +718,24 @@ struct Ops {
     }
     static void* slice(const void* v, int64_t from, int64_t to) {
         const auto* p = static_cast<const Vec*>(v);
-        if (p == nullptr) return new Vec();
+        Vec* out = newArrayObject<Vec>(KindOf<T>::value);
+        if (p == nullptr) return out;
         int64_t begin = from < 0 ? 0 : from;
         int64_t end = to > static_cast<int64_t>(p->size()) ? static_cast<int64_t>(p->size()) : to;
         if (end < begin) end = begin;
-        return new Vec(p->begin() + begin, p->begin() + end);
+        out->assign(p->begin() + begin, p->begin() + end);
+        return out;
     }
     static void resize(void* v, int64_t count, uint64_t bits, const char* site) {
         auto* p = static_cast<Vec*>(v);
         if (count < 0) nativePanicAt("resize() with a negative length", site);
         p->resize(static_cast<size_t>(count), Bits<T>::from(bits));
     }
-    static void* clone(const void* v) {
+    static void* clone(const void* v, bool owned = false) {
         const auto* p = static_cast<const Vec*>(v);
-        return p == nullptr ? new Vec() : new Vec(*p);
+        Vec* out = newArrayObject<Vec>(KindOf<T>::value, nullptr, owned);
+        if (p != nullptr) *out = *p;
+        return out;
     }
     static void* data(void* v) {
         auto* p = static_cast<Vec*>(v);
@@ -330,6 +762,276 @@ struct StrVecOps {
         return (*p)[static_cast<size_t>(index)];
     }
 };
+
+extern "C" void* mk_nat_memdup(const void* source, int64_t size);
+
+// MKOD 1.0.6: operations on an array of struct values (see kStructKindBase).
+// The vector is a flat run of `slots`-word elements; every helper works with an
+// element index and converts it to the word range of that element.
+struct StructVecOps {
+    using Vec = std::vector<uint64_t>;
+
+    // MKOD 1.0.6 stage 1b: the array object carries the descriptor of its element
+    // struct, so the owning fields of an element are released when the element is
+    // dropped and cloned when a value is copied out of the array.
+    static const int64_t* descOf(const void* v) {
+        if (v == nullptr) return nullptr;
+        const ObjHeader* header = objHeader(const_cast<void*>(v));
+        return header->magic == kObjAlive ? header->desc : nullptr;
+    }
+    static size_t count(const Vec* p, size_t slots) {
+        return slots == 0 || p == nullptr ? 0 : p->size() / slots;
+    }
+    static int64_t len(const void* v, int32_t kind) {
+        return static_cast<int64_t>(count(static_cast<const Vec*>(v), structKindSlots(kind)));
+    }
+    static uint64_t* at(void* v, int32_t kind, int64_t index, const char* site) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr) nativePanicAt("array index out of range", site);
+        checkBounds(index, count(p, slots), "array", site);
+        return p->data() + static_cast<size_t>(index) * slots;
+    }
+    // Releases the owning fields of one element.
+    static void releaseElement(const int64_t* desc, uint64_t* element, size_t slots) {
+        if (desc == nullptr) return;
+        for (size_t i = 0; i < slots; ++i) {
+            if (desc[1 + i] == kSlotNone) continue;
+            releaseObject(reinterpret_cast<void*>(element[i]));
+            element[i] = 0;
+        }
+    }
+    // A struct value passed to an array helper is a fresh block the compiler
+    // cloned for this store; its slots are moved in and the shell is released.
+    static void copyIn(uint64_t* target, uint64_t source, size_t slots) {
+        if (source == 0) return;
+        std::memcpy(target, reinterpret_cast<const void*>(source), slots * sizeof(uint64_t));
+        consumeBlockShell(reinterpret_cast<void*>(source));
+    }
+    // Copies the slots of `source` into `target` as fresh values (`source` keeps
+    // its own objects): used when one value fills several elements.
+    static void cloneIn(uint64_t* target, const uint64_t* source, const int64_t* desc, size_t slots) {
+        for (size_t i = 0; i < slots; ++i) {
+            const int64_t kind = desc == nullptr ? kSlotNone : desc[1 + i];
+            if (kind == kSlotNone) {
+                target[i] = source[i];
+                continue;
+            }
+            void* child = reinterpret_cast<void*>(source[i]);
+            if (child == nullptr) {
+                target[i] = 0;
+                continue;
+            }
+            if (kind == kSlotShare) {
+                retainObject(child);
+                target[i] = source[i];
+            } else {
+                target[i] = reinterpret_cast<uint64_t>(cloneObject(child));
+            }
+        }
+    }
+    static uint64_t copyOut(const uint64_t* source, const int64_t* desc, size_t slots) {
+        if (desc == nullptr) {
+            return reinterpret_cast<uint64_t>(mk_nat_memdup(source, static_cast<int32_t>(slots * 8)));
+        }
+        return reinterpret_cast<uint64_t>(blockClone(source, desc, false));
+    }
+    static void push(void* v, int32_t kind, uint64_t value) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        const size_t before = p->size();
+        p->resize(before + slots, 0);
+        copyIn(p->data() + before, value, slots);
+    }
+    static uint64_t pop(void* v, int32_t kind, const char* site) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr || count(p, slots) == 0) nativePanicAt("pop() on an empty array", site);
+        const size_t before = p->size() - slots;
+        const int64_t* desc = descOf(v);
+        const uint64_t out = copyOut(p->data() + before, desc, slots);
+        releaseElement(desc, p->data() + before, slots);
+        p->resize(before, 0);
+        return out;
+    }
+    static uint64_t first(const void* v, int32_t kind, const char* site) {
+        const auto* p = static_cast<const Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr || count(p, slots) == 0) nativePanicAt("first() on an empty array", site);
+        return reinterpret_cast<uint64_t>(p->data());
+    }
+    static uint64_t last(const void* v, int32_t kind, const char* site) {
+        const auto* p = static_cast<const Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr || count(p, slots) == 0) nativePanicAt("last() on an empty array", site);
+        return reinterpret_cast<uint64_t>(p->data() + (count(p, slots) - 1) * slots);
+    }
+    static void insert(void* v, int32_t kind, int64_t index, uint64_t value, const char* site) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr || index < 0 || static_cast<size_t>(index) > count(p, slots)) {
+            nativePanicAt("insert() index out of range", site);
+        }
+        const size_t at = static_cast<size_t>(index) * slots;
+        p->insert(p->begin() + static_cast<std::ptrdiff_t>(at), slots, 0);
+        copyIn(p->data() + at, value, slots);
+    }
+    static uint64_t removeAt(void* v, int32_t kind, int64_t index, const char* site) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr) nativePanicAt("remove_at() index out of range", site);
+        checkBounds(index, count(p, slots), "remove_at()", site);
+        const size_t at = static_cast<size_t>(index) * slots;
+        const int64_t* desc = descOf(v);
+        const uint64_t out = copyOut(p->data() + at, desc, slots);
+        releaseElement(desc, p->data() + at, slots);
+        p->erase(p->begin() + static_cast<std::ptrdiff_t>(at),
+                 p->begin() + static_cast<std::ptrdiff_t>(at + slots));
+        return out;
+    }
+    static int32_t same(const uint64_t* a, uint64_t b, size_t slots) {
+        const void* other = reinterpret_cast<const void*>(b);
+        if (other == nullptr) return 0;
+        return std::memcmp(a, other, slots * sizeof(uint64_t)) == 0 ? 1 : 0;
+    }
+    static int32_t contains(const void* v, int32_t kind, uint64_t value) {
+        const auto* p = static_cast<const Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        const size_t n = count(p, slots);
+        for (size_t i = 0; i < n; ++i) {
+            if (same(p->data() + i * slots, value, slots) != 0) return 1;
+        }
+        return 0;
+    }
+    static int32_t indexOf(const void* v, int32_t kind, uint64_t value) {
+        const auto* p = static_cast<const Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        const size_t n = count(p, slots);
+        for (size_t i = 0; i < n; ++i) {
+            if (same(p->data() + i * slots, value, slots) != 0) return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
+    static void reverse(void* v, int32_t kind) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        const size_t n = count(p, slots);
+        for (size_t i = 0; i + 1 < n - i; ++i) {
+            uint64_t* left = p->data() + i * slots;
+            uint64_t* right = p->data() + (n - 1 - i) * slots;
+            for (size_t w = 0; w < slots; ++w) std::swap(left[w], right[w]);
+        }
+    }
+    static void sort(void* v, int32_t kind) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        const size_t n = count(p, slots);
+        std::vector<uint64_t> temp(slots);
+        for (size_t i = 1; i < n; ++i) {
+            std::memcpy(temp.data(), p->data() + i * slots, slots * sizeof(uint64_t));
+            size_t j = i;
+            while (j > 0 && std::memcmp(p->data() + (j - 1) * slots, temp.data(),
+                                        slots * sizeof(uint64_t)) > 0) {
+                std::memcpy(p->data() + j * slots, p->data() + (j - 1) * slots,
+                            slots * sizeof(uint64_t));
+                --j;
+            }
+            std::memcpy(p->data() + j * slots, temp.data(), slots * sizeof(uint64_t));
+        }
+    }
+    static void resize(void* v, int32_t kind, int64_t wanted, uint64_t value, const char* site) {
+        auto* p = static_cast<Vec*>(v);
+        const size_t slots = structKindSlots(kind);
+        if (wanted < 0) nativePanicAt("resize() with a negative length", site);
+        const int64_t* desc = descOf(v);
+        const size_t before = p->size();
+        const size_t target = static_cast<size_t>(wanted) * slots;
+        if (target < before) {
+            for (size_t at = target; at + slots <= before; at += slots)
+                releaseElement(desc, p->data() + at, slots);
+            p->resize(target, 0);
+            return;
+        }
+        p->resize(target, 0);
+        for (size_t at = before; at + slots <= p->size(); at += slots) {
+            if (at == before) {
+                copyIn(p->data() + at, value, slots);
+            } else {
+                cloneIn(p->data() + at, p->data() + before, desc, slots);
+            }
+        }
+    }
+    // Drops every element and releases its fields.
+    static void clear(void* v, int32_t kind) {
+        auto* p = static_cast<Vec*>(v);
+        if (p == nullptr) return;
+        const size_t slots = structKindSlots(kind);
+        const int64_t* desc = descOf(v);
+        for (size_t at = 0; at + slots <= p->size(); at += slots)
+            releaseElement(desc, p->data() + at, slots);
+        p->clear();
+    }
+    // Replaces the element at `index`: the old fields are released and the slots
+    // of `value` (a fresh block) are moved in.
+    static void setAt(void* v, int32_t kind, int64_t index, uint64_t value, const char* site) {
+        const size_t slots = structKindSlots(kind);
+        uint64_t* element = at(v, kind, index, site);
+        releaseElement(descOf(v), element, slots);
+        copyIn(element, value, slots);
+    }
+};
+
+// MKOD 1.0.6 stage 1b: the deep copy a value copy needs. Strings get their own
+// buffer, arrays a copy of their elements, blocks a copy of their slots. The
+// copy is owned by the store it becomes the content of.
+extern "C" void* mk_nat_arr_clone_owned(const void* v, int32_t kind);
+
+// MKOD 1.0.6 stage 3: a new `Weak<T>` handle for an `Rc<T>` control block. The
+// control block counts the weak handles and stays alive until the last one is
+// released, so `upgrade()` can answer `None` instead of reading freed memory.
+//
+// `owned` is for a handle that a runtime structure stores right away (the copy
+// of an array element, of a struct field or of a block slot): it belongs to that
+// structure and never joins the statement temp list. The handle the compiler
+// makes for a binding or an element store stays a temporary of the statement, so
+// a discarded copy is still released at the end of it.
+void* weakHandleNew(void* control, bool owned = false) {
+    if (control == nullptr) return nullptr;
+    ObjHeader* ch = objHeader(control);
+    if (ch->magic != kObjAlive) return nullptr;
+    static const int64_t kWeakDesc[2] = {1, kSlotNone};
+    void* wrapper = blockAlloc(8, kWeakDesc, owned);
+    static_cast<uint64_t*>(wrapper)[0] = reinterpret_cast<uint64_t>(control);
+    objHeader(wrapper)->kind = OBJ_WEAK;
+    ++static_cast<uint64_t*>(control)[0];
+    return wrapper;
+}
+
+void* cloneObject(void* object) {
+    if (object == nullptr) return nullptr;
+    ObjHeader* header = objHeader(object);
+    if (header->magic != kObjAlive) return object;
+    if ((header->flags & kObjFlagPinned) != 0) return object;
+    // MKOD 1.0.6 stage 3: a copy of an `Rc<T>` handle is another strong handle to
+    // the same control block, never a second control block. A copy of a `Weak<T>`
+    // handle is another weak handle, so the weak count grows by one.
+    if ((header->flags & kObjFlagRc) != 0) {
+        ++header->refs;
+        return object;
+    }
+    if (header->kind == OBJ_WEAK) {
+        // MKOD 1.0.6 stage 3: the copy becomes the content of the structure the
+        // runtime is building (an array element, a field, a block slot), so the
+        // new handle belongs to it and never joins the temp list.
+        return weakHandleNew(reinterpret_cast<void*>(static_cast<uint64_t*>(object)[0]), true);
+    }
+    switch (header->kind) {
+        case OBJ_STR: return makeOwnedString(strRef(object));
+        case OBJ_ARR: return mk_nat_arr_clone_owned(object, header->elemKind);
+        case OBJ_RAW:
+        default: return blockClone(object, header->desc);
+    }
+}
 
 }  // namespace
 
@@ -363,12 +1065,194 @@ int32_t mk_nat_init() {
 
 void* mk_nat_alloc(int64_t size) {
     if (size <= 0) size = 1;
-    void* memory = std::calloc(1, static_cast<size_t>(size));
-    if (memory == nullptr) nativePanic("out of memory");
-    return memory;
+    void* raw = std::calloc(1, kObjHeaderSize + static_cast<size_t>(size));
+    if (raw == nullptr) nativePanic("out of memory");
+    auto* header = static_cast<ObjHeader*>(raw);
+    header->magic = kObjAlive;
+    header->kind = OBJ_RAW;
+    header->flags = 0u;
+    header->elemKind = 0;
+    header->refs = 1;
+    header->bytes = size;
+    header->desc = nullptr;
+    void* object = static_cast<char*>(raw) + kObjHeaderSize;
+    noteObjectCreated(object, header, true);
+    return object;
 }
 
-void mk_nat_free(void* pointer) { std::free(pointer); }
+// ---------------------------------------------------------------------------
+// MKOD 1.0.6 stage 1b: blocks with a slot descriptor.
+//
+// A block is a struct, an Option/Result, an enum with data, a closure, an
+// interface box, a range or a closure environment. `desc` describes which of its
+// slots hold heap objects, so the runtime can release the fields of a block
+// without any type information: `mk_nat_block_clone` copies a value (cloning or
+// retaining every owning slot), `mk_nat_struct_store` replaces a struct value
+// that lives inline in an array element, and `releaseObject` walks the same
+// descriptor when the block dies.
+// ---------------------------------------------------------------------------
+void* mk_nat_block_alloc(int64_t size, const int64_t* desc) { return blockAlloc(size, desc, false); }
+
+void* mk_nat_block_alloc_owned(int64_t size, const int64_t* desc) {
+    return blockAlloc(size, desc, true);
+}
+
+void* mk_nat_block_clone(const void* source, const int64_t* desc) {
+    return blockClone(source, desc);
+}
+
+void mk_nat_retain(void* object) { retainObject(object); }
+
+// Replaces the struct value stored at `target` (an array element or `self`) with
+// a copy of `source`. With `releaseOld` the fields the target held are released
+// first; the new fields are always copies, so the target never aliases `source`.
+void mk_nat_struct_store(void* target, const void* source, const int64_t* desc, int32_t releaseOld) {
+    if (target == nullptr || source == nullptr || target == source) return;
+    const int64_t slots = desc == nullptr ? 0 : desc[0];
+    auto* dst = static_cast<uint64_t*>(target);
+    const auto* src = static_cast<const uint64_t*>(source);
+    if (releaseOld) {
+        for (int64_t i = 0; i < slots; ++i) {
+            if (desc[1 + i] == kSlotNone) continue;
+            releaseObject(reinterpret_cast<void*>(dst[i]));
+        }
+    }
+    for (int64_t i = 0; i < slots; ++i) {
+        const int64_t kind = desc == nullptr ? kSlotNone : desc[1 + i];
+        if (kind == kSlotNone) {
+            dst[i] = src[i];
+            continue;
+        }
+        void* child = reinterpret_cast<void*>(src[i]);
+        if (child == nullptr) {
+            dst[i] = 0;
+            continue;
+        }
+        if (kind == kSlotShare) {
+            retainObject(child);
+            dst[i] = src[i];
+        } else {
+            dst[i] = reinterpret_cast<uint64_t>(cloneObject(child));
+        }
+    }
+}
+
+void mk_nat_free(void* pointer) { releaseObject(pointer); }
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.6 stage 3: `Box<T>`, `Rc<T>` and `Weak<T>`.
+//
+// A `Box<T>` is an ordinary one-slot block: the compiler allocates it with
+// `mk_nat_block_alloc` and the descriptor `{1, owning}`. An `Rc<T>` control block
+// is a two-slot block `{weak count, value}` whose header carries `kObjFlagRc`;
+// the header's `refs` field counts the strong handles, so `clone()` is one
+// `retainObject` and a binding's `mk_nat_own_release` is one `releaseObject`.
+// A `Weak<T>` handle is a one-slot `OBJ_WEAK` block pointing at that control
+// block.
+// ---------------------------------------------------------------------------
+void* mk_nat_rc_new(uint64_t value, const int64_t* desc) {
+    void* block = blockAlloc(16, desc, false);
+    auto* words = static_cast<uint64_t*>(block);
+    words[0] = 0;
+    words[1] = value;
+    ObjHeader* header = objHeader(block);
+    header->flags |= kObjFlagRc;
+    header->refs = 1;
+    return block;
+}
+
+// A second strong handle: the same control block, one more owner.
+void* mk_nat_rc_clone(void* handle) {
+    retainObject(handle);
+    return handle;
+}
+
+int64_t mk_nat_rc_strong_count(void* handle) {
+    if (handle == nullptr) return 0;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive) return 0;
+    return static_cast<int64_t>(header->refs);
+}
+
+int64_t mk_nat_rc_weak_count(void* handle) {
+    if (handle == nullptr) return 0;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive) return 0;
+    return static_cast<int64_t>(static_cast<uint64_t*>(handle)[0]);
+}
+
+// Replaces the value of an `Rc<T>`: the old one is released, the new one is
+// stored (the compiler hands over a copy it already made for the store).
+void mk_nat_rc_set_value(void* handle, uint64_t value, const int64_t* desc) {
+    if (handle == nullptr) return;
+    auto* words = static_cast<uint64_t*>(handle);
+    if (desc != nullptr && desc[2] != kSlotNone) {
+        releaseObject(reinterpret_cast<void*>(words[1]));
+    }
+    words[1] = value;
+}
+
+void mk_nat_box_set_value(void* block, uint64_t value, const int64_t* desc) {
+    if (block == nullptr) return;
+    auto* words = static_cast<uint64_t*>(block);
+    if (desc != nullptr && desc[1] != kSlotNone) {
+        releaseObject(reinterpret_cast<void*>(words[0]));
+    }
+    words[0] = value;
+}
+
+// A `Weak<T>` handle: one slot pointing at the control block, never a strong
+// reference. The control block is kept alive until the last weak handle is gone.
+void* mk_nat_rc_downgrade(void* handle) {
+    if (handle == nullptr) return nullptr;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive) return nullptr;
+    return weakHandleNew(handle);
+}
+
+// A copy of a `Weak<T>` handle is another weak handle to the same control block.
+void* mk_nat_weak_clone(void* handle) {
+    if (handle == nullptr) return nullptr;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive || header->kind != OBJ_WEAK) return nullptr;
+    void* control = reinterpret_cast<void*>(static_cast<uint64_t*>(handle)[0]);
+    return weakHandleNew(control);
+}
+
+// The strong handle again while one exists, or null when the value is gone.
+void* mk_nat_weak_upgrade(void* handle) {
+    if (handle == nullptr) return nullptr;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive || header->kind != OBJ_WEAK) return nullptr;
+    void* control = reinterpret_cast<void*>(static_cast<uint64_t*>(handle)[0]);
+    if (control == nullptr) return nullptr;
+    ObjHeader* ch = objHeader(control);
+    if (ch->magic != kObjAlive || ch->refs <= 0) return nullptr;
+    ++ch->refs;
+    return control;
+}
+
+int64_t mk_nat_weak_strong_count(void* handle) {
+    if (handle == nullptr) return 0;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive || header->kind != OBJ_WEAK) return 0;
+    void* control = reinterpret_cast<void*>(static_cast<uint64_t*>(handle)[0]);
+    if (control == nullptr) return 0;
+    ObjHeader* ch = objHeader(control);
+    if (ch->magic != kObjAlive) return 0;
+    return static_cast<int64_t>(ch->refs);
+}
+
+int64_t mk_nat_weak_weak_count(void* handle) {
+    if (handle == nullptr) return 0;
+    ObjHeader* header = objHeader(handle);
+    if (header->magic != kObjAlive || header->kind != OBJ_WEAK) return 0;
+    void* control = reinterpret_cast<void*>(static_cast<uint64_t*>(handle)[0]);
+    if (control == nullptr) return 0;
+    ObjHeader* ch = objHeader(control);
+    if (ch->magic != kObjAlive) return 0;
+    return static_cast<int64_t>(static_cast<uint64_t*>(control)[0]);
+}
 
 void mk_nat_memcpy(void* target, const void* source, int64_t size) {
     if (target != nullptr && source != nullptr && size > 0) {
@@ -385,13 +1269,15 @@ void* mk_nat_memdup(const void* source, int64_t size) {
 // ---------------------------------------------------------------------------
 // str helpers (std::string*)
 // ---------------------------------------------------------------------------
+// String literals are pinned: the object is shared by the whole process (the
+// generated code caches it in a .data slot) and must never be released.
 void* mk_nat_str_lit(const char* text) {
     static std::mutex lock;
     static std::unordered_map<const char*, std::string*> cache;
     std::lock_guard<std::mutex> guard(lock);
     auto found = cache.find(text);
     if (found != cache.end()) return found->second;
-    std::string* value = makeString(text);
+    std::string* value = makePinnedString(text);
     cache[text] = value;
     return value;
 }
@@ -401,10 +1287,10 @@ void* mk_nat_str_lit(const char* text) {
 // evaluation in the process allocates the shared literal object and every
 // later one is a plain load in generated code.
 void* mk_nat_str_lit_slot(const char* text, void** slot) {
-    if (slot == nullptr) return makeString(text);
+    if (slot == nullptr) return makePinnedString(text);
     void* existing = *slot;
     if (existing != nullptr) return existing;
-    std::string* created = makeString(text);
+    std::string* created = makePinnedString(text);
     void* won = InterlockedCompareExchangePointer(slot, created, nullptr);
     return won != nullptr ? won : static_cast<void*>(created);
 }
@@ -414,10 +1300,10 @@ void* mk_nat_str_lit_slot(const char* text, void** slot) {
 void* mk_nat_str_lit_slot_n(const char* text, int64_t length, void** slot) {
     if (text == nullptr || length < 0) length = 0;
     std::string value(text == nullptr ? "" : text, static_cast<size_t>(length));
-    if (slot == nullptr) return makeString(value);
+    if (slot == nullptr) return makePinnedString(value);
     void* existing = *slot;
     if (existing != nullptr) return existing;
-    std::string* created = makeString(value);
+    std::string* created = makePinnedString(value);
     void* won = InterlockedCompareExchangePointer(slot, created, nullptr);
     return won != nullptr ? won : static_cast<void*>(created);
 }
@@ -481,20 +1367,104 @@ void mk_nat_str_append_char(void* target, int32_t value) {
     nativePanicAt("string index out of range", site);
 }
 
-void* mk_nat_str_clone(const void* value) { return makeString(strRef(value)); }
+void* mk_nat_str_clone(const void* value) { return makeOwnedString(strRef(value)); }
 
-// MKOD 1.0.4: the code generator calls this for a string object it knows is
-// dead (a local binding that is only read inside its block). The destructor
-// frees the heap buffer of a long string and the slot goes back to the thread
-// pool. A `ptr u8` taken earlier with mk_nat_cstr() points into that buffer and
-// must not be used afterwards, so the code generator never releases a binding
-// that was used with c_str()/char_at, passed to a function, stored somewhere or
-// returned.
-void mk_nat_str_release(void* handle) {
-    if (handle == nullptr) return;
-    std::string* object = static_cast<std::string*>(handle);
-    object->~basic_string();
-    stringPoolState().freeSlots.push_back(object);
+// MKOD 1.0.4: release a string object the code generator knows is dead. Since
+// 1.0.6 the release goes through the object header, so a pinned literal, a
+// foreign pointer or an already released object is ignored instead of being
+// freed twice. A `ptr u8` taken earlier with mk_nat_cstr()/`s as ptr u8` points
+// into that buffer and must not be used afterwards, so the code generator never
+// releases a binding that handed out such a pointer.
+void mk_nat_str_release(void* handle) { releaseObject(handle); }
+
+// ---------------------------------------------------------------------------
+// MKOD 1.0.6: temporary objects and binding release.
+//
+// The code generator brackets every statement that can allocate with
+// mk_nat_temp_mark / mk_nat_temp_release. Objects created in between are on the
+// temp list; `mk_nat_temp_keep` takes one off it again when the value becomes
+// the content of a binding, a struct field or an array element, and the
+// statement end releases whatever is left. Bindings are released with
+// mk_nat_own_release when their scope ends.
+// ---------------------------------------------------------------------------
+int64_t mk_nat_temp_mark() { return static_cast<int64_t>(ownState().temps.size()); }
+
+void mk_nat_temp_release(int64_t mark) {
+    OwnState& state = ownState();
+    if (mark < 0) mark = 0;
+    while (static_cast<int64_t>(state.temps.size()) > mark) {
+        void* object = state.temps.back();
+        state.temps.pop_back();
+        releaseObject(object);
+    }
+}
+
+// MKOD 1.0.6: a user function returns a fresh object to its caller. The object
+// left the callee's temp list, so the calling statement puts it back on its own
+// list: the value is released at the end of the statement unless the binding,
+// field or element it became took it off again (`mk_nat_temp_keep`). Pinned
+// literals and objects already on the list are left alone, which makes the call
+// safe for every value the calling statement already tracks.
+void mk_nat_temp_track(void* pointer) {
+    if (pointer == nullptr) return;
+    ObjHeader* header = objHeader(pointer);
+    if (header->magic != kObjAlive) return;
+    if ((header->flags & kObjFlagPinned) != 0) return;
+    OwnState& state = ownState();
+    for (size_t i = state.temps.size(); i > 0; --i) {
+        if (state.temps[i - 1] == pointer) return;
+    }
+    state.temps.push_back(pointer);
+    if (state.temps.size() > state.peakTemps) state.peakTemps = state.temps.size();
+}
+
+void mk_nat_temp_keep(void* pointer) {
+    if (pointer == nullptr) return;
+    OwnState& state = ownState();
+    for (size_t i = state.temps.size(); i > 0; --i) {
+        if (state.temps[i - 1] == pointer) {
+            state.temps[i - 1] = state.temps.back();
+            state.temps.pop_back();
+            return;
+        }
+    }
+}
+
+void mk_nat_own_release(void* pointer) { releaseObject(pointer); }
+
+// `markk run --memory-report` sets MKOD_MEMORY_REPORT=1 for the program; the
+// entry code of every native program calls this once before it exits.
+void mk_nat_mem_report(int32_t force) {
+    if (force == 0) {
+        wchar_t value[8];
+        const DWORD length = GetEnvironmentVariableW(L"MKOD_MEMORY_REPORT", value, 8);
+        if (length == 0 || length >= 8) return;
+        if (value[0] == L'0' || value[0] == L'\0') return;
+    }
+    OwnState& state = ownState();
+    PROCESS_MEMORY_COUNTERS counters;
+    std::memset(&counters, 0, sizeof(counters));
+    counters.cb = sizeof(counters);
+    unsigned long long peakWorkingSet = 0;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0) {
+        peakWorkingSet = static_cast<unsigned long long>(counters.PeakWorkingSetSize);
+    }
+    std::fprintf(stderr, "MKOD memory report:\n");
+    std::fprintf(stderr, "  allocations: %lld objects, %lld bytes\n",
+                 static_cast<long long>(state.allocObjects),
+                 static_cast<long long>(state.allocBytes));
+    std::fprintf(stderr, "  releases:    %lld objects, %lld bytes\n",
+                 static_cast<long long>(state.freeObjects),
+                 static_cast<long long>(state.freeBytes));
+    std::fprintf(stderr, "  unfreed:     %lld objects, %lld bytes\n",
+                 static_cast<long long>(state.liveObjects),
+                 static_cast<long long>(state.liveBytes));
+    std::fprintf(stderr, "  peak live:   %lld objects, %lld bytes\n",
+                 static_cast<long long>(state.peakObjects),
+                 static_cast<long long>(state.peakBytes));
+    std::fprintf(stderr, "  peak temps:  %lld\n", static_cast<long long>(state.peakTemps));
+    std::fprintf(stderr, "  peak working set: %llu bytes\n", peakWorkingSet);
+    std::fflush(stderr);
 }
 
 const char* mk_nat_cstr(const void* value) { return strRef(value).c_str(); }
@@ -637,7 +1607,7 @@ void* mk_nat_str_char_addr(void* value, int32_t index) {
 }
 
 void* mk_nat_str_split(const void* value, const void* separator) {
-    auto* out = new std::vector<std::string>();
+    auto* out = newArrayObject<std::vector<std::string>>(K_STR);
     const std::string& s = strRef(value);
     const std::string& sep = strRef(separator);
     if (sep.empty()) {
@@ -658,7 +1628,7 @@ void* mk_nat_str_split(const void* value, const void* separator) {
 }
 
 void* mk_nat_str_lines(const void* value) {
-    auto* out = new std::vector<std::string>();
+    auto* out = newArrayObject<std::vector<std::string>>(K_STR);
     const std::string& s = strRef(value);
     size_t pos = 0;
     while (pos <= s.size()) {
@@ -773,29 +1743,75 @@ void* mk_nat_str_from_char(int32_t value) {
         case K_F32: { using Elem = float; return expr; }                                                    \
         case K_F64: { using Elem = double; return expr; }                                                   \
         case K_PTR: { using Elem = uint64_t; return expr; }                                                 \
+        case K_OBJ: { using Elem = uint64_t; return expr; }                                                 \
         default: { using Elem = uint8_t; return expr; }                                                     \
     }
 
 void* mk_nat_arr_new(int32_t kind) {
-    MK_DISPATCH(kind, new Ops<Elem>::Vec());
+    MK_DISPATCH(kind, newArrayObject<std::vector<Elem>>(kind));
 }
 
-void* mk_nat_arr_clone(const void* v, int32_t kind) {
+// MKOD 1.0.6 stage 1b: an array of struct values carries the descriptor of the
+// element struct, so the owning fields of an element can be released.
+void* mk_nat_arr_new_desc(int32_t kind, const int64_t* desc) {
+    return newArrayObject<std::vector<uint64_t>>(kind, desc);
+}
+
+static void* cloneArrayImpl(const void* v, int32_t kind, bool owned) {
     if (kind == K_STR) {
         const auto* p = static_cast<const std::vector<std::string>*>(v);
-        return p == nullptr ? static_cast<void*>(new std::vector<std::string>())
-                            : static_cast<void*>(new std::vector<std::string>(*p));
+        auto* out = newArrayObject<std::vector<std::string>>(K_STR, nullptr, owned);
+        if (p != nullptr) *out = *p;
+        return out;
     }
-    MK_DISPATCH(kind, Ops<Elem>::clone(v));
+    if (kind == K_OBJ) {
+        const auto* p = static_cast<const std::vector<uint64_t>*>(v);
+        auto* out = newArrayObject<std::vector<uint64_t>>(K_OBJ, nullptr, owned);
+        if (p != nullptr) {
+            out->reserve(p->size());
+            for (uint64_t slot : *p) {
+                out->push_back(reinterpret_cast<uint64_t>(cloneObject(reinterpret_cast<void*>(slot))));
+            }
+        }
+        return out;
+    }
+    if (isStructKind(kind)) {
+        const auto* p = static_cast<const std::vector<uint64_t>*>(v);
+        const int64_t* desc = v == nullptr ? nullptr : StructVecOps::descOf(v);
+        auto* out = newArrayObject<std::vector<uint64_t>>(kind, desc, owned);
+        if (p != nullptr) {
+            *out = *p;
+            const size_t slots = structKindSlots(kind);
+            for (size_t at = 0; at + slots <= out->size(); at += slots) {
+                std::vector<uint64_t> copy(out->begin() + static_cast<std::ptrdiff_t>(at),
+                                           out->begin() + static_cast<std::ptrdiff_t>(at + slots));
+                StructVecOps::cloneIn(out->data() + at, copy.data(), desc, slots);
+            }
+        }
+        return out;
+    }
+    MK_DISPATCH(kind, Ops<Elem>::clone(v, owned));
+}
+
+void* mk_nat_arr_clone(const void* v, int32_t kind) { return cloneArrayImpl(v, kind, false); }
+
+// MKOD 1.0.6 stage 1b: the copy of an array that becomes the content of a
+// struct field or an owned element - it is owned from the start.
+void* mk_nat_arr_clone_owned(const void* v, int32_t kind) {
+    return cloneArrayImpl(v, kind, true);
 }
 
 int32_t mk_nat_arr_len(const void* v, int32_t kind) {
     if (kind == K_STR) return static_cast<int32_t>(StrVecOps::len(v));
+    if (isStructKind(kind)) return static_cast<int32_t>(StructVecOps::len(v, kind));
     MK_DISPATCH(kind, static_cast<int32_t>(Ops<Elem>::len(v)));
 }
 
 uint64_t mk_nat_arr_get_at(const void* v, int32_t kind, int32_t index, const char* site) {
     if (kind == K_STR) return reinterpret_cast<uint64_t>(&StrVecOps::at(v, index, site));
+    if (isStructKind(kind)) {
+        return reinterpret_cast<uint64_t>(StructVecOps::at(const_cast<void*>(v), kind, index, site));
+    }
     MK_DISPATCH(kind, Ops<Elem>::get(v, index, site));
 }
 
@@ -804,6 +1820,18 @@ uint64_t mk_nat_arr_get(const void* v, int32_t kind, int32_t index) {
 }
 
 void mk_nat_arr_set_at(void* v, int32_t kind, int32_t index, uint64_t value, const char* site) {
+    if (isStructKind(kind)) {
+        StructVecOps::setAt(v, kind, index, value, site);
+        return;
+    }
+    if (kind == K_OBJ) {
+        auto* p = static_cast<std::vector<uint64_t>*>(v);
+        if (p == nullptr) nativePanicAt("array index out of range", site);
+        checkBounds(index, p->size(), "array", site);
+        releaseObject(reinterpret_cast<void*>((*p)[static_cast<size_t>(index)]));
+        (*p)[static_cast<size_t>(index)] = value;
+        return;
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p == nullptr) nativePanicAt("array index out of range", site);
@@ -819,6 +1847,10 @@ void mk_nat_arr_set(void* v, int32_t kind, int32_t index, uint64_t value) {
 }
 
 void mk_nat_arr_push(void* v, int32_t kind, uint64_t value) {
+    if (isStructKind(kind)) {
+        StructVecOps::push(v, kind, value);
+        return;
+    }
     if (kind == K_STR) {
         static_cast<std::vector<std::string>*>(v)->push_back(
             strRef(reinterpret_cast<const void*>(value)));
@@ -828,6 +1860,17 @@ void mk_nat_arr_push(void* v, int32_t kind, uint64_t value) {
 }
 
 uint64_t mk_nat_arr_pop_at(void* v, int32_t kind, const char* site) {
+    if (isStructKind(kind)) return StructVecOps::pop(v, kind, site);
+    if (kind == K_OBJ) {
+        auto* p = static_cast<std::vector<uint64_t>*>(v);
+        if (p == nullptr || p->empty()) nativePanicAt("pop() on an empty array", site);
+        const uint64_t slot = p->back();
+        p->pop_back();
+        void* copy = cloneObject(reinterpret_cast<void*>(slot));
+        releaseObject(reinterpret_cast<void*>(slot));
+        trackTemp(copy);
+        return reinterpret_cast<uint64_t>(copy);
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p == nullptr || p->empty()) nativePanicAt("pop() on an empty array", site);
@@ -843,6 +1886,7 @@ uint64_t mk_nat_arr_pop(void* v, int32_t kind) {
 }
 
 uint64_t mk_nat_arr_first_at(const void* v, int32_t kind, const char* site) {
+    if (isStructKind(kind)) return StructVecOps::first(v, kind, site);
     if (kind == K_STR) {
         return reinterpret_cast<uint64_t>(makeString(StrVecOps::at(v, 0, site)));
     }
@@ -854,6 +1898,7 @@ uint64_t mk_nat_arr_first(const void* v, int32_t kind) {
 }
 
 uint64_t mk_nat_arr_last_at(const void* v, int32_t kind, const char* site) {
+    if (isStructKind(kind)) return StructVecOps::last(v, kind, site);
     if (kind == K_STR) {
         const auto* p = static_cast<const std::vector<std::string>*>(v);
         if (p == nullptr || p->empty()) nativePanicAt("last() on an empty array", site);
@@ -867,6 +1912,17 @@ uint64_t mk_nat_arr_last(const void* v, int32_t kind) {
 }
 
 void mk_nat_arr_clear(void* v, int32_t kind) {
+    if (isStructKind(kind)) {
+        StructVecOps::clear(v, kind);
+        return;
+    }
+    if (kind == K_OBJ) {
+        auto* p = static_cast<std::vector<uint64_t>*>(v);
+        if (p == nullptr) return;
+        for (uint64_t slot : *p) releaseObject(reinterpret_cast<void*>(slot));
+        p->clear();
+        return;
+    }
     if (kind == K_STR) {
         static_cast<std::vector<std::string>*>(v)->clear();
         return;
@@ -875,6 +1931,10 @@ void mk_nat_arr_clear(void* v, int32_t kind) {
 }
 
 void mk_nat_arr_insert_at(void* v, int32_t kind, int32_t index, uint64_t value, const char* site) {
+    if (isStructKind(kind)) {
+        StructVecOps::insert(v, kind, index, value, site);
+        return;
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p == nullptr || index < 0 || static_cast<size_t>(index) > p->size()) {
@@ -891,6 +1951,18 @@ void mk_nat_arr_insert(void* v, int32_t kind, int32_t index, uint64_t value) {
 }
 
 uint64_t mk_nat_arr_remove_at_at(void* v, int32_t kind, int32_t index, const char* site) {
+    if (isStructKind(kind)) return StructVecOps::removeAt(v, kind, index, site);
+    if (kind == K_OBJ) {
+        auto* p = static_cast<std::vector<uint64_t>*>(v);
+        if (p == nullptr) nativePanicAt("remove_at() index out of range", site);
+        checkBounds(index, p->size(), "remove_at()", site);
+        const uint64_t slot = (*p)[static_cast<size_t>(index)];
+        p->erase(p->begin() + index);
+        void* copy = cloneObject(reinterpret_cast<void*>(slot));
+        releaseObject(reinterpret_cast<void*>(slot));
+        trackTemp(copy);
+        return reinterpret_cast<uint64_t>(copy);
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p == nullptr) nativePanicAt("remove_at() index out of range", site);
@@ -907,6 +1979,7 @@ uint64_t mk_nat_arr_remove_at(void* v, int32_t kind, int32_t index) {
 }
 
 int32_t mk_nat_arr_contains(const void* v, int32_t kind, uint64_t value) {
+    if (isStructKind(kind)) return StructVecOps::contains(v, kind, value);
     if (kind == K_STR) {
         const auto* p = static_cast<const std::vector<std::string>*>(v);
         if (p == nullptr) return 0;
@@ -920,6 +1993,7 @@ int32_t mk_nat_arr_contains(const void* v, int32_t kind, uint64_t value) {
 }
 
 int32_t mk_nat_arr_index_of(const void* v, int32_t kind, uint64_t value) {
+    if (isStructKind(kind)) return StructVecOps::indexOf(v, kind, value);
     if (kind == K_STR) {
         const auto* p = static_cast<const std::vector<std::string>*>(v);
         if (p == nullptr) return -1;
@@ -933,6 +2007,10 @@ int32_t mk_nat_arr_index_of(const void* v, int32_t kind, uint64_t value) {
 }
 
 void mk_nat_arr_reverse(void* v, int32_t kind) {
+    if (isStructKind(kind)) {
+        StructVecOps::reverse(v, kind);
+        return;
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p != nullptr) std::reverse(p->begin(), p->end());
@@ -942,6 +2020,10 @@ void mk_nat_arr_reverse(void* v, int32_t kind) {
 }
 
 void mk_nat_arr_sort(void* v, int32_t kind) {
+    if (isStructKind(kind)) {
+        StructVecOps::sort(v, kind);
+        return;
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p != nullptr) std::sort(p->begin(), p->end());
@@ -951,9 +2033,41 @@ void mk_nat_arr_sort(void* v, int32_t kind) {
 }
 
 void* mk_nat_arr_slice(const void* v, int32_t kind, int32_t from, int32_t to) {
+    if (isStructKind(kind)) {
+        const auto* p = static_cast<const std::vector<uint64_t>*>(v);
+        const int64_t* desc = v == nullptr ? nullptr : StructVecOps::descOf(v);
+        auto* out = newArrayObject<std::vector<uint64_t>>(kind, desc);
+        const size_t slots = structKindSlots(kind);
+        if (p == nullptr) return out;
+        const int64_t n = static_cast<int64_t>(StructVecOps::count(p, slots));
+        const int64_t begin = from < 0 ? 0 : (from > n ? n : from);
+        const int64_t end = to > n ? n : (to < begin ? begin : to);
+        out->assign(p->begin() + begin * static_cast<int64_t>(slots),
+                    p->begin() + end * static_cast<int64_t>(slots));
+        // The slice owns its own copy of every element's fields.
+        for (size_t at = 0; at + slots <= out->size(); at += slots) {
+            std::vector<uint64_t> copy(out->begin() + static_cast<std::ptrdiff_t>(at),
+                                       out->begin() + static_cast<std::ptrdiff_t>(at + slots));
+            StructVecOps::cloneIn(out->data() + at, copy.data(), desc, slots);
+        }
+        return out;
+    }
+    if (kind == K_OBJ) {
+        const auto* p = static_cast<const std::vector<uint64_t>*>(v);
+        auto* out = newArrayObject<std::vector<uint64_t>>(K_OBJ);
+        if (p == nullptr) return out;
+        const int64_t n = static_cast<int64_t>(p->size());
+        const int64_t begin = from < 0 ? 0 : (from > n ? n : from);
+        const int64_t end = to > n ? n : (to < begin ? begin : to);
+        for (int64_t i = begin; i < end; ++i) {
+            void* element = reinterpret_cast<void*>((*p)[static_cast<size_t>(i)]);
+            out->push_back(reinterpret_cast<uint64_t>(cloneObject(element)));
+        }
+        return out;
+    }
     if (kind == K_STR) {
         const auto* p = static_cast<const std::vector<std::string>*>(v);
-        auto* out = new std::vector<std::string>();
+        auto* out = newArrayObject<std::vector<std::string>>(K_STR);
         if (p == nullptr) return out;
         int64_t begin = from < 0 ? 0 : from;
         int64_t end = to > static_cast<int64_t>(p->size()) ? static_cast<int64_t>(p->size()) : to;
@@ -965,6 +2079,33 @@ void* mk_nat_arr_slice(const void* v, int32_t kind, int32_t from, int32_t to) {
 }
 
 void mk_nat_arr_resize_at(void* v, int32_t kind, int32_t count, uint64_t value, const char* site) {
+    if (isStructKind(kind)) {
+        if (v == nullptr) nativePanicAt("resize() on a null array", site);
+        StructVecOps::resize(v, kind, count, value, site);
+        return;
+    }
+    if (kind == K_OBJ) {
+        auto* p = static_cast<std::vector<uint64_t>*>(v);
+        if (p == nullptr) nativePanicAt("resize() on a null array", site);
+        if (count < 0) nativePanicAt("resize() with a negative length", site);
+        const size_t wanted = static_cast<size_t>(count);
+        if (wanted < p->size()) {
+            for (size_t i = wanted; i < p->size(); ++i)
+                releaseObject(reinterpret_cast<void*>((*p)[i]));
+            p->resize(wanted);
+            return;
+        }
+        const size_t before = p->size();
+        for (size_t i = before; i < wanted; ++i) {
+            if (i == before) {
+                p->push_back(value);   // the first new element takes the value
+            } else {
+                p->push_back(reinterpret_cast<uint64_t>(
+                    cloneObject(reinterpret_cast<void*>(value))));
+            }
+        }
+        return;
+    }
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p == nullptr) nativePanicAt("resize() on a null array", site);
@@ -984,10 +2125,17 @@ void* mk_nat_arr_data(void* v, int32_t kind) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         return (p == nullptr || p->empty()) ? nullptr : static_cast<void*>(p->data());
     }
+    if (isStructKind(kind)) {
+        // The elements are inline: the address of the first field word of the
+        // first element is a real `ptr Struct` (the MSVC backend's vector data).
+        auto* p = static_cast<std::vector<uint64_t>*>(v);
+        return (p == nullptr || p->empty()) ? nullptr : static_cast<void*>(p->data());
+    }
     MK_DISPATCH(kind, Ops<Elem>::data(v));
 }
 
 void* mk_nat_arr_elem_addr_at(void* v, int32_t kind, int32_t index, const char* site) {
+    if (isStructKind(kind)) return StructVecOps::at(v, kind, index, site);
     if (kind == K_STR) {
         auto* p = static_cast<std::vector<std::string>*>(v);
         if (p == nullptr) nativePanicAt("array index out of range", site);

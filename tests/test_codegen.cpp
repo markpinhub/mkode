@@ -78,8 +78,13 @@ MKOD_TEST(Codegen, EmitsRangesAndLoops) {
         "    for i in 0..4:\n"
         "        total += i\n"
         "    return total\n"));
-    CHECK_CONTAINS(fixture.cpp, "for (mkod::i32 i = 0; i <= ");
-    CHECK_CONTAINS(fixture.cpp, "++i) {");
+    // MKOD 1.0.6: the two bounds are evaluated into temporaries, lower bound
+    // first, so the evaluation order does not depend on C++ argument order.
+    CHECK_CONTAINS(fixture.cpp, " = 0;");
+    CHECK_CONTAINS(fixture.cpp, " = 4;");
+    CHECK_CONTAINS(fixture.cpp, "for (mkod::i32 i = __mkod_lo");
+    CHECK_CONTAINS(fixture.cpp, "; i <= __mkod_hi");
+    CHECK_CONTAINS(fixture.cpp, "; ++i) {");
 }
 
 MKOD_TEST(Codegen, EmitsEnumsAndMatch) {

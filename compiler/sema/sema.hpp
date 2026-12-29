@@ -299,6 +299,12 @@ struct SemaResult {
     // the call expression or, for a variant without data, the member expression.
     std::unordered_map<const Expr*, EnumCtorInfo> enumCtors;
     std::unordered_map<const CallExpr*, TypePtr> indirectCalls;    // cb(1, 2)
+    // MKOD 1.0.6: `include_text("path")` - the compile-time contents of a text
+    // file, emitted by both backends as a pinned string literal.
+    std::unordered_map<const Expr*, std::string> includedTexts;
+    // MKOD 1.0.6: `move(x)` - the object leaves the binding, so the binding is
+    // empty afterwards and the value is not copied.
+    std::unordered_set<const CallExpr*> moveCalls;
 
     // MKOD 1.0.5 stage 5: lambdas. Every lambda expression owns one FuncInfo
     // (compiled like a function with a hidden environment parameter), its

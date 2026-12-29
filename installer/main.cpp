@@ -1,8 +1,8 @@
-// MKOD 1.0.5 console installer.
+// MKOD 1.0.6 console installer.
 //
-// Installs a ready-to-use MKOD 1.0.5 tree (markk.exe, mkod.cmd / markk.cmd, std\,
+// Installs a ready-to-use MKOD 1.0.6 tree (markk.exe, mkod.cmd / markk.cmd, std\,
 // runtime\, mkod_rt.dll, examples\, README.md, LICENSE) into
-// %LOCALAPPDATA%\mkod\1.0.5 by default, can append that folder to the per-user
+// %LOCALAPPDATA%\mkod\1.0.6 by default, can append that folder to the per-user
 // PATH (HKCU\Environment) so "mkod" works from cmd.exe / PowerShell, and can
 // remove everything again.
 //
@@ -15,6 +15,7 @@
 #include <shellapi.h>
 
 #include "../common/version.hpp"
+#include "../common/editors.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -31,8 +32,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr wchar_t kInstallerVersion[] = L"1.0.5";
-constexpr wchar_t kVersion[] = L"1.0.5";
+constexpr wchar_t kInstallerVersion[] = L"1.0.6";
+constexpr wchar_t kVersion[] = L"1.0.6";
 // The banner, the help text and the confirmation prompts are built from
 // kVersion, so a version bump cannot leave a stale "MKOD <old> Setup" behind.
 const std::wstring kAppName = std::wstring(L"MKOD ") + kVersion + L" Setup";
@@ -143,6 +144,14 @@ struct Options {
     bool noPath = false;
     bool installExtensions = false;
     bool noExtensions = false;
+    // MKOD 1.0.6: component selection. `compiler`, `std` and `runtime` are
+    // always installed; `examples`, `docs` and `editors` can be left out.
+    bool componentsChosen = false;
+    bool examples = true;
+    bool docs = true;
+    bool editors = true;
+    // MKOD 1.0.6: editor selection. Empty means every editor that is found.
+    std::vector<std::wstring> editorList;
     bool uninstall = false;
     std::wstring uninstallVersion;
     bool uninstallAll = false;
@@ -151,6 +160,107 @@ struct Options {
     bool help = false;
     bool version = false;
 };
+
+// Splits a comma separated option value ("a,b" -> {"a", "b"}).
+std::vector<std::wstring> splitList(const std::wstring& value) {
+    std::vector<std::wstring> items;
+    std::wstring current;
+    for (size_t i = 0; i <= value.size(); ++i) {
+        const wchar_t ch = i < value.size() ? value[i] : L',';
+        if (ch == L',' || ch == L';') {
+            const std::wstring item = lowerCase(trim(current));
+            if (!item.empty()) items.push_back(item);
+            current.clear();
+        } else {
+            current.push_back(ch);
+        }
+    }
+    return items;
+}
+
+// MKOD 1.0.6: the optional parts of the payload a user can leave out. The
+// compiler, the standard library and the runtime are always installed.
+bool applyComponentList(const std::wstring& value, Options& options) {
+    const std::vector<std::wstring> items = splitList(value);
+    if (items.empty()) {
+        errLine(L"error: --components expects a list (examples,docs,editors)");
+        return false;
+    }
+    // The first list replaces the default ("everything"): `--components docs`
+    // installs the documents only, `--components all` restores the default.
+    if (!options.componentsChosen) {
+        options.examples = false;
+        options.docs = false;
+        options.editors = false;
+    }
+    for (const std::wstring& item : items) {
+        if (item == L"all") {
+            options.componentsChosen = true;
+            options.examples = true;
+            options.docs = true;
+            options.editors = true;
+        } else if (item == L"none") {
+            options.examples = false;
+            options.docs = false;
+            options.editors = false;
+        } else if (item == L"examples") {
+            options.examples = true;
+        } else if (item == L"docs") {
+            options.docs = true;
+        } else if (item == L"editors" || item == L"extensions") {
+            options.editors = true;
+        } else if (item == L"compiler" || item == L"std" || item == L"runtime") {
+            // Always installed; accepted so a full list can be written out.
+        } else if (item == L"no-examples") {
+            options.examples = false;
+        } else if (item == L"no-docs") {
+            options.docs = false;
+        } else if (item == L"no-editors" || item == L"no-extensions") {
+            options.editors = false;
+        } else {
+            errLine(L"error: unknown component '" + item +
+                    L"' (expected examples, docs, editors, all or none)");
+            return false;
+        }
+    }
+    options.componentsChosen = true;
+    return true;
+}
+
+// MKOD 1.0.6: the editors setup knows how to configure. The VS Code family
+// (Visual Studio Code, Insiders, Cursor, VSCodium, Windsurf) installs the VSIX
+// package through its launcher; the drop-in editors (JetBrains IDEs, Neovim,
+// Vim, Sublime Text, Notepad++, Kate, Zed, Helix, Emacs) get configuration
+// files from `extensions\<editor>\` that start `markk lsp`. Visual Studio is
+// VSIX-only: setup writes no configuration file for it, it only deletes the
+// obsolete `mkod-lsp.json` descriptor an earlier 1.0.6 build wrote, and the
+// MKOD.VisualStudio package is installed with VSIXInstaller.exe.
+bool isKnownEditor(const std::wstring& id) { return mkoded::isEditorId(id); }
+
+bool applyEditorList(const std::wstring& value, Options& options) {
+    const std::vector<std::wstring> items = splitList(value);
+    if (items.empty()) {
+        errLine(L"error: --editors expects a list (vscode,insiders,cursor,codium,windsurf,"
+                L"jetbrains,visualstudio,neovim,vim,sublime,notepadpp,kate,zed,helix,emacs,none)");
+        return false;
+    }
+    for (const std::wstring& item : items) {
+        if (item == L"all") {
+            options.editorList.clear();
+        } else if (item == L"none") {
+            options.noExtensions = true;
+        } else if (isKnownEditor(item)) {
+            options.editorList.push_back(item);
+        } else {
+            errLine(L"error: unknown editor '" + item +
+                    L"' (expected vscode, insiders, cursor, codium, windsurf, jetbrains, "
+                    L"visualstudio, neovim, vim, sublime, notepadpp, kate, zed, helix, emacs, "
+                    L"all or none)");
+            return false;
+        }
+    }
+    return true;
+}
 
 void printUsage() {
     outLine(kAppName + L" - console installer for the MKOD " + kVersion + L" toolchain");
@@ -165,8 +275,15 @@ void printUsage() {
     outLine(L"  --path           Add <root>\\bin to the user PATH without asking");
     outLine(L"  --no-path        Leave the user PATH untouched");
     outLine(L"  --set-default    Make this version the global default (config.json)");
-    outLine(L"  --extensions     Install the MKOD language extension for Visual Studio Code");
-    outLine(L"  --no-extensions  Do not install or remove IDE extensions");
+    outLine(L"  --extensions     Install the MKOD language support without asking");
+    outLine(L"  --no-extensions  Do not install or remove IDE support");
+    outLine(L"  --components <list>  Comma separated parts to install: examples, docs,");
+    outLine(L"                   editors (default: all). compiler, std and runtime are");
+    outLine(L"                   always installed.");
+    outLine(L"  --editors <list> Editors to configure: vscode, insiders, cursor, codium,");
+    outLine(L"                   windsurf, jetbrains, visualstudio, neovim, vim, sublime,");
+    outLine(L"                   notepadpp, kate, zed, helix, emacs, all or none");
+    outLine(L"                   (default: every detected editor)");
     outLine(L"  --list           List installed versions in the root");
     outLine(L"  --uninstall [v]  Remove one version (default: this version folder)");
     outLine(L"  --uninstall-all  Remove every installed version, bin\\, PATH entry and config.json");
@@ -177,8 +294,15 @@ void printUsage() {
     outLine(L"version dispatcher in <root>\\bin\\ (mkod.exe and markk.exe). Only");
     outLine(L"<root>\\bin is added to PATH; older direct version folders on PATH are");
     outLine(L"replaced. Other installed versions are left untouched.");
-    outLine(L"When Visual Studio Code is detected, setup can also install the bundled");
-    outLine(L"MKOD language extension. Open a new terminal after setup to pick up PATH.");
+    outLine(L"When an editor is detected (Visual Studio Code, Insiders, Cursor, VSCodium,");
+    outLine(L"Windsurf, JetBrains IDEs, Visual Studio, Neovim, Vim, Sublime Text, Notepad++,");
+    outLine(L"Kate, Zed, Helix, Emacs), setup can configure it: the VS Code family gets");
+    outLine(L"the bundled MKOD extension package, the other editors get configuration files");
+    outLine(L"that start 'markk lsp'. Visual Studio is VSIX-only: setup writes no");
+    outLine(L"configuration file for it (an obsolete mkod-lsp.json is deleted) and the");
+    outLine(L"MKOD.VisualStudio package is installed with VSIXInstaller.exe. Foreign");
+    outLine(L"settings are backed up as *.mkod-backup and uninstall removes only what MKOD");
+    outLine(L"wrote. Open a new terminal after setup to pick up PATH.");
 }
 
 bool parseArguments(int argc, wchar_t** argv, Options& options) {
@@ -202,8 +326,25 @@ bool parseArguments(int argc, wchar_t** argv, Options& options) {
             options.uninstallAll = true;
         } else if (arg == L"--extensions" || arg == L"/extensions") {
             options.installExtensions = true;
-        } else if (arg == L"--no-extensions" || arg == L"/no-extensions") {
+        } else if (arg == L"--no-extensions" || arg == L"/no-extensions" ||
+                   arg == L"--no-editors" || arg == L"/no-editors") {
             options.noExtensions = true;
+        } else if (arg == L"--components" || arg == L"/components") {
+            if (i + 1 >= argc) {
+                errLine(L"error: --components expects a list (examples,docs,editors)");
+                return false;
+            }
+            if (!applyComponentList(argv[++i], options)) return false;
+        } else if (arg.rfind(L"--components=", 0) == 0) {
+            if (!applyComponentList(arg.substr(13), options)) return false;
+        } else if (arg == L"--editors" || arg == L"/editors") {
+            if (i + 1 >= argc) {
+                errLine(L"error: --editors expects a list (vscode,insiders,cursor,codium,none)");
+                return false;
+            }
+            if (!applyEditorList(argv[++i], options)) return false;
+        } else if (arg.rfind(L"--editors=", 0) == 0) {
+            if (!applyEditorList(arg.substr(10), options)) return false;
         } else if (arg == L"--uninstall" || arg == L"/uninstall") {
             options.uninstall = true;
             if (i + 1 < argc && argv[i + 1][0] != L'-' && argv[i + 1][0] != L'/') {
@@ -363,10 +504,13 @@ std::wstring quoteArg(const std::wstring& value) {
     return L"\"" + value + L"\"";
 }
 
-// Builds cmd.exe /d /s /c ""<script>" <arguments>" so a .cmd launcher such as
-// code.cmd can be started without spawning an intermediate shell window.
+// Builds cmd.exe /d /s /c "call "<script>" <arguments>" so a .cmd launcher such
+// as code.cmd can be started without spawning an intermediate shell window.
+// MKOD 1.0.6: the `call` matters - without it cmd starts a batch file
+// asynchronously, does not wait for it and reports exit code 0, so a failed
+// `--install-extension` looked like a success.
 std::wstring shellCommand(const std::wstring& script, const std::wstring& arguments) {
-    std::wstring command = L"cmd.exe /d /s /c \"\"";
+    std::wstring command = L"cmd.exe /d /s /c \"call \"";
     command += script;
     command += L"\"";
     if (!arguments.empty()) {
@@ -451,45 +595,66 @@ std::wstring firstVersionLine(const std::wstring& text) {
     return std::wstring();
 }
 
-struct VsCodeInfo {
-    bool found = false;
-    std::wstring launcher;
+struct EditorInfo {
+    std::wstring id;        // vscode, windsurf, jetbrains, neovim, ...
+    std::wstring label;     // "Visual Studio Code", "Neovim", ...
+    std::wstring launcher;  // VSIX launcher or the drop-in configuration folder
     std::wstring version;
+    bool files = false;     // drop-in editor (no VSIX launcher)
+    bool package = false;   // VSIX-only editor (Visual Studio): no files written
 };
 
-bool findVsCode(VsCodeInfo& info) {
-    info = VsCodeInfo();
-    std::vector<std::wstring> candidates;
-    const std::wstring localAppData = readEnvironment(L"LOCALAPPDATA");
-    const std::wstring programFiles = readEnvironment(L"ProgramFiles");
-    const std::wstring programFilesX86 = readEnvironment(L"ProgramFiles(x86)");
-    if (!localAppData.empty()) {
-        candidates.push_back(localAppData + L"\\Programs\\Microsoft VS Code\\bin\\code.cmd");
-        candidates.push_back(localAppData + L"\\Programs\\Microsoft VS Code Insiders\\bin\\code-insiders.cmd");
+std::wstring editorLabel(const std::wstring& id) { return mkoded::editorLabel(id); }
+
+// MKOD 1.0.6: every editor is looked for on its own through the shared engine
+// (common/editors.hpp): the VS Code family by its launcher, the drop-in
+// editors by their per-user configuration folder and Visual Studio
+// (EditorKind::Package) by the profile that holds its obsolete descriptor. The
+// launcher's version is read with `<launcher> --version`.
+bool findEditor(const std::wstring& id, EditorInfo& info) {
+    info = EditorInfo();
+    info.id = id;
+    info.label = editorLabel(id);
+    const mkoded::EditorDef* def = mkoded::findEditorDef(id);
+    if (def == nullptr) return false;
+    const mkoded::EditorPresence presence = mkoded::detectPresence(id);
+    if (!presence.found) return false;
+    if (def->kind == mkoded::EditorKind::Files) {
+        info.files = true;
+        info.launcher = presence.configBase;
+        return true;
     }
-    if (!programFiles.empty()) candidates.push_back(programFiles + L"\\Microsoft VS Code\\bin\\code.cmd");
-    if (!programFilesX86.empty()) candidates.push_back(programFilesX86 + L"\\Microsoft VS Code\\bin\\code.cmd");
-    for (const std::wstring& candidate : candidates) {
-        if (fileExists(candidate)) {
-            info.launcher = candidate;
-            break;
-        }
+    if (def->kind == mkoded::EditorKind::Package) {
+        // Visual Studio is VSIX-only: the profile path is only used to find and
+        // delete the obsolete mkod-lsp.json descriptor.
+        info.package = true;
+        info.launcher = presence.configBase;
+        return true;
     }
-    if (info.launcher.empty()) {
-        wchar_t found[MAX_PATH * 2] = {};
-        const DWORD length = SearchPathW(nullptr, L"code.cmd", nullptr,
-                                         static_cast<DWORD>(std::size(found)), found, nullptr);
-        if (length > 0 && length < std::size(found) && fileExists(found)) {
-            info.launcher.assign(found, length);
-        }
-    }
-    if (info.launcher.empty()) return false;
-    info.found = true;
+    info.launcher = presence.launcher;
     const ProcessResult version = runProcess(shellCommand(info.launcher, L"--version"), 20000);
     if (version.started && version.exitCode == 0) {
         info.version = firstVersionLine(commandOutputText(version.output));
     }
     return true;
+}
+
+// The wording used in the setup log: the drop-in editors are configured with
+// files, the VS Code family gets a VSIX package and Visual Studio is VSIX-only.
+std::wstring editorWhat(const EditorInfo& info) {
+    if (info.package) return L"MKOD.VisualStudio extension (VSIX-only)";
+    return info.files ? L"MKOD LSP configuration" : L"MKOD extension";
+}
+
+// Every supported editor that is installed on this machine, in the order of
+// `mkoded::allEditors`.
+std::vector<EditorInfo> detectEditors() {
+    std::vector<EditorInfo> editors;
+    for (const mkoded::EditorDef& def : mkoded::allEditors()) {
+        EditorInfo info;
+        if (findEditor(def.id, info)) editors.push_back(info);
+    }
+    return editors;
 }
 
 std::wstring currentVsixFileName() {
@@ -541,6 +706,9 @@ void removeOldVsCodeExtensionDirectories() {
     if (!userProfile.empty()) {
         extensionRoots.push_back(userProfile + L"\\.vscode\\extensions");
         extensionRoots.push_back(userProfile + L"\\.vscode-insiders\\extensions");
+        extensionRoots.push_back(userProfile + L"\\.cursor\\extensions");
+        extensionRoots.push_back(userProfile + L"\\.vscodium\\extensions");
+        extensionRoots.push_back(userProfile + L"\\.windsurf\\extensions");
     }
     const std::wstring customExtensions = readEnvironment(L"VSCODE_EXTENSIONS");
     if (!customExtensions.empty()) {
@@ -560,8 +728,28 @@ void removeOldVsCodeExtensionDirectories() {
     }
 }
 
-bool installVsCodeExtension(const VsCodeInfo& info, const std::wstring& vsix, DWORD& exitCode) {
+void printEditorChanges(const mkoded::EditorFilesResult& result) {
+    for (const mkoded::EditorFileChange& change : result.changes) {
+        outLine(L"    " + change.action + L" " + change.path);
+    }
+    if (!result.ok && !result.error.empty()) outLine(L"    " + result.error);
+}
+
+// MKOD 1.0.6: the VS Code family gets the VSIX package through its launcher;
+// every drop-in editor gets its configuration files copied/merged by the
+// shared engine (common/editors.hpp), with a backup of foreign files. Visual
+// Studio (`package`) is VSIX-only: the engine only deletes the obsolete
+// mkod-lsp.json descriptor and writes nothing.
+bool installEditorExtension(const EditorInfo& info, const std::wstring& vsix,
+                            const std::wstring& extensionsDir, DWORD& exitCode) {
     exitCode = 1;
+    if (info.files || info.package) {
+        const mkoded::EditorFilesResult result =
+            mkoded::installEditorFiles(info.id, extensionsDir);
+        exitCode = result.ok ? 0 : 1;
+        printEditorChanges(result);
+        return result.ok;
+    }
     // Install with --force after deleting the previous unpacked extension
     // folder, so an in-place reinstall of the same version cannot reuse stale
     // extension code or an old VSIX.
@@ -573,8 +761,14 @@ bool installVsCodeExtension(const VsCodeInfo& info, const std::wstring& vsix, DW
     return result.started && result.exitCode == 0;
 }
 
-bool uninstallVsCodeExtension(const VsCodeInfo& info, DWORD& exitCode) {
+bool uninstallEditorExtension(const EditorInfo& info, DWORD& exitCode) {
     exitCode = 1;
+    if (info.files || info.package) {
+        const mkoded::EditorFilesResult result = mkoded::removeEditorFiles(info.id);
+        exitCode = result.ok ? 0 : 1;
+        printEditorChanges(result);
+        return result.ok;
+    }
     const std::wstring command = shellCommand(
         info.launcher, L"--uninstall-extension mkod.mkod");
     const ProcessResult result = runProcess(command, 120000);
@@ -731,10 +925,30 @@ bool collectEntries(const PayloadView& payload, std::vector<PayloadEntry>& entri
     return true;
 }
 
+// MKOD 1.0.6: which payload entries belong to the selected components. The
+// compiler, the standard library and the runtime are always installed; the
+// examples, the documents and the editor integration are optional.
+bool componentSelected(const std::wstring& relativePath, const Options& options) {
+    const std::wstring lower = lowerCase(relativePath);
+    const size_t slash = lower.find(L'\\');
+    const std::wstring head = slash == std::wstring::npos ? lower : lower.substr(0, slash);
+    if (head == L"examples") return options.examples;
+    if (head == L"extensions") return options.editors;
+    if (head == L"std" || head == L"runtime") return true;
+    if (slash == std::wstring::npos) {
+        const std::wstring extension = fs::path(lower).extension().wstring();
+        if (head == L"license" || extension == L".md" || extension == L".txt") return options.docs;
+    }
+    return true;
+}
+
 bool extractPayload(const PayloadView& payload, const std::vector<PayloadEntry>& entries,
-                    const std::wstring& targetDir, uint64_t& extractedBytes) {
+                    const std::wstring& targetDir, uint64_t& extractedBytes,
+                    const Options& options, size_t& writtenFiles) {
     extractedBytes = 0;
+    writtenFiles = 0;
     for (const PayloadEntry& entry : entries) {
+        if (!componentSelected(entry.relativePath, options)) continue;
         uint32_t signature = 0;
         if (!readU32(payload, entry.localHeaderOffset, signature) || signature != 0x04034b50u) {
             errLine(L"error: corrupt payload near '" + entry.relativePath + L"'.");
@@ -775,6 +989,7 @@ bool extractPayload(const PayloadView& payload, const std::vector<PayloadEntry>&
             return false;
         }
         extractedBytes += entry.uncompressedSize;
+        ++writtenFiles;
     }
     return true;
 }
@@ -1034,34 +1249,53 @@ void removeRootArtifacts(const std::wstring& root) {
     fs::remove(targetRoot, ec);
 }
 void removeExtensionsOnUninstall(const Options& options) {
-    if (options.noExtensions) {
+    if (options.noExtensions || !options.editors) {
         outLine(L"IDE extensions: skipped (--no-extensions)");
         return;
     }
-    VsCodeInfo codeInfo;
-    const bool haveCode = findVsCode(codeInfo);
+    std::vector<EditorInfo> editors;
+    for (const EditorInfo& detected : detectEditors()) {
+        if (!options.editorList.empty()) {
+            bool selected = false;
+            for (const std::wstring& id : options.editorList) {
+                if (lowerCase(detected.id) == id) selected = true;
+            }
+            if (!selected) continue;
+        }
+        editors.push_back(detected);
+    }
     const bool autoRemove = options.assumeYes || options.installExtensions;
-    if (!haveCode) {
-        outLine(L"IDE extensions: Visual Studio Code was not found; skipping.");
+    if (editors.empty()) {
+        outLine(L"IDE extensions: no supported editor was found; skipping.");
         return;
     }
     outLine(L"IDE extensions:");
-    bool removeCode = false;
-    if (autoRemove) {
-        removeCode = true;
-    } else {
-        removeCode = promptYesNo(L"Remove the MKOD extension from Visual Studio Code?", true);
-    }
-    if (!removeCode) {
-        outLine(L"  kept the Visual Studio Code extension");
-        return;
-    }
-    DWORD exitCode = 1;
-    if (uninstallVsCodeExtension(codeInfo, exitCode)) {
-        outLine(L"  removed the MKOD extension from Visual Studio Code");
-    } else {
-        outLine(L"  the Visual Studio Code extension was not removed (exit code " +
-                std::to_wstring(exitCode) + L")");
+    for (const EditorInfo& info : editors) {
+        const std::wstring label =
+            !info.version.empty() ? info.label + L" " + info.version : info.label;
+        const std::wstring what = editorWhat(info);
+        bool removeExtension = autoRemove;
+        if (!autoRemove) {
+            removeExtension = promptYesNo(L"Remove the " + what + L" from " + info.label + L"?", true);
+        }
+        if (!removeExtension) {
+            outLine(L"  kept the " + what + L" of " + info.label);
+            continue;
+        }
+        DWORD exitCode = 1;
+        if (uninstallEditorExtension(info, exitCode)) {
+            if (info.package) {
+                // Visual Studio is VSIX-only: only the obsolete descriptor could
+                // be removed, the extension itself is uninstalled in Visual Studio.
+                outLine(L"  " + label + L" is VSIX-only: no configuration file to remove;");
+                outLine(L"    uninstall MKOD.VisualStudio with VSIXInstaller.exe /u:mkod.visualstudio");
+            } else {
+                outLine(L"  removed the " + what + L" from " + label);
+            }
+        } else {
+            outLine(L"  the " + what + L" of " + info.label + L" was not removed (exit code " +
+                    std::to_wstring(exitCode) + L")");
+        }
     }
 }
 
@@ -1233,6 +1467,12 @@ int wmain(int argc, wchar_t** argv) {
         if (!options.noPath && !options.addPath) {
             addPath = promptYesNo(L"Add '" + root + L"\\bin' to the user PATH?", true);
         }
+        if (!options.componentsChosen && (options.examples || options.docs)) {
+            if (!promptYesNo(L"Install the examples and the documentation too?", true)) {
+                options.examples = false;
+                options.docs = false;
+            }
+        }
     }
 
 
@@ -1247,9 +1487,14 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     uint64_t extractedBytes = 0;
-    if (!extractPayload(payload, entries, target, extractedBytes)) return 1;
-    outLine(L"  " + std::to_wstring(entries.size()) + L" files (" + formatSize(extractedBytes) +
+    size_t writtenFiles = 0;
+    if (!extractPayload(payload, entries, target, extractedBytes, options, writtenFiles)) return 1;
+    outLine(L"  " + std::to_wstring(writtenFiles) + L" files (" + formatSize(extractedBytes) +
             L") written");
+    outLine(L"  components: compiler, std, runtime" +
+            std::wstring(options.examples ? L", examples" : L"") +
+            std::wstring(options.docs ? L", docs" : L"") +
+            std::wstring(options.editors ? L", editors" : L""));
 
     if (!installDispatcher(target, root)) return 1;
     outLine(L"  dispatcher installed in " + root + L"\\bin (mkod.exe, markk.exe)");
@@ -1271,39 +1516,59 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     outLine();
-    if (options.noExtensions) {
+    if (options.noExtensions || !options.editors) {
         outLine(L"IDE extensions: skipped (--no-extensions)");
     } else {
-        VsCodeInfo codeInfo;
-        const bool haveCode = findVsCode(codeInfo);
-        const bool autoInstall = options.assumeYes || options.installExtensions;
-        if (!haveCode) {
-            outLine(L"IDE extensions: Visual Studio Code was not found; skipping.");
-        } else {
-            const std::wstring codeLabel =
-                !codeInfo.version.empty()
-                    ? std::wstring(L"Visual Studio Code ") + codeInfo.version
-                    : std::wstring(L"Visual Studio Code");
-            outLine(L"IDE extensions:");
-            outLine(L"  detected " + codeLabel);
-            bool wantCode = false;
-            if (autoInstall) {
-                wantCode = true;
-            } else {
-                wantCode = promptYesNo(L"Install the MKOD extension for Visual Studio Code?", true);
+        std::vector<EditorInfo> editors;
+        for (const EditorInfo& detected : detectEditors()) {
+            if (!options.editorList.empty()) {
+                bool selected = false;
+                for (const std::wstring& id : options.editorList) {
+                    if (lowerCase(detected.id) == id) selected = true;
+                }
+                if (!selected) continue;
             }
-            if (!wantCode) {
-                outLine(L"  skipped the Visual Studio Code extension");
-            } else {
-                const std::wstring vsix =
-                    findVsixFile(target + L"\\extensions\\vscode", currentVsixFileName());
+            editors.push_back(detected);
+        }
+        const bool autoInstall = options.assumeYes || options.installExtensions;
+        if (editors.empty()) {
+            outLine(L"IDE extensions: no supported editor was found; skipping.");
+        } else {
+            const std::wstring vsix =
+                findVsixFile(target + L"\\extensions\\vscode", currentVsixFileName());
+            const std::wstring vsPackage = target + L"\\extensions\\visualstudio\\mkod-visualstudio-" +
+                                            std::wstring(kVersion) + L".vsix";
+            const std::wstring extensionsDir = target + L"\\extensions";
+            outLine(L"IDE extensions:");
+            for (const EditorInfo& info : editors) {
+                const std::wstring label = !info.version.empty()
+                                               ? info.label + L" " + info.version
+                                               : info.label;
+                outLine(L"  detected " + label);
+                const std::wstring what = editorWhat(info);
+                bool want = autoInstall;
+                if (!autoInstall) {
+                    want = promptYesNo(L"Install the " + what + L" for " + info.label + L"?", true);
+                }
+                if (!want) {
+                    outLine(L"  skipped the " + what + L" of " + info.label);
+                    continue;
+                }
                 DWORD exitCode = 1;
-                if (vsix.empty()) {
+                if (!info.files && !info.package && vsix.empty()) {
                     outLine(L"  warning: the VS Code extension package is missing from the install folder");
-                } else if (installVsCodeExtension(codeInfo, vsix, exitCode)) {
-                    outLine(L"  installed the MKOD extension for Visual Studio Code");
+                } else if (installEditorExtension(info, vsix, extensionsDir, exitCode)) {
+                    if (info.package) {
+                        // Visual Studio is VSIX-only: setup writes no file, it only
+                        // deletes the obsolete mkod-lsp.json descriptor.
+                        outLine(L"  " + info.label + L" is VSIX-only: no configuration file was written");
+                        outLine(L"    install " + vsPackage + L" with VSIXInstaller.exe");
+                    } else {
+                        outLine(L"  installed the " + what + L" for " + info.label);
+                    }
                 } else {
-                    outLine(L"  warning: the Visual Studio Code extension could not be installed (exit code " +
+                    outLine(L"  warning: the " + what + L" of " + info.label +
+                            L" could not be installed (exit code " +
                             std::to_wstring(exitCode) + L")");
                 }
             }

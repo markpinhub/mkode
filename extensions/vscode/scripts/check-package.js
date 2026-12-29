@@ -9,11 +9,23 @@
 const fs = require('fs');
 const path = require('path');
 
+// The expected version is the one the manifest declares (extension.vsixmanifest
+// `Identity Version`), so a version bump is one edit there.
+function manifestVersion(packageDir) {
+  try {
+    const text = fs.readFileSync(path.join(packageDir, 'extension.vsixmanifest'), 'utf8');
+    const match = /<Identity[^>]*\bVersion="([0-9]+\.[0-9]+\.[0-9]+)"/.exec(text);
+    return match ? match[1] : '';
+  } catch (error) {
+    return '';
+  }
+}
+
 function parseArgs(argv) {
   const result = {
     packageDir: path.resolve(__dirname, '..'),
     vsix: '',
-    expectedVersion: '1.0.5'
+    expectedVersion: ''
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -261,6 +273,12 @@ function main() {
     process.exit(1);
   }
 
+  if (!options.expectedVersion) {
+    options.expectedVersion = manifestVersion(packageDir);
+    if (!options.expectedVersion) {
+      failures.push('extension.vsixmanifest has no Identity Version to compare against');
+    }
+  }
   if (pkg.version !== options.expectedVersion) {
     failures.push(
       'package.json version is ' + String(pkg.version) + ', expected ' + options.expectedVersion

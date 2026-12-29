@@ -137,6 +137,82 @@ TypePtr Analyzer::checkBuiltinMethod(const std::shared_ptr<CallExpr>& c,
     }
 
     // -----------------------------------------------------------------------
+    // MKOD 1.0.6 stage 3: Box<T> / Rc<T> / Weak<T>
+    // -----------------------------------------------------------------------
+    if (isBoxType(baseType)) {
+        const TypePtr inner = baseType->elem;
+        const std::string where = "Box<" + typeToString(inner) + ">";
+        const std::string hint = "Box supports: get, set.";
+        if (name == "get") {
+            if (!arity(0)) return fail("'" + where + ".get()' takes no arguments.", hint);
+            return finish("boxGet", inner);
+        }
+        if (name == "set") {
+            if (!arity(1))
+                return fail("'" + where + ".set(value)' takes one argument.", hint);
+            convert(0, inner);
+            return finish("boxSet", makeVoidType());
+        }
+        return fail("'" + where + "' has no method '" + name + "'.", hint);
+    }
+    if (isRcType(baseType)) {
+        const TypePtr inner = baseType->elem;
+        const std::string where = "Rc<" + typeToString(inner) + ">";
+        const std::string hint =
+            "Rc supports: get, set, clone, downgrade, strong_count, weak_count.";
+        if (name == "get") {
+            if (!arity(0)) return fail("'" + where + ".get()' takes no arguments.", hint);
+            return finish("rcGet", inner);
+        }
+        if (name == "set") {
+            if (!arity(1))
+                return fail("'" + where + ".set(value)' takes one argument.", hint);
+            convert(0, inner);
+            return finish("rcSet", makeVoidType());
+        }
+        if (name == "clone") {
+            if (!arity(0)) return fail("'" + where + ".clone()' takes no arguments.", hint);
+            return finish("rcClone", makeRcType(inner));
+        }
+        if (name == "downgrade") {
+            if (!arity(0))
+                return fail("'" + where + ".downgrade()' takes no arguments.", hint);
+            return finish("rcDowngrade", makeWeakType(inner));
+        }
+        if (name == "strong_count") {
+            if (!arity(0))
+                return fail("'" + where + ".strong_count()' takes no arguments.", hint);
+            return finish("rcStrongCount", i32Type);
+        }
+        if (name == "weak_count") {
+            if (!arity(0))
+                return fail("'" + where + ".weak_count()' takes no arguments.", hint);
+            return finish("rcWeakCount", i32Type);
+        }
+        return fail("'" + where + "' has no method '" + name + "'.", hint);
+    }
+    if (isWeakType(baseType)) {
+        const TypePtr inner = baseType->elem;
+        const std::string where = "Weak<" + typeToString(inner) + ">";
+        const std::string hint = "Weak supports: upgrade, strong_count, weak_count.";
+        if (name == "upgrade") {
+            if (!arity(0)) return fail("'" + where + ".upgrade()' takes no arguments.", hint);
+            return finish("weakUpgrade", makeOptionType(makeRcType(inner)));
+        }
+        if (name == "strong_count") {
+            if (!arity(0))
+                return fail("'" + where + ".strong_count()' takes no arguments.", hint);
+            return finish("weakStrongCount", i32Type);
+        }
+        if (name == "weak_count") {
+            if (!arity(0))
+                return fail("'" + where + ".weak_count()' takes no arguments.", hint);
+            return finish("weakWeakCount", i32Type);
+        }
+        return fail("'" + where + "' has no method '" + name + "'.", hint);
+    }
+
+    // -----------------------------------------------------------------------
     // [T]
     // -----------------------------------------------------------------------
     if (isArrayType(baseType)) {
@@ -392,6 +468,22 @@ TypePtr Analyzer::checkBuiltinCtor(const std::shared_ptr<CallExpr>& c, const std
         TypePtr inner = checkExpr(c->args[0]);
         result_.builtinCtors[c.get()] = "resErr";
         return makeResultType(makeUnknownType(), inner ? inner : makeErrorType());
+    }
+    // MKOD 1.0.6 stage 3: `Box(value)` puts a value on the heap, `Rc(value)`
+    // puts it behind a reference counted handle.
+    if (name == "Box") {
+        if (c->args.size() != 1)
+            return fail("'Box(value)' takes exactly one argument.", "Write 'Box(42)'.");
+        TypePtr inner = checkExpr(c->args[0]);
+        result_.builtinCtors[c.get()] = "boxNew";
+        return makeBoxType(inner ? inner : makeErrorType());
+    }
+    if (name == "Rc") {
+        if (c->args.size() != 1)
+            return fail("'Rc(value)' takes exactly one argument.", "Write 'Rc(42)'.");
+        TypePtr inner = checkExpr(c->args[0]);
+        result_.builtinCtors[c.get()] = "rcNew";
+        return makeRcType(inner ? inner : makeErrorType());
     }
     error(c->callee ? c->callee->loc : c->loc, "MK3011", "This expression is not callable.");
     for (const ExprPtr& a : c->args) checkExpr(a);

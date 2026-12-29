@@ -28,6 +28,9 @@ const char* typeKindName(TypeKind k) {
         case TypeKind::Interface: return "interface";
         case TypeKind::Option: return "Option";
         case TypeKind::Result: return "Result";
+        case TypeKind::Box: return "Box";
+        case TypeKind::Rc: return "Rc";
+        case TypeKind::Weak: return "Weak";
     }
     return "unknown";
 }
@@ -135,6 +138,12 @@ TypePtr makeResultType(const TypePtr& okType, const TypePtr& errType) {
     return t;
 }
 
+// MKOD 1.0.6 stage 3: `Box<T>` (a one-slot heap block), `Rc<T>` (a reference
+// counted control block) and `Weak<T>` (a non-owning handle to an `Rc<T>`).
+TypePtr makeBoxType(const TypePtr& inner) { return wrapper(TypeKind::Box, inner); }
+TypePtr makeRcType(const TypePtr& inner) { return wrapper(TypeKind::Rc, inner); }
+TypePtr makeWeakType(const TypePtr& inner) { return wrapper(TypeKind::Weak, inner); }
+
 bool isIntegerType(const TypePtr& t) { return t && (t->kind == TypeKind::Int || t->kind == TypeKind::Uint); }
 bool isFloatType(const TypePtr& t) { return t && t->kind == TypeKind::Float; }
 bool isNumericType(const TypePtr& t) { return isIntegerType(t) || isFloatType(t); }
@@ -149,6 +158,9 @@ bool isVoidType(const TypePtr& t) { return t && t->kind == TypeKind::Void; }
 bool isFunctionType(const TypePtr& t) { return t && t->kind == TypeKind::Function; }
 bool isOptionType(const TypePtr& t) { return t && t->kind == TypeKind::Option; }
 bool isResultType(const TypePtr& t) { return t && t->kind == TypeKind::Result; }
+bool isBoxType(const TypePtr& t) { return t && t->kind == TypeKind::Box; }
+bool isRcType(const TypePtr& t) { return t && t->kind == TypeKind::Rc; }
+bool isWeakType(const TypePtr& t) { return t && t->kind == TypeKind::Weak; }
 bool isUntypedPointer(const TypePtr& t) {
     return t && t->kind == TypeKind::Pointer && !t->elem;
 }
@@ -184,6 +196,10 @@ bool sameType(const TypePtr& a, const TypePtr& b) {
             return sameType(a->elem, b->elem);
         case TypeKind::Result:
             return sameType(a->elem, b->elem) && sameType(a->elem2, b->elem2);
+        case TypeKind::Box:
+        case TypeKind::Rc:
+        case TypeKind::Weak:
+            return sameType(a->elem, b->elem);
         case TypeKind::Struct:
         case TypeKind::Enum:
             if (a->decl && b->decl) return a->decl == b->decl;
@@ -229,6 +245,9 @@ std::string typeToString(const TypePtr& t) {
         case TypeKind::Option: return "Option<" + typeToString(t->elem) + ">";
         case TypeKind::Result:
             return "Result<" + typeToString(t->elem) + ", " + typeToString(t->elem2) + ">";
+        case TypeKind::Box: return "Box<" + typeToString(t->elem) + ">";
+        case TypeKind::Rc: return "Rc<" + typeToString(t->elem) + ">";
+        case TypeKind::Weak: return "Weak<" + typeToString(t->elem) + ">";
         case TypeKind::Function: {
             std::string out = "fn(";
             for (size_t i = 0; i < t->fnParams.size(); ++i) {

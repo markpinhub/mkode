@@ -1,4 +1,4 @@
-# MKOD — the Mark Kod programming language (MarkK 1.0.5 compiler)
+# MKOD — the Mark Kod programming language (MarkK 1.0.6 compiler)
 
 MKOD is a statically typed, indentation based systems language that compiles to
 native Windows x64 code. The compiler, **MarkK**, is written in C++20 and
@@ -30,21 +30,24 @@ no interpreter.
 | `markk build` / `run` (with program arguments) / `emit-cpp` / `new` / `test` / `clean` | done |
 | `markk fmt` / `format` and `markk lsp` (definition, references, rename, prepareRename, signatureHelp, workspace/symbol) | done |
 | Version dispatcher (`bin\mkod.exe`), side-by-side versions and `.mkod-version` | done |
-| VS Code extension 1.0.5 (highlighting, build/run, version selector, problem matcher, tasks, Test Explorer) | done |
-| Standard library: `core`, `io`, `math`, `fs`, `file`, `path`, `env`, `args`, `system`, `time`, `process`, `log`, `hash`, `sb`, `strings`, `collections`, `random`, `datetime`, `test`, `thread`, `sync`, `net`, `http`, `json`, `gui`, `graphics`, `browser`, `compress`, `db`, `ini`, `media`, `term`, `uuid`, `url`, `csv`, `crypto`, `encoding`, `xml`, `regex`, `zip`, `dialog`, `clipboard`, `registry`, `websocket`, `devices` (45 modules) | done |
+| Editor support 1.0.6: VS Code extension (highlighting, build/run, version selector, problem matcher, tasks, Test Explorer, std.webview snippets), Visual Studio extension (VSIX: `.mkod` highlighting, `markk lsp`, Build/Run, Error List, project template) and drop-in `markk lsp` configuration for Windsurf, JetBrains IDEs, Visual Studio, Neovim, Vim, Sublime Text, Notepad++, Kate, Zed, Helix and Emacs | done |
+| Standard library: `core`, `io`, `math`, `fs`, `file`, `path`, `env`, `args`, `system`, `time`, `process`, `log`, `hash`, `sb`, `strings`, `collections`, `random`, `datetime`, `test`, `thread`, `sync`, `net`, `http`, `json`, `gui`, `graphics`, `browser`, `compress`, `db`, `ini`, `media`, `term`, `uuid`, `url`, `csv`, `crypto`, `encoding`, `xml`, `regex`, `zip`, `dialog`, `clipboard`, `registry`, `websocket`, `devices`, `webview` (46 modules) | done |
 | Native runtime (`runtime/src/rt_*.cpp` + `mkod_rt.dll`) | done |
 
-MKOD 1.0.5 is usable end to end: a program is lexed, parsed, type checked and
+MKOD 1.0.6 is usable end to end: a program is lexed, parsed, type checked and
 lowered either to native x64 machine code or to a single C++20 translation
 unit compiled by MSVC. Both paths produce a native Windows executable without a
 VC++ runtime dependency (`/MT` on the MSVC path, own `mkod_rt.dll` for the
-native path). 1.0.5 is a patch release: it keeps full source compatibility with
-1.0 through 1.0.4 and adds literal `{{` / `}}` braces, line continuation after
-a binary operator, function overloads (so `print_line` takes numbers, bool and
-char), the complete `std.math` (trigonometry, logarithms, rounding), checked
-`enum <-> number` conversions, the `std.file` module for reading and writing a
-file in parts (45th module), and a safety test for string release through
-`ptr u8` aliases — see [`CHANGELOG.md`](CHANGELOG.md).
+native path). 1.0.6 keeps full source compatibility with 1.0 through 1.0.5 and
+adds automatic release of the heap objects the native backend creates
+(`markk run --memory-report` shows the counters), `Box<T>` / `Rc<T>` / `Weak<T>`,
+`ref T` parameters, `move(x)`, `include_text("path")`, left-to-right evaluation
+on both backends, `std.webview` (46th module, a real WebView2 window),
+`markk editors list|install|remove` (VS Code family VSIX + drop-in `markk lsp`
+configuration for the JetBrains IDEs, Neovim, Vim, Sublime Text, Notepad++, Kate,
+Zed, Helix and Emacs), the Visual Studio extension package
+(`mkod-visualstudio-1.0.6.vsix`, VSIX-only - no drop-in descriptor) and the
+installer's component and editor selection - see [`CHANGELOG.md`](CHANGELOG.md).
 
 ## What ships in the box
 
@@ -53,6 +56,7 @@ file in parts (45th module), and a safety test for string release through
 | 2D graphics | `std.graphics` | software ARGB canvas, line/rect/ellipse/triangle/circle, GDI text, blit, BMP + PNG writers, PNG/JPEG/GIF/BMP/TIFF loading (WIC), window presentation |
 | GPU backends | `std.graphics` | Direct3D 11 clear + GPU read-back, Direct3D 12 device, OpenGL context + read-back, Vulkan loader/instance probe (SEH-guarded) |
 | Embedded browser | `std.browser` | WebView2 runtime detection, Edge `--app` windows (track/wait/close), `open_external` |
+| Web UI (1.0.6) | `std.webview` | real WebView2 window of the program's own (title, icon, size): open any site, `from_html`, script on load, F12 DevTools, profile folder, events (`navigating`, `navigated`, `title`, `message`, `newwindow`, `script`, `failed`, `closed`), bridge script (`mkod.send`/`mkod.onMessage`) |
 | Compression | `std.compress` | MSZIP (Windows Compression API), own DEFLATE/zlib/gzip (1.0.2), Base64, hex |
 | Data | `std.db`, `std.ini` | embedded key/value database with persistence + compaction, INI parser/serialiser |
 | Media | `std.media` | asynchronous WAV playback, RIFF duration, system sounds |
@@ -65,7 +69,7 @@ file in parts (45th module), and a safety test for string release through
 ## AI model reference
 
 AI coding assistants should read [`PROMPT_FOR_AI_MODELS.MD`](PROMPT_FOR_AI_MODELS.MD)
-before generating MKOD code. It is the complete MKOD 1.0.5 reference: lexical
+before generating MKOD code. It is the complete MKOD 1.0.6 reference: lexical
 and syntactic rules, the type system, the built-in array/string methods, the
 foreign function interface (including the `extern "<dll>":` form), every
 standard-library module and its public API, the diagnostic codes, idioms,
@@ -88,7 +92,7 @@ pitfalls and complete working examples. The file ships in the installer payload
 
 ## Install
 
-The release ships a console installer, `MKOD-1.0.5-Setup.exe`, built from
+The release ships a console installer, `MKOD-1.0.6-Setup.exe`, built from
 `installer/`. It installs one compiler version next to any already installed
 versions and updates a small version dispatcher:
 
@@ -96,11 +100,11 @@ versions and updates a small version dispatcher:
 %LOCALAPPDATA%\mkod\             (installation root, override with MKOD_HOME)
     bin\mkod.exe, bin\markk.exe  (version dispatcher, the only PATH entry)
     1.0\                         (older release, found automatically)
-    1.0.5\                       (this release)
+    1.0.6\                       (this release)
     config.json                  (global default version)
 ```
 
-`MKOD-1.0.5-Setup.exe` installs into `<root>\1.0.5`, copies the dispatcher to
+`MKOD-1.0.6-Setup.exe` installs into `<root>\1.0.6`, copies the dispatcher to
 `<root>\bin` and adds only `<root>\bin` to the per-user `PATH`. Without
 `--root`, the installation root is `MKOD_HOME` when set and
 `%LOCALAPPDATA%\mkod` otherwise (the same rule the dispatcher and the VS Code
@@ -109,22 +113,27 @@ extension use). Old direct version folders on `PATH` (for example
 installation keeps working without being reinstalled.
 
 ```bat
-MKOD-1.0.5-Setup.exe               :: interactive: confirm the folder and PATH
-MKOD-1.0.5-Setup.exe --yes         :: unattended: install and add <root>\bin to PATH
-MKOD-1.0.5-Setup.exe --yes --no-path
-MKOD-1.0.5-Setup.exe --yes --no-extensions   :: skip the VS Code extension
-MKOD-1.0.5-Setup.exe --extensions            :: install the VS Code extension silently
-MKOD-1.0.5-Setup.exe --dir D:\tools\mkod\1.0.2 --yes
-MKOD-1.0.5-Setup.exe --root D:\tools\mkod --yes  :: explicit installation root
-MKOD-1.0.5-Setup.exe --set-default  :: make 1.0.2 the global default
-MKOD-1.0.5-Setup.exe --list         :: list installed versions
-MKOD-1.0.5-Setup.exe --uninstall 1.0 --yes --no-extensions
-MKOD-1.0.5-Setup.exe --uninstall-all --yes --no-extensions
+MKOD-1.0.6-Setup.exe               :: interactive: confirm the folder and PATH
+MKOD-1.0.6-Setup.exe --yes         :: unattended: install and add <root>\bin to PATH
+MKOD-1.0.6-Setup.exe --yes --no-path
+MKOD-1.0.6-Setup.exe --yes --no-extensions   :: skip the editor support
+MKOD-1.0.6-Setup.exe --extensions            :: configure every detected editor silently
+MKOD-1.0.6-Setup.exe --editors neovim,zed    :: only the named editors
+MKOD-1.0.6-Setup.exe --dir D:\tools\mkod\1.0.2 --yes
+MKOD-1.0.6-Setup.exe --root D:\tools\mkod --yes  :: explicit installation root
+MKOD-1.0.6-Setup.exe --set-default  :: make 1.0.2 the global default
+MKOD-1.0.6-Setup.exe --list         :: list installed versions
+MKOD-1.0.6-Setup.exe --uninstall 1.0 --yes --no-extensions
+MKOD-1.0.6-Setup.exe --uninstall-all --yes --no-extensions
 ```
 
 Options: `--dir <path>` (version folder), `--root <path>`, `--yes` (`-y`),
 `--path`, `--no-path`, `--set-default`, `--list`, `--uninstall [version]`,
-`--uninstall-all`, `--extensions`, `--no-extensions`, `--help`. A direct
+`--uninstall-all`, `--extensions`, `--no-extensions` / `--no-editors`,
+`--components <list>` (`examples`, `docs`, `editors`; the compiler, `std` and
+the runtime are always installed), `--editors <list>` (`vscode`, `insiders`,
+`cursor`, `codium`, `windsurf`, `jetbrains`, `visualstudio`, `neovim`, `vim`,
+`sublime`, `notepadpp`, `kate`, `zed`, `helix`, `emacs`, `none`), `--help`. A direct
 version folder (`--dir`) continues to mean exactly that folder; the installation
 root is its parent. The installer copies only the release payload; programs need
 no Visual Studio, while the optional MSVC backend needs the Visual Studio C++
@@ -156,7 +165,7 @@ writes `.mkod-version` into the new project; keep that file in version control.
 
 `mkod.cmd` / `markk.cmd` inside a version folder still set `MKOD_STD`,
 `MKOD_RUNTIME_INCLUDE` and `MKOD_RUNTIME_LIB` relative to that folder, so the
-portable `dist\mkod-1.0.5\` copy can be moved anywhere. The dispatcher does the
+portable `dist\mkod-1.0.6\` copy can be moved anywhere. The dispatcher does the
 same for every version it launches. A new terminal is needed before the updated
 `PATH` is visible:
 
@@ -169,11 +178,11 @@ mkod run examples\hello.mkod
 
 ## Editor support
 
-The MKOD language extension ships inside the installer payload and can be
-installed directly from `MKOD-1.0.5-Setup.exe`. The extension version always
-matches the MKOD version (currently 1.0.2).
+The MKOD editor support ships inside the installer payload and can be
+installed directly from `MKOD-1.0.6-Setup.exe`. The extension version always
+matches the MKOD version (currently 1.0.6).
 
-* **Visual Studio Code** (`mkod.mkod` 1.0.2) - TextMate syntax highlighting for
+* **Visual Studio Code** (`mkod.mkod` 1.0.6) - TextMate syntax highlighting for
   `.mkod`, auto-closing brackets and quotes, line comments, string
   interpolation, numbers, functions, types and keywords, a snippet library for
   the core constructs (including `std.compress`, `std.zip`, `std.regex`,
@@ -216,20 +225,111 @@ matches the MKOD version (currently 1.0.2).
 
 ### Reinstalling the VS Code extension
 
-The extension version equals the MKOD version (`mkod.mkod` 1.0.2, package
-`mkod-1.0.5.vsix`). To replace an existing copy with the same version:
+The extension version equals the MKOD version (`mkod.mkod` 1.0.6, package
+`mkod-1.0.6.vsix`). To replace an existing copy with the same version:
 
 ```bat
 code --uninstall-extension mkod.mkod
 :: close every VS Code window and start VS Code again
-code --install-extension "<path>\mkod-1.0.5.vsix" --force
+code --install-extension "<path>\mkod-1.0.6.vsix" --force
 ```
 
-`<path>` is for example `dist\mkod-1.0.5\extensions\vscode\mkod-1.0.5.vsix`
-or `%LOCALAPPDATA%\mkod\1.0.5\extensions\vscode\mkod-1.0.5.vsix`. The MKOD
+`<path>` is for example `dist\mkod-1.0.6\extensions\vscode\mkod-1.0.6.vsix`
+or `%LOCALAPPDATA%\mkod\1.0.6\extensions\vscode\mkod-1.0.6.vsix`. The MKOD
 setup executable performs the same update: it deletes the previous
 `mkod.mkod-*` extension folder and runs `code --install-extension <vsix>
 --force`.
+
+MKOD 1.0.6 does the same in one command, for every editor that is installed:
+
+```bat
+markk editors list                              :: what is installed, where, configured?
+markk editors install                           :: configure every detected editor
+markk editors install --editors vscode,cursor   :: only the named editors
+markk editors install --vsix D:\mkod-1.0.6.vsix :: a VS Code package from somewhere else
+markk editors remove                            :: remove the MKOD configuration
+```
+
+`--editors` takes `vscode`, `insiders`, `cursor`, `codium`, `windsurf`,
+`jetbrains`, `visualstudio`, `neovim`, `vim`, `sublime`, `notepadpp`, `kate`,
+`zed`, `helix`, `emacs`, `all` (the default) or `none`; `--components editors`
+and `--editors` of the installer select the same editors during an
+installation. A failed launcher (exit code other than 0) is reported and makes
+the command exit 1. Visual Studio is VSIX-only: `markk editors install
+--editors visualstudio` writes no configuration file, it only deletes the
+obsolete `mkod-lsp.json` descriptor an earlier 1.0.6 build left in
+`%APPDATA%\Microsoft\VisualStudio\mkod-lsp\` (restoring a foreign file saved as
+`mkod-lsp.json.mkod-backup`) and points at the package below.
+
+### Visual Studio extension (VSIX)
+
+`extensions\visualstudio\mkod-visualstudio-1.0.6.vsix` is the MKOD extension
+for Visual Studio 2022 and Visual Studio 2026 (`mkod.visualstudio` 1.0.6),
+built by `extensions\build_extensions.ps1` with the Visual Studio MSBuild from
+`extensions\visualstudio\MKOD.VisualStudio`. It is the only Visual Studio
+delivery: MKOD 1.0.6 writes no drop-in descriptor for Visual Studio, and the
+installer and `markk editors` print the `VSIXInstaller.exe` command instead of
+copying a file.
+
+Install it with `VSIXInstaller.exe` (or double-click the file, or **Extensions >
+Manage Extensions > Install from file**):
+
+```bat
+"C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\VSIXInstaller.exe" ^
+    /quiet "dist\mkod-1.0.6\extensions\visualstudio\mkod-visualstudio-1.0.6.vsix"
+```
+
+* `.mkod` content type and lexical syntax highlighting (comments, strings,
+  characters, numbers, keywords, primitive type names, function calls) with the
+  standard Visual Studio classification types, so the colours follow the theme
+  and **Tools > Options > Environment > Fonts and Colors**
+* the MKOD language server - `markk lsp` through the MKOD dispatcher
+  `<root>\bin\markk.exe`, so `.mkod-version`, `MKOD_VERSION`, `config.json` and
+  the latest version apply exactly as on the command line; diagnostics in the
+  Error List, hover, completion, signature help, go to definition, references,
+  rename, document symbols and formatting
+* **MKOD: Build**, **MKOD: Build and Run** and **MKOD: Run** in the Tools menu,
+  in the code editor context menu and on **F5** / **Ctrl+F5** while a `.mkod`
+  file has focus; the compiler output goes to the **MKOD** output pane and the
+  diagnostics (MK3xxx / MK4xxx / MK6xxx) to the Error List, where a double-click
+  opens the file at the line and column
+* the **MKOD Project** project template (**File > New > Project**):
+  `main.mkod`, `mkod.json` and a Makefile-based `.vcxproj` that builds with
+  `markk build` (needs the *Desktop development with C++* workload)
+
+The toolchain is found through `MKOD_HOME` or the default install folder
+`%LOCALAPPDATA%\mkod`, then `markk.exe` on `PATH`; without one the commands say
+so and the language client shows a notification. Building the VSIX needs the
+*Visual Studio extension development* workload; the intermediates go to
+`extensions\build\visualstudio\` (ignored by git). Details:
+[`extensions/visualstudio/README.md`](extensions/visualstudio/README.md).
+
+### Other editors (drop-in `markk lsp` configuration)
+
+The VS Code family installs the VSIX package; the other editors receive
+drop-in files from `extensions\<editor>\` that start `markk lsp`. Visual Studio
+is the exception: it is VSIX-only, so no drop-in file is written for it (the
+obsolete `mkod-lsp.json` of an earlier build is deleted instead). An existing
+foreign file with the same name is saved as `<file>.mkod-backup` first, a
+shared file (`Zed\settings.json`, `Helix\languages.toml`, `Emacs\init.el`) is
+merged (a `lsp.mkod` key or a `>>> MKOD` ... `<<< MKOD` block) and only that
+part is removed again - the rest of the file is never touched.
+
+| Editor | `--editors` id | Written to |
+| --- | --- | --- |
+| Windsurf | `windsurf` | `windsurf.cmd --install-extension mkod-<version>.vsix --force` (VS Code family) |
+| JetBrains IDEs | `jetbrains` | `%APPDATA%\JetBrains\<Product>\lsp4ij\mkod.json` |
+| Visual Studio | `visualstudio` | nothing (VSIX-only): `mkod-visualstudio-<version>.vsix` with `VSIXInstaller.exe`; an obsolete `mkod-lsp.json` is deleted |
+| Neovim | `neovim` | `%LOCALAPPDATA%\nvim\lsp\mkod.lua`, `...\ftdetect\mkod.lua` |
+| Vim | `vim` | `%USERPROFILE%\vimfiles\plugin\mkod_lsp.vim`, `...\ftdetect\mkod.vim` |
+| Sublime Text | `sublime` | `%APPDATA%\Sublime Text\Packages\User\mkod.sublime-syntax`, `LSP-mkod.sublime-settings` |
+| Notepad++ | `notepadpp` | `%APPDATA%\Notepad++\userDefineLangs\mkod.xml`, `...\plugins\Config\mkod-lsp.xml` |
+| Kate | `kate` | `%LOCALAPPDATA%\kate\lspclient\mkod.json`, `...\syntax\mkod.xml` |
+| Zed | `zed` | `%APPDATA%\Zed\settings.json` (`lsp.mkod` entry) |
+| Helix | `helix` | `%APPDATA%\helix\languages.toml` (`>>> MKOD` block) |
+| Emacs | `emacs` | `%APPDATA%\.emacs.d\mkod-lsp.el`, `...\init.el` (`>>> MKOD` block) |
+
+A compiler installed without the `extensions\<editor>` files reports `MK6012`.
 
 ### Source and console encoding
 
@@ -256,6 +356,18 @@ cmake --build build
 The compiler executable is written to `build\bin\markk.exe`. The build uses the
 static CRT (`/MT`) for `markk.exe`, `mkod_rtlib.lib` and `mkod_rt.dll`, so the
 release binaries do not require the Visual C++ Redistributable at run time.
+
+The editor packages are built separately and staged into the payload folder:
+
+```bat
+powershell -ExecutionPolicy Bypass -File extensions\build_extensions.ps1
+```
+
+That writes the VS Code VSIX, the Visual Studio VSIX (built with the Visual
+Studio MSBuild, so Visual Studio 2022/2026 with MSBuild must be installed) and
+the drop-in files of the other editors to
+`dist\mkod-<version>\extensions\vscode\`, `...\visualstudio\` and
+`...\<editor>\`.
 
 ## Test
 
@@ -305,6 +417,16 @@ markk <command> [options] <file.mkod>
   test [dir|file]   Build and run every .mkod file in a directory, or one file
   clean             Remove the build cache
   doctor            Show available backends, toolchain and runtime paths
+  editors <action>  Install, remove or list the MKOD language support:
+                    list (default), install, remove. The VS Code family
+                    (vscode, insiders, cursor, codium, windsurf) gets the
+                    VSIX package; jetbrains, neovim, vim, sublime,
+                    notepadpp, kate, zed, helix and emacs get drop-in
+                    configuration files that start 'markk lsp'; Visual
+                    Studio (visualstudio) is VSIX-only: install the
+                    MKOD.VisualStudio package with VSIXInstaller.exe
+                    (--editors <list> narrows the editors, --vsix <path>
+                    points at a package that is not next to markk.exe)
 
 Options:
   -o, --output <exe>    Output executable (build/run/net)
@@ -312,7 +434,7 @@ Options:
   --std <dir>           Location of the MKOD standard library
   -I, --lib <dir>       Additional module search directory
   --backend <mode>      Backend: auto (default), native, msvc
-  --strict              Ownership and borrow checks (MK3060-MK3062, opt-in)
+  --strict              Ownership and borrow checks (MK3060-MK3065, opt-in)
   --link <mode>         MSVC runtime linking: static (default) or dll
   --diagnostics-format <text|colon>
                         Diagnostic layout: text (default) or one
@@ -325,6 +447,10 @@ Options:
   --file-version <a.b.c.d>  PE version resource fields
   --report <file>       Write a Markdown report of the test run
   --suite <name>, --timeout <ms>  Test selection and per-test timeout
+  --editors <list>      editors: vscode, insiders, cursor, codium, windsurf,
+                        jetbrains, visualstudio, neovim, vim, sublime,
+                        notepadpp, kate, zed, helix, emacs, all or none
+  --vsix <file>         editors install: the VS Code family package to install
   --emit-cpp            Keep the generated C++ (build)
   --check               fmt: report whether the file is already formatted
   -f, --force           Rebuild even when nothing changed
@@ -592,13 +718,18 @@ compiler/
 runtime/include/mkod/   runtime headers used by generated C++
 runtime/src/            runtime library / mkod_rt.dll implementation
 runtime/lib/            mkod_rtlib.lib (static) and mkod_rt.lib (DLL import)
-std/                    MKOD standard library sources (44 modules)
-examples/               example MKOD programs (20)
-installer/              console installer sources (MKOD-1.0.5-Setup.exe)
-extensions/             VS Code language extension (mkod.mkod 1.0.2)
+std/                    MKOD standard library sources (46 modules)
+examples/               example MKOD programs (25)
+installer/              console installer sources (MKOD-1.0.6-Setup.exe)
+extensions/             editor support: vscode (VS Code family VSIX, mkod.mkod
+                        1.0.6), visualstudio (MKOD.VisualStudio sources, VSIX
+                        mkod-visualstudio-1.0.6.vsix, project template - no
+                        drop-in file) and drop-in `markk lsp` configuration for
+                        windsurf, jetbrains, neovim, vim, sublime, notepadpp,
+                        kate, zed, helix, emacs
 tests/                  unit tests, CLI/e2e/native tests, perf benchmarks, std tests
-CHANGELOG.md            release notes (1.0.2)
-PROMPT_FOR_AI_MODELS.MD complete AI reference for MKOD 1.0.2
+CHANGELOG.md            release notes (1.0.6)
+PROMPT_FOR_AI_MODELS.MD complete AI reference for MKOD 1.0.6
 ```
 
 ## Native backend features (1.0.2)
@@ -641,7 +772,7 @@ output parity for every test program), `scripts/check_dependencies.ps1` (rejects
 What 1.0.5 adds on top of the 1.0.x language: generic functions, interfaces with
 `impl` blocks and dynamic dispatch, `match` as an expression, enums with payloads
 and payload patterns, `defer`, `Option<T>` / `Result<T, E>` with `?`, lambdas and
-capturing closures, the opt-in `--strict` ownership checks (MK3060-MK3062, also
+capturing closures, the opt-in `--strict` ownership checks (MK3060-MK3065, also
 `"strict": true` in `mkod.json` and the `mkod.strict` editor setting), separate
 compilation with a per-module object cache on the MSVC backend, and
 `async fn` / `await` with *eager* tasks.

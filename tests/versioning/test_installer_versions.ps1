@@ -74,13 +74,18 @@ $savedHome = [Environment]::GetEnvironmentVariable('MKOD_HOME', 'Process')
 $savedVersion = [Environment]::GetEnvironmentVariable('MKOD_VERSION', 'Process')
 
 try {
+    # The version under test follows the installer itself (MKOD 1.0.6).
+    $versionText = (& $Setup --version 2>&1 | Out-String)
+    $versionMatch = [regex]::Match($versionText, 'MKOD ([0-9]+\.[0-9]+\.[0-9]+) Setup')
+    if (-not $versionMatch.Success) { throw "cannot read the installer version: $versionText" }
+    $version = $versionMatch.Groups[1].Value
     # --- 0. the installer names its own version ------------------------------
     $out = & $Setup --version 2>&1 | Out-String
     Assert-Equal '--version exit code' $LASTEXITCODE 0
-    Assert-Contains 'installer --version prints the setup name and the version' $out 'MKOD 1.0.5 Setup 1.0.5'
+    Assert-Contains 'installer --version prints the setup name and the version' $out ("MKOD $version Setup $version")
     $out = & $Setup --help 2>&1 | Out-String
-    Assert-Contains 'installer help shows the version in the banner' $out 'MKOD 1.0.5 Setup'
-    Assert-Contains 'installer help shows the version in the usage line' $out 'MKOD-1.0.5-Setup.exe'
+    Assert-Contains 'installer help shows the version in the banner' $out "MKOD $version Setup"
+    Assert-Contains 'installer help shows the version in the usage line' $out "MKOD-$version-Setup.exe"
 
     # --- 1. first install of 1.0.5 ------------------------------------------
     # Put an old-style direct version folder on PATH to exercise migration.
@@ -90,20 +95,20 @@ try {
     $out = & $Setup --yes --no-extensions --root $root 2>&1 | Out-String
     Assert-Equal 'first install exit code' $LASTEXITCODE 0
     Assert-Contains 'installer reported the dispatcher' $out 'dispatcher installed'
-    Assert-Equal 'version folder 1.0.5 exists' (Test-Path -LiteralPath (Join-Path $root '1.0.5\markk.exe')) 'True'
+    Assert-Equal 'version folder 1.0.5 exists' (Test-Path -LiteralPath (Join-Path $root "$version\markk.exe")) 'True'
     Assert-Equal 'dispatcher exists' (Test-Path -LiteralPath (Join-Path $root 'bin\mkod.exe')) 'True'
     Assert-Equal 'dispatcher copy markk.exe exists' (Test-Path -LiteralPath (Join-Path $root 'bin\markk.exe')) 'True'
-    Assert-Equal 'no bin folder inside the version folder' (Test-Path -LiteralPath (Join-Path $root '1.0.5\bin')) 'False'
+    Assert-Equal 'no bin folder inside the version folder' (Test-Path -LiteralPath (Join-Path $root "$version\bin")) 'False'
     $entries = Get-PathEntries (Read-UserPath)
     Assert-Equal 'PATH contains <root>\bin exactly once' @($entries | Where-Object { $_.TrimEnd('\') -ieq (Join-Path $root 'bin') }).Count 1
     Assert-Equal 'old direct version folder was migrated away' @($entries | Where-Object { $_.TrimEnd('\') -ieq $legacy }).Count 0
-    Assert-Contains 'installer banner shows the installed version' $out 'MKOD 1.0.5 Setup'
-    Assert-Contains 'installer confirmed the installed version' $out 'MKOD 1.0.5 installed successfully'
+    Assert-Contains 'installer banner shows the installed version' $out "MKOD $version Setup"
+    Assert-Contains 'installer confirmed the installed version' $out "MKOD $version installed successfully"
     $configText = ''
     if (Test-Path -LiteralPath (Join-Path $root 'config.json')) {
         $configText = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw
     }
-    Assert-Contains 'config.json default version is the installed version' $configText '"defaultVersion": "1.0.5"'
+    Assert-Contains 'config.json default version is the installed version' $configText "`"defaultVersion`": `"$version`""
 
     # --- 2. second version 1.0 (fake compiler = probe) ----------------------
     # A real installer for an older version is not available here, so the fake
@@ -115,7 +120,7 @@ try {
     Set-Content -LiteralPath (Join-Path $v10 'VERSION.txt') -Value 'MKOD 1.0 - fake build' -Encoding ASCII
 
     $out = & $Setup --list --root $root 2>&1 | Out-String
-    Assert-Contains '--list shows 1.0.5' $out '1.0.5'
+    Assert-Contains "--list shows $version" $out $version
     Assert-Contains '--list shows 1.0' $out '1.0'
 
     # The dispatcher reaches both versions.
@@ -124,14 +129,14 @@ try {
     $mkod = Join-Path $root 'bin\mkod.exe'
     $out = & $mkod --use 1.0 --version 2>&1 | Out-String
     Assert-Contains '--use 1.0 reaches the fake 1.0 compiler' $out 'Compiler: 1.0'
-    $out = & $mkod --use 1.0.5 --version 2>&1 | Out-String
-    Assert-Contains '--use 1.0.5 reaches the installed compiler' $out 'Compiler: 1.0.5'
+    $out = & $mkod --use $version --version 2>&1 | Out-String
+    Assert-Contains '--use 1.0.5 reaches the installed compiler' $out "Compiler: $version"
 
 
     # --- 3. remove one version ------------------------------------------------
-    $out = & $Setup --root $root --uninstall 1.0.5 --yes --no-extensions 2>&1 | Out-String
+    $out = & $Setup --root $root --uninstall $version --yes --no-extensions 2>&1 | Out-String
     Assert-Equal 'uninstall of one version exits 0' $LASTEXITCODE 0
-    Assert-Equal '1.0.5 folder removed' (Test-Path -LiteralPath (Join-Path $root '1.0.5')) 'False'
+    Assert-Equal '1.0.5 folder removed' (Test-Path -LiteralPath (Join-Path $root $version)) 'False'
     Assert-Equal '1.0 folder kept' (Test-Path -LiteralPath (Join-Path $root '1.0\markk.exe')) 'True'
     Assert-Equal 'dispatcher still installed' (Test-Path -LiteralPath (Join-Path $root 'bin\mkod.exe')) 'True'
     Assert-Equal 'PATH still has <root>\bin' @((Get-PathEntries (Read-UserPath)) | Where-Object { $_.TrimEnd('\') -ieq (Join-Path $root 'bin') }).Count 1

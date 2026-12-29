@@ -106,6 +106,9 @@ private:
     // MKOD 1.0.5 stage 6: the `--strict` ownership / borrow pass
     // (sema_ownership.cpp) runs over a body that has already been checked.
     void checkStrictBody(const FuncInfo& f);
+    // MKOD 1.0.6 stage 2: the whole-program half of the pass - a global of an
+    // owning type is never released.
+    void checkStrictGlobals();
     void checkEntryPoint();
     void reportUnusedImports();
 
@@ -183,6 +186,10 @@ private:
     TypePtr checkExpr(const ExprPtr& e);
     TypePtr checkCall(const std::shared_ptr<CallExpr>& c);
     TypePtr checkBuiltinCall(const std::shared_ptr<CallExpr>& c, const std::string& name);
+    // MKOD 1.0.6: `include_text("path")` - the file is read at compile time.
+    TypePtr checkIncludeText(const std::shared_ptr<CallExpr>& c);
+    // MKOD 1.0.6: `move(x)` - the object leaves the binding.
+    TypePtr checkMove(const std::shared_ptr<CallExpr>& c);
     TypePtr checkBinary(const std::shared_ptr<BinaryExpr>& b);
     TypePtr checkUnary(const std::shared_ptr<UnaryExpr>& u);
     TypePtr checkIndex(const std::shared_ptr<IndexExpr>& ix);

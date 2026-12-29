@@ -695,6 +695,9 @@ SemaResult Analyzer::run() {
     resolveDeclarations();
     checkGlobals();
     checkFunctions();
+    // MKOD 1.0.6 stage 2: `--strict` also reports the objects that stay alive
+    // (a global of an owning type), now that every global type is resolved.
+    if (opts_.strict) checkStrictGlobals();
     checkEntryPoint();
     reportUnusedImports();
     result_.modules = moduleOrder_;
@@ -802,7 +805,10 @@ void Analyzer::checkFunctionBody(FuncInfo& f) {
     pushScope();
     for (const ParamInfo& p : f.params) {
         if (p.isSelf) continue;  // `self` is resolved through the owning type
-        bindSymbol(p.name, p.type, false, false, f.loc, false);  // parameters are not MK7002 candidates
+        // MKOD 1.0.6: a `ref T` parameter is a mutable alias of the caller's
+        // variable, so assigning to it writes through the reference.
+        const bool byRef = p.type && p.type->kind == TypeKind::Reference;
+        bindSymbol(p.name, p.type, byRef, false, f.loc, false);  // parameters are not MK7002 candidates
     }
     checkBlock(f.decl->body);
     popScope();

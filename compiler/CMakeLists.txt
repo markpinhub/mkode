@@ -44,9 +44,17 @@ add_executable(markk
     driver/format.cpp
     driver/lsp.cpp
     driver/project.cpp
+    driver/editors.cpp
 )
 
 target_link_libraries(markk PRIVATE mkod_compiler)
+
+# MKOD 1.0.6: the compiler ships and uses both runtime binaries - the native
+# backend links mkod_rtlib.lib and copies mkod_rt.dll next to every program it
+# builds - so building `markk` rebuilds the static library and the DLL together.
+# A stale mkod_rt.dll next to the compiler used to make a fresh build run an old
+# runtime (the runtime helpers the native backend imports come from the DLL).
+add_dependencies(markk mkod_rtlib mkod_rt)
 
 target_compile_definitions(markk PRIVATE
     MKOD_VERSION="${PROJECT_VERSION}"

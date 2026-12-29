@@ -136,6 +136,95 @@ std::string formatWin32Error(unsigned long code) {
     return result.str();
 }
 
+// MKOD 1.0.6: runs a ready-made wide command line with a timeout and captures
+// its combined output. Shared by `runProgramWithTimeout` (an executable plus
+// arguments, quoted by `buildWideCommandLine`) and `runCommandLine` (a line the
+// caller has already quoted for cmd.exe, which `markk editors` needs: cmd.exe
+// does not understand the backslash escapes of the C runtime).
+ProcessResult runWideCommandLine(std::wstring command, int timeoutMs, size_t maxOutputBytes) {
+    ProcessResult result;
+    std::vector<wchar_t> wide(command.begin(), command.end());
+    wide.push_back(L'\0');
+
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = TRUE;
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &attributes, 0)) {
+        result.exitCode = -1;
+        result.launchFailed = true;
+        result.win32Error = GetLastError();
+        result.launchError = formatWin32Error(result.win32Error);
+        result.output = "cannot create output pipe: " + result.launchError + "\n";
+        return result;
+    }
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = writePipe;
+    startup.hStdError = writePipe;
+    startup.hStdInput = nullptr;
+    PROCESS_INFORMATION process{};
+    const BOOL started = CreateProcessW(nullptr, wide.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+    CloseHandle(writePipe);
+    if (!started) {
+        CloseHandle(readPipe);
+        result.exitCode = -1;
+        result.launchFailed = true;
+        result.win32Error = GetLastError();
+        result.launchError = formatWin32Error(result.win32Error);
+        result.output = "cannot start program: " + result.launchError + "\n";
+        return result;
+    }
+
+    const ULONGLONG begin = GetTickCount64();
+    char buffer[4096];
+    bool timedOut = false;
+    for (;;) {
+        DWORD available = 0;
+        if (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &available, nullptr) && available > 0) {
+            DWORD got = 0;
+            const DWORD want = available < sizeof(buffer) ? available : sizeof(buffer);
+            if (ReadFile(readPipe, buffer, want, &got, nullptr) && got != 0) {
+                if (result.output.size() < maxOutputBytes) result.output.append(buffer, got);
+                continue;
+            }
+        }
+        if (WaitForSingleObject(process.hProcess, 20) == WAIT_OBJECT_0) {
+            for (;;) {
+                DWORD left = 0;
+                if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &left, nullptr) || left == 0) {
+                    break;
+                }
+                DWORD got = 0;
+                const DWORD want = left < sizeof(buffer) ? left : sizeof(buffer);
+                if (!ReadFile(readPipe, buffer, want, &got, nullptr) || got == 0) break;
+                if (result.output.size() < maxOutputBytes) result.output.append(buffer, got);
+            }
+            break;
+        }
+        if (timeoutMs > 0 && GetTickCount64() - begin > static_cast<ULONGLONG>(timeoutMs)) {
+            TerminateProcess(process.hProcess, 124);
+            WaitForSingleObject(process.hProcess, 2000);
+            timedOut = true;
+            break;
+        }
+    }
+
+    DWORD code = 0;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    CloseHandle(readPipe);
+    result.exitCode = timedOut ? 124 : static_cast<int>(code);
+    if (timedOut) result.output += "\n[markk test] timed out\n";
+    return result;
+}
+
 }  // namespace
 
 ToolchainPaths locateToolchain() {
@@ -321,86 +410,24 @@ ProcessResult runProgramWithTimeout(const std::string& exePath,
         result.output = "cannot start program: " + result.launchError + "\n";
         return result;
     }
-    std::vector<wchar_t> wide(command.begin(), command.end());
-    wide.push_back(L'\0');
+    return runWideCommandLine(command, timeoutMs, maxOutputBytes);
+}
 
-    SECURITY_ATTRIBUTES attributes{};
-    attributes.nLength = sizeof(attributes);
-    attributes.bInheritHandle = TRUE;
-    HANDLE readPipe = nullptr;
-    HANDLE writePipe = nullptr;
-    if (!CreatePipe(&readPipe, &writePipe, &attributes, 0)) {
+// MKOD 1.0.6: runs a command line that is already quoted for cmd.exe
+// (`markk editors` drives the `.cmd` launchers of the VS Code family).
+ProcessResult runCommandLine(const std::string& commandLine, int timeoutMs,
+                             size_t maxOutputBytes) {
+    ProcessResult result;
+    std::wstring wide = widenAnsi(commandLine);
+    if (wide.empty()) {
         result.exitCode = -1;
         result.launchFailed = true;
-        result.win32Error = GetLastError();
-        result.launchError = formatWin32Error(result.win32Error);
-        result.output = "cannot create output pipe: " + result.launchError + "\n";
-        return result;
-    }
-    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = writePipe;
-    startup.hStdError = writePipe;
-    startup.hStdInput = nullptr;
-    PROCESS_INFORMATION process{};
-    const BOOL started = CreateProcessW(nullptr, wide.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
-    CloseHandle(writePipe);
-    if (!started) {
-        CloseHandle(readPipe);
-        result.exitCode = -1;
-        result.launchFailed = true;
-        result.win32Error = GetLastError();
+        result.win32Error = ERROR_INVALID_PARAMETER;
         result.launchError = formatWin32Error(result.win32Error);
         result.output = "cannot start program: " + result.launchError + "\n";
         return result;
     }
-
-    const ULONGLONG begin = GetTickCount64();
-    char buffer[4096];
-    bool timedOut = false;
-    for (;;) {
-        DWORD available = 0;
-        if (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &available, nullptr) && available > 0) {
-            DWORD got = 0;
-            const DWORD want = available < sizeof(buffer) ? available : sizeof(buffer);
-            if (ReadFile(readPipe, buffer, want, &got, nullptr) && got != 0) {
-                if (result.output.size() < maxOutputBytes) result.output.append(buffer, got);
-                continue;
-            }
-        }
-        if (WaitForSingleObject(process.hProcess, 20) == WAIT_OBJECT_0) {
-            for (;;) {
-                DWORD left = 0;
-                if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &left, nullptr) || left == 0) {
-                    break;
-                }
-                DWORD got = 0;
-                const DWORD want = left < sizeof(buffer) ? left : sizeof(buffer);
-                if (!ReadFile(readPipe, buffer, want, &got, nullptr) || got == 0) break;
-                if (result.output.size() < maxOutputBytes) result.output.append(buffer, got);
-            }
-            break;
-        }
-        if (timeoutMs > 0 && GetTickCount64() - begin > static_cast<ULONGLONG>(timeoutMs)) {
-            TerminateProcess(process.hProcess, 124);
-            WaitForSingleObject(process.hProcess, 2000);
-            timedOut = true;
-            break;
-        }
-    }
-
-    DWORD code = 0;
-    GetExitCodeProcess(process.hProcess, &code);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    CloseHandle(readPipe);
-    result.exitCode = timedOut ? 124 : static_cast<int>(code);
-    if (timedOut) result.output += "\n[markk test] timed out\n";
-    return result;
+    return runWideCommandLine(wide, timeoutMs, maxOutputBytes);
 }
 
 } // namespace mkod

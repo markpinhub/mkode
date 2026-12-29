@@ -236,7 +236,8 @@ pub struct WebSocketServer:
     // comma separated list of subprotocols the server supports ("" = none).
     // Returns a WebSocket with a null handle on timeout or when the handshake
     // was rejected (the client then received an HTTP error response and
-    // last_error() explains why).
+    // last_error() explains why). `timeout_ms == 0` only polls (the same rule
+    // as std.net's accept), a negative budget waits the 15 second default.
     pub fn accept(self, protocols: str, timeout_ms: i32) -> WebSocket:
         return WebSocket{handle = mk_ws_accept(self.handle, protocols, timeout_ms)}
 

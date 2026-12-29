@@ -7,6 +7,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# The default version resource carries the compiler's own version, so a version
+# bump needs no edit here.
+$markkVersion = ''
+if (((& $Markk --version 2>&1 | Out-String) -match 'MarkK ([0-9]+\.[0-9]+\.[0-9]+)')) {
+    $markkVersion = $Matches[1]
+}
+if (-not $markkVersion) { throw "cannot read the version of $Markk" }
+
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $cache = Join-Path $WorkDir 'cache'
 
@@ -91,7 +99,7 @@ Assert ($text.Contains('8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a')) "manifest missin
 $vi = (Get-Item $exe).VersionInfo
 Assert ($vi.ProductName -eq 'MKOD') "default ProductName should be MKOD, got '$($vi.ProductName)'"
 Assert ($vi.CompanyName -eq 'MKOD') "default CompanyName should be MKOD, got '$($vi.CompanyName)'"
-Assert ($vi.FileVersion.StartsWith('1.0.5')) "default FileVersion should start with 1.0.5, got '$($vi.FileVersion)'"
+Assert ($vi.FileVersion.StartsWith($markkVersion)) "default FileVersion should start with $markkVersion, got '$($vi.FileVersion)'"
 
 # --- 2. Options: subsystem, version metadata -------------------------------
 $optExe = Join-Path $WorkDir 'options.exe'

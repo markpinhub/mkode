@@ -1413,7 +1413,10 @@ void mk_ws_listener_close(void* listenerPtr) {
 void* mk_ws_accept(void* listenerPtr, const char* protocols, int32_t timeout_ms) {
     auto* listener = static_cast<WsListener*>(listenerPtr);
     if (listener == nullptr || listener->sock == INVALID_SOCKET) return nullptr;
-    if (!waitSocket(listener->sock, false, timeout_ms <= 0 ? 15000 : timeout_ms)) {
+    // MKOD 1.0.6: `timeout_ms == 0` only polls (the same rule as std.net's
+    // accept), a negative budget waits the 15 second default, and a positive one
+    // is the budget in milliseconds.
+    if (!waitSocket(listener->sock, false, timeout_ms < 0 ? 15000 : timeout_ms)) {
         mk_rt_set_last_error("WebSocket accept timed out");
         return nullptr;
     }

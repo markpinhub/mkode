@@ -2,6 +2,7 @@
 #include "codegen.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <iomanip>
 #include <set>
 #include <sstream>
@@ -145,6 +146,16 @@ bool isSignedInt(const TypePtr& t) {
 
 namespace {
 
+// MKOD 1.0.6: one operand of an expression whose evaluation order is observable.
+// `text` is the C++ text of the operand as it stands; `effect` says that the
+// operand can call a function, panic or mutate something, and `literal` that it
+// is a constant whose value cannot change.
+struct OrderedOperand {
+    std::string text;
+    bool effect = false;
+    bool literal = false;
+};
+
 class Emitter {
 public:
     Emitter(const Program& program, const SemaResult& sema, const CodegenOptions& options)
@@ -188,6 +199,17 @@ private:
 
     // ---- expressions -------------------------------------------------------
     std::string expr(const ExprPtr& e) const;
+    // MKOD 1.0.6: C++ leaves the order of evaluation of function arguments and of
+    // the operands of a binary operator unspecified (MSVC evaluates them right to
+    // left), while MKOD evaluates left to right like the native backend. When two
+    // or more operands that are not constants are in play and one of them can
+    // have an effect (a call, a panic, a mutation), `ordered` wraps the
+    // expression in an immediately invoked lambda that binds every operand to a
+    // named reference in source order.
+    bool exprHasEffects(const ExprPtr& e) const;
+    static bool exprIsLiteral(const ExprPtr& e);
+    std::string ordered(const std::vector<OrderedOperand>& operands,
+                        const std::function<std::string(const std::vector<std::string>&)>& build) const;
     // MKOD 1.0.2 panic locations: `, "file.mkod", line, col, "fn"` appended to
     // the runtime check helpers (see runtime.hpp panic_site).
     std::string siteArgs(const SourceLoc& loc) const;
@@ -345,6 +367,13 @@ std::string Emitter::cppType(const TypePtr& t) const {
             return "mkod::Option<" + cppType(t->elem) + ">";
         case TypeKind::Result:
             return "mkod::Result<" + cppType(t->elem) + ", " + cppType(t->elem2) + ">";
+        // MKOD 1.0.6 stage 3: Box<T>, Rc<T> and Weak<T>.
+        case TypeKind::Box:
+            return "mkod::Box<" + cppType(t->elem) + ">";
+        case TypeKind::Rc:
+            return "mkod::Rc<" + cppType(t->elem) + ">";
+        case TypeKind::Weak:
+            return "mkod::Weak<" + cppType(t->elem) + ">";
         case TypeKind::Null: return "std::nullptr_t";
         case TypeKind::Range: return "mkod::Range<" + cppType(t->elem) + ">";
         case TypeKind::Function: {
@@ -514,6 +543,117 @@ std::string Emitter::wrapConv(const ExprPtr& e, std::string text) const {
         }
         default: return text;
     }
+}
+
+// MKOD 1.0.6: a constant operand - its value cannot change while the other
+// operands are evaluated, so it needs no slot in the ordered form.
+bool Emitter::exprIsLiteral(const ExprPtr& e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case ExprKind::Int:
+        case ExprKind::Float:
+        case ExprKind::Bool:
+        case ExprKind::Char:
+        case ExprKind::Null:
+        case ExprKind::String: return true;
+        default: return false;
+    }
+}
+
+// MKOD 1.0.6: can the expression call a function, panic or mutate something?
+// The native backend evaluates the parts of an expression left to right, so an
+// effect next to a read of a variable can change what the read sees; the MSVC
+// backend has to name the operands in that order (see `ordered`).
+bool Emitter::exprHasEffects(const ExprPtr& e) const {
+    if (!e) return false;
+    switch (e->kind) {
+        // Every call: a user function, a method, an extern, a builtin (`unwrap`
+        // panics, `push` mutates), a closure, a constructor.
+        case ExprKind::Call: return true;
+        // `?` returns from the function; a match expression runs its arms.
+        case ExprKind::Try:
+        case ExprKind::MatchExpr: return true;
+        case ExprKind::Await:
+            return exprHasEffects(std::static_pointer_cast<AwaitExpr>(e)->expr);
+        case ExprKind::Unary: {
+            auto u = std::static_pointer_cast<UnaryExpr>(e);
+            if (u->op == Tok::KwDelete) return true;
+            return exprHasEffects(u->operand);
+        }
+        case ExprKind::Binary: {
+            auto b = std::static_pointer_cast<BinaryExpr>(e);
+            // An integer division or modulo checks for zero and overflows.
+            if ((b->op == Tok::Slash || b->op == Tok::Percent) &&
+                isIntegerType(sema_.typeOf(b->lhs.get())))
+                return true;
+            return exprHasEffects(b->lhs) || exprHasEffects(b->rhs);
+        }
+        case ExprKind::InterpString: {
+            auto is = std::static_pointer_cast<InterpStringExpr>(e);
+            for (const ExprPtr& part : is->exprs) {
+                if (exprHasEffects(part)) return true;
+            }
+            return false;
+        }
+        case ExprKind::Cast: {
+            auto c = std::static_pointer_cast<CastExpr>(e);
+            TypePtr to = sema_.typeOf(e.get());
+            // `n as Color` checks that n is one of the variant values.
+            if (to && to->kind == TypeKind::Enum && to->decl != nullptr &&
+                isIntegerType(sema_.typeOf(c->expr.get())))
+                return true;
+            return exprHasEffects(c->expr);
+        }
+        case ExprKind::Index: {
+            auto ix = std::static_pointer_cast<IndexExpr>(e);
+            TypePtr baseType = sema_.typeOf(ix->base.get());
+            // An array or string index is bounds-checked (checkIndex panics).
+            if (isArrayType(baseType) || isStringType(baseType)) return true;
+            return exprHasEffects(ix->base) || exprHasEffects(ix->index);
+        }
+        case ExprKind::Member:
+            return exprHasEffects(std::static_pointer_cast<MemberExpr>(e)->base);
+        case ExprKind::StructInit: {
+            auto si = std::static_pointer_cast<StructInitExpr>(e);
+            for (const FieldInit& f : si->fields) {
+                if (exprHasEffects(f.value)) return true;
+            }
+            return false;
+        }
+        case ExprKind::Lambda: return false;
+        default: return false;
+    }
+}
+
+// MKOD 1.0.6: builds `build(names)` where `names[i]` is the C++ text to use for
+// operand i. If no operand has an effect, or fewer than two of them can change
+// while the others are evaluated, the expression is left as it is. Otherwise
+// every non-constant operand is bound to a named forwarding reference inside an
+// immediately invoked lambda, in source order, and the expression uses those
+// names - so the operands are evaluated left to right exactly like the native
+// backend, whatever order the C++ compiler would have picked.
+std::string Emitter::ordered(
+    const std::vector<OrderedOperand>& operands,
+    const std::function<std::string(const std::vector<std::string>&)>& build) const {
+    size_t effects = 0;
+    size_t live = 0;
+    std::vector<std::string> names;
+    names.reserve(operands.size());
+    for (const OrderedOperand& o : operands) {
+        if (o.effect) ++effects;
+        if (!o.literal) ++live;
+        names.push_back(o.text);
+    }
+    if (effects == 0 || live < 2) return build(names);
+    std::string out = "([&]() -> decltype(auto) { ";
+    for (size_t i = 0; i < operands.size(); ++i) {
+        if (operands[i].literal) continue;
+        const std::string name = "__o" + std::to_string(i);
+        out += "auto&& " + name + " = " + operands[i].text + "; ";
+        names[i] = name;
+    }
+    out += "return " + build(names) + "; }())";
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,10 +1323,14 @@ void Emitter::stmt(const StmtPtr& s) {
                     hi = wrapConv(rangeCall->args[1], expr(rangeCall->args[1]));
                 }
                 const std::string bound = tempName("hi");
+                // MKOD 1.0.6: the lower bound is evaluated before the upper one
+                // (C++ would leave the order of the two initialisers open).
+                const std::string start = tempName("lo");
                 line("{");
                 indent_++;
+                line(elemType + " " + start + " = " + lo + ";");
                 line(elemType + " " + bound + " = " + hi + ";");
-                line("for (" + elemType + " " + var + " = " + lo + "; " + var + " <= " + bound +
+                line("for (" + elemType + " " + var + " = " + start + "; " + var + " <= " + bound +
                      "; ++" + var + ") {");
                 indent_++;
                 block(f->body);
@@ -1322,6 +1466,16 @@ void Emitter::match(const std::shared_ptr<MatchStmt>& m) {
 // ---------------------------------------------------------------------------
 std::string Emitter::expr(const ExprPtr& e) const {
     if (!e) return "/* error */";
+    // MKOD 1.0.6: `include_text("path")` - the text the semantic pass read from
+    // the file, emitted as a string literal exactly like a literal in the source.
+    auto included = sema_.includedTexts.find(e.get());
+    if (included != sema_.includedTexts.end()) {
+        const std::string& value = included->second;
+        if (value.find('\0') != std::string::npos)
+            return "mkod::str(\"" + escapeString(value) + "\", " +
+                   std::to_string(value.size()) + "u)";
+        return "mkod::str(\"" + escapeString(value) + "\")";
+    }
     switch (e->kind) {
         case ExprKind::MatchExpr: {
             // MKOD 1.0.5 stage 3: an immediately invoked lambda holds the arms.
@@ -1402,18 +1556,29 @@ std::string Emitter::expr(const ExprPtr& e) const {
         }
         case ExprKind::InterpString: {
             auto is = std::static_pointer_cast<InterpStringExpr>(e);
-            std::string out;
+            // MKOD 1.0.6: the parts of an interpolation are evaluated left to
+            // right like the native backend - `operator+` does not order its
+            // operands in C++ (MSVC evaluates them right to left).
+            std::vector<OrderedOperand> parts;
             for (size_t i = 0; i < is->text.size(); ++i) {
                 if (!is->text[i].empty()) {
-                    if (!out.empty()) out += " + ";
-                    out += "mkod::str(\"" + escapeString(is->text[i]) + "\")";
+                    parts.push_back(OrderedOperand{
+                        "mkod::str(\"" + escapeString(is->text[i]) + "\")", false, true});
                 }
                 if (i < is->exprs.size() && is->exprs[i]) {
-                    if (!out.empty()) out += " + ";
-                    out += "mkod::toString(" + expr(is->exprs[i]) + ")";
+                    parts.push_back(OrderedOperand{
+                        "mkod::toString(" + expr(is->exprs[i]) + ")",
+                        exprHasEffects(is->exprs[i]), false});
                 }
             }
-            return out.empty() ? std::string("mkod::str()") : ("(" + out + ")");
+            return ordered(parts, [](const std::vector<std::string>& names) {
+                std::string out;
+                for (const std::string& name : names) {
+                    if (!out.empty()) out += " + ";
+                    out += name;
+                }
+                return out.empty() ? std::string("mkod::str()") : ("(" + out + ")");
+            });
         }
         case ExprKind::Unary: {
             auto u = std::static_pointer_cast<UnaryExpr>(e);
@@ -1456,17 +1621,30 @@ std::string Emitter::expr(const ExprPtr& e) const {
         }
         case ExprKind::Binary: {
             auto b = std::static_pointer_cast<BinaryExpr>(e);
-            std::string lhs = expr(b->lhs);
-            std::string rhs = expr(b->rhs);
             TypePtr leftType = sema_.typeOf(b->lhs.get());
             const bool integerOperands = isIntegerType(leftType);
-            if (integerOperands && b->op == Tok::Slash) {
-                return "mkod::checkedDiv(" + lhs + ", " + rhs + siteArgs(e->loc) + ")";
-            }
-            if (integerOperands && b->op == Tok::Percent) {
-                return "mkod::checkedMod(" + lhs + ", " + rhs + siteArgs(e->loc) + ")";
-            }
-            return "(" + lhs + " " + opText(b->op) + " " + rhs + ")";
+            const std::string lhs = expr(b->lhs);
+            const std::string rhs = expr(b->rhs);
+            // MKOD 1.0.6: the operands of an operator are evaluated left to
+            // right like the native backend. `&&` and `||` short-circuit, so
+            // their right operand must stay where it is.
+            const bool shortCircuit = b->op == Tok::KwAnd || b->op == Tok::KwOr ||
+                                      b->op == Tok::AmpAmp || b->op == Tok::PipePipe;
+            auto render = [&](const std::string& left, const std::string& right) {
+                if (integerOperands && b->op == Tok::Slash) {
+                    return "mkod::checkedDiv(" + left + ", " + right + siteArgs(e->loc) + ")";
+                }
+                if (integerOperands && b->op == Tok::Percent) {
+                    return "mkod::checkedMod(" + left + ", " + right + siteArgs(e->loc) + ")";
+                }
+                return "(" + left + " " + opText(b->op) + " " + right + ")";
+            };
+            if (shortCircuit) return render(lhs, rhs);
+            return ordered({{lhs, exprHasEffects(b->lhs), exprIsLiteral(b->lhs)},
+                            {rhs, exprHasEffects(b->rhs), exprIsLiteral(b->rhs)}},
+                           [&](const std::vector<std::string>& names) {
+                               return render(names[0], names[1]);
+                           });
         }
         case ExprKind::Call:
             return call(std::static_pointer_cast<CallExpr>(e));
@@ -1496,13 +1674,21 @@ std::string Emitter::expr(const ExprPtr& e) const {
         case ExprKind::Index: {
             auto ix = std::static_pointer_cast<IndexExpr>(e);
             TypePtr baseType = sema_.typeOf(ix->base.get());
-            std::string base = expr(ix->base);
-            std::string index = expr(ix->index);
-            if (isArrayType(baseType) || isStringType(baseType)) {
-                return "(" + base + ")[mkod::checkIndex(static_cast<long long>(" + index + "), (" +
-                       base + ").size(), \"array\"" + siteArgs(e->loc) + ")]";
-            }
-            return "(" + base + ")[" + index + "]";
+            const std::string base = expr(ix->base);
+            const std::string index = expr(ix->index);
+            const bool checked = isArrayType(baseType) || isStringType(baseType);
+            // MKOD 1.0.6: the base and the index are evaluated left to right.
+            return ordered({{base, exprHasEffects(ix->base), exprIsLiteral(ix->base)},
+                            {index, exprHasEffects(ix->index), exprIsLiteral(ix->index)}},
+                           [&](const std::vector<std::string>& names) {
+                               if (checked) {
+                                   return "(" + names[0] +
+                                          ")[mkod::checkIndex(static_cast<long long>(" + names[1] +
+                                          "), (" + names[0] + ").size(), \"array\"" +
+                                          siteArgs(e->loc) + ")]";
+                               }
+                               return "(" + names[0] + ")[" + names[1] + "]";
+                           });
         }
         case ExprKind::Member:
             return member(std::static_pointer_cast<MemberExpr>(e));
@@ -1611,6 +1797,11 @@ std::string Emitter::member(const std::shared_ptr<MemberExpr>& m) const {
 }
 
 std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
+    // MKOD 1.0.6: `move(x)` - the object leaves the binding and the result is
+    // the value itself (the source is reset to a default value).
+    if (sema_.moveCalls.count(c.get()) != 0 && !c->args.empty()) {
+        return "mkod::take(" + expr(c->args[0]) + ")";
+    }
     // MKOD 1.0.5 stage 3(b): `Shape.Circle(2.0)` - a payload variant.
     auto enumCtor = sema_.enumCtors.find(c.get());
     if (enumCtor != sema_.enumCtors.end()) {
@@ -1623,6 +1814,8 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
         const std::string& op = ctor->second;
         if (op == "optNone") return type + "::none()";
         const std::string arg = c->args.empty() ? std::string() : expr(c->args[0]);
+        // MKOD 1.0.6 stage 3: `Box(v)` / `Rc(v)`.
+        if (op == "boxNew" || op == "rcNew") return type + "(" + arg + ")";
         if (op == "optSome") return type + "::some(" + arg + ")";
         if (op == "resOk") return type + "::ok_of(" + arg + ")";
         return type + "::err_of(" + arg + ")";
@@ -1632,40 +1825,67 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
     if (builtin != sema_.builtinCalls.end()) {
         const std::string& op = builtin->second.op;
         // MKOD 1.0.5 stage 4: the Option / Result methods are members of the
-        // mkod::Option / mkod::Result templates.
-        if (op.rfind("opt", 0) == 0 || op.rfind("res", 0) == 0) {
+        // mkod::Option / mkod::Result templates; MKOD 1.0.6 stage 3 adds the
+        // Box / Rc / Weak methods of the mkod::Box / Rc / Weak templates.
+        if (op.rfind("opt", 0) == 0 || op.rfind("res", 0) == 0 || op.rfind("box", 0) == 0 ||
+            op.rfind("rc", 0) == 0 || op.rfind("weak", 0) == 0) {
             static const std::unordered_map<std::string, std::string> memberName = {
                 {"optIsSome", "is_some"},   {"optIsNone", "is_none"},
                 {"optUnwrap", "unwrap"},    {"optUnwrapOr", "unwrap_or"},
                 {"resIsOk", "is_ok"},       {"resIsErr", "is_err"},
                 {"resUnwrap", "unwrap"},    {"resUnwrapErr", "unwrap_err"},
-                {"resUnwrapOr", "unwrap_or"}};
+                {"resUnwrapOr", "unwrap_or"},
+                {"boxGet", "get"},          {"boxSet", "set"},
+                {"rcGet", "get"},           {"rcSet", "set"},
+                {"rcClone", "clone"},       {"rcDowngrade", "downgrade"},
+                {"rcStrongCount", "strong_count"}, {"rcWeakCount", "weak_count"},
+                {"weakUpgrade", "upgrade"}, {"weakStrongCount", "strong_count"},
+                {"weakWeakCount", "weak_count"}};
             auto found = memberName.find(op);
             const std::string member = found == memberName.end() ? op : found->second;
-            std::string out = "(";
+            // MKOD 1.0.6: the receiver and the arguments are evaluated left to
+            // right like the native backend.
+            std::vector<OrderedOperand> operands;
             if (c->callee && c->callee->kind == ExprKind::Member) {
-                out += expr(std::static_pointer_cast<MemberExpr>(c->callee)->base);
+                const ExprPtr& base = std::static_pointer_cast<MemberExpr>(c->callee)->base;
+                operands.push_back(
+                    OrderedOperand{expr(base), exprHasEffects(base), exprIsLiteral(base)});
             }
-            out += ")." + member + "(";
-            for (size_t i = 0; i < c->args.size(); ++i) {
-                if (i) out += ", ";
-                out += wrapConv(c->args[i], expr(c->args[i]));
+            const size_t offset = operands.size();
+            for (const ExprPtr& a : c->args) {
+                operands.push_back(OrderedOperand{expr(a), exprHasEffects(a), exprIsLiteral(a)});
+            }
+            return ordered(operands, [&](const std::vector<std::string>& names) {
+                std::string out = "(";
+                if (offset != 0) out += names[0];
+                out += ")." + member + "(";
+                for (size_t i = offset; i < names.size(); ++i) {
+                    if (i != offset) out += ", ";
+                    out += wrapConv(c->args[i - offset], names[i]);
+                }
+                return out + ")";
+            });
+        }
+        // MKOD 1.0.6: the receiver (when there is one) and the arguments are
+        // evaluated left to right like the native backend.
+        std::vector<OrderedOperand> operands;
+        if (c->callee && c->callee->kind == ExprKind::Member) {
+            const ExprPtr& base = std::static_pointer_cast<MemberExpr>(c->callee)->base;
+            operands.push_back(
+                OrderedOperand{expr(base), exprHasEffects(base), exprIsLiteral(base)});
+        }
+        const size_t offset = operands.size();
+        for (const ExprPtr& a : c->args) {
+            operands.push_back(OrderedOperand{expr(a), exprHasEffects(a), exprIsLiteral(a)});
+        }
+        return ordered(operands, [&](const std::vector<std::string>& names) {
+            std::string out = "mkod::" + op + "(";
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (i != 0) out += ", ";
+                out += i < offset ? names[i] : wrapConv(c->args[i - offset], names[i]);
             }
             return out + ")";
-        }
-        std::string out = "mkod::" + op + "(";
-        bool first = true;
-        auto add = [&](const std::string& text) {
-            if (!first) out += ", ";
-            first = false;
-            out += text;
-        };
-        if (c->callee && c->callee->kind == ExprKind::Member) {
-            add(expr(std::static_pointer_cast<MemberExpr>(c->callee)->base));
-        }
-        for (const ExprPtr& a : c->args) add(wrapConv(a, expr(a)));
-        out += ")";
-        return out;
+        });
     }
 
     auto found = sema_.calls.find(c.get());
@@ -1676,6 +1896,38 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
         for (size_t i = from; i < c->args.size(); ++i) {
             if (i != from) out += ", ";
             out += wrapConv(c->args[i], expr(c->args[i]));
+        }
+        return out;
+    };
+    // MKOD 1.0.6: the arguments of a call (and the receiver of a method call)
+    // are evaluated left to right like the native backend; C++ leaves the order
+    // of function arguments unspecified and MSVC evaluates them right to left.
+    // `receiver` is the base of a method call (null when there is none); the
+    // build callback receives the operand names and the index of the first
+    // argument (0 without a receiver, 1 with one).
+    auto orderedArgs =
+        [&](const ExprPtr& receiver,
+            const std::function<std::string(const std::vector<std::string>&, size_t)>& build) {
+            std::vector<OrderedOperand> operands;
+            if (receiver) {
+                operands.push_back(OrderedOperand{expr(receiver), exprHasEffects(receiver),
+                                                  exprIsLiteral(receiver)});
+            }
+            const size_t offset = operands.size();
+            for (const ExprPtr& a : c->args) {
+                operands.push_back(
+                    OrderedOperand{expr(a), exprHasEffects(a), exprIsLiteral(a)});
+            }
+            return ordered(operands, [&](const std::vector<std::string>& names) {
+                return build(names, offset);
+            });
+        };
+    // Argument i with its implicit conversion applied to the named operand.
+    auto renderArgs = [&](const std::vector<std::string>& names, size_t offset) {
+        std::string out;
+        for (size_t i = 0; i < c->args.size(); ++i) {
+            if (i != 0) out += ", ";
+            out += wrapConv(c->args[i], names[offset + i]);
         }
         return out;
     };
@@ -1706,19 +1958,28 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
         case CallTarget::Kind::Method: {
             if (target.func != nullptr && !target.func->hasSelfParam()) {
                 // Static method: emitted as a free function with a mangled name.
-                return methodEmitName(*target.func) + "(" + argumentList(0) + ")";
+                return orderedArgs(nullptr, [&](const std::vector<std::string>& names,
+                                                size_t offset) {
+                    return methodEmitName(*target.func) + "(" + renderArgs(names, offset) + ")";
+                });
             }
             if (c->callee && c->callee->kind == ExprKind::Member) {
                 auto callee = std::static_pointer_cast<MemberExpr>(c->callee);
                 const char* access = receiverOnPointer(callee->base) ? "->" : ".";
-                return "(" + expr(callee->base) + ")" + access + safeName(callee->name) + "(" +
-                       argumentList(0) + ")";
+                return orderedArgs(callee->base, [&](const std::vector<std::string>& names,
+                                                     size_t offset) {
+                    return "(" + names[0] + ")" + access + safeName(callee->name) + "(" +
+                           renderArgs(names, offset) + ")";
+                });
             }
             break;
         }
         case CallTarget::Kind::Function:
             if (target.func != nullptr) {
-                return target.func->emitName + "(" + argumentList(0) + ")";
+                return orderedArgs(nullptr, [&](const std::vector<std::string>& names,
+                                                size_t offset) {
+                    return target.func->emitName + "(" + renderArgs(names, offset) + ")";
+                });
             }
             break;
         case CallTarget::Kind::Extern:
@@ -1726,21 +1987,29 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
                 // MKOD 1.0.5 stage 5: an extern "C" parameter of function type
                 // takes a bare code address, so a MKOD function value (a closure)
                 // is unwrapped here (mkod::rawFn panics for one with captures).
-                std::string out = target.func->emitName + "(";
-                for (size_t i = 0; i < c->args.size(); ++i) {
-                    if (i) out += ", ";
-                    std::string arg = wrapConv(c->args[i], expr(c->args[i]));
-                    if (i < target.func->params.size() &&
-                        isFunctionType(target.func->params[i].type)) {
-                        // Spell the closure type out: a named function decays to a
-                        // plain pointer, which template deduction cannot match
-                        // against mkod::Fn on its own.
-                        const std::string fnType = cppType(target.func->params[i].type);
-                        arg = "mkod::rawFn(" + fnType + "(" + arg + ")" + siteArgs(c->loc) + ")";
-                    }
-                    out += arg;
+                std::vector<OrderedOperand> operands;
+                for (const ExprPtr& a : c->args) {
+                    operands.push_back(
+                        OrderedOperand{expr(a), exprHasEffects(a), exprIsLiteral(a)});
                 }
-                return out + ")";
+                return ordered(operands, [&](const std::vector<std::string>& names) {
+                    std::string out = target.func->emitName + "(";
+                    for (size_t i = 0; i < c->args.size(); ++i) {
+                        if (i) out += ", ";
+                        std::string arg = wrapConv(c->args[i], names[i]);
+                        if (i < target.func->params.size() &&
+                            isFunctionType(target.func->params[i].type)) {
+                            // Spell the closure type out: a named function decays
+                            // to a plain pointer, which template deduction cannot
+                            // match against mkod::Fn on its own.
+                            const std::string fnType = cppType(target.func->params[i].type);
+                            arg = "mkod::rawFn(" + fnType + "(" + arg + ")" + siteArgs(c->loc) +
+                                  ")";
+                        }
+                        out += arg;
+                    }
+                    return out + ")";
+                });
             }
             break;
         case CallTarget::Kind::Indirect: {
@@ -1750,8 +2019,13 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
             const std::string site = siteArgs(c->loc);
             const std::string check =
                 site.empty() ? "mkod::checkFn(__f)" : "mkod::checkFn(__f" + site + ")";
+            // MKOD 1.0.6: the arguments are evaluated left to right as well.
+            const std::string callText =
+                orderedArgs(nullptr, [&](const std::vector<std::string>& names, size_t offset) {
+                    return "__f(" + renderArgs(names, offset) + ")";
+                });
             return "([&]() -> decltype(auto) { auto&& __f = " + expr(c->callee) + "; " +
-                   check + "; return __f(" + argumentList(0) + "); }())";
+                   check + "; return " + callText + "; }())";
         }
         case CallTarget::Kind::InterfaceMethod: {
             // MKOD 1.0.5 stage 2: call the generated dispatcher for the slot.
@@ -1763,12 +2037,12 @@ std::string Emitter::call(const std::shared_ptr<CallExpr>& c) const {
             const InterfaceMethodInfo& m =
                 target.iface->methods[static_cast<size_t>(target.slot)];
             auto callee = std::static_pointer_cast<MemberExpr>(c->callee);
-            std::string out = target.iface->emitName + "__" + safeName(m.name) + "(" +
-                              expr(callee->base);
-            for (size_t i = 0; i < c->args.size(); ++i) {
-                out += ", " + wrapConv(c->args[i], expr(c->args[i]));
-            }
-            return out + ")";
+            return orderedArgs(callee->base, [&](const std::vector<std::string>& names,
+                                                 size_t offset) {
+                return target.iface->emitName + "__" + safeName(m.name) + "(" + names[0] +
+                       (c->args.empty() ? std::string() : ", " + renderArgs(names, offset)) +
+                       ")";
+            });
         }
         default:
             break;
