@@ -1,7 +1,0 @@
-// main.mkod - created by the MKOD project template.
-
-import std.io
-
-fn main() -> i32:
-    print_line("Hello from $projectname$!")
-    return 0
