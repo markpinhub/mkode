@@ -1,0 +1,40 @@
+// suggest_bad.mkod - fixture for the MKOD 1.0.3 "Did you mean ...?" hints.
+// Each function contains exactly one typo: MK3003, MK3004, MK3008 and MK3018
+// must all name the closest declaration in their Suggestion line.
+
+import std.io
+import std.collections as coll
+
+struct Point:
+    x: i32
+    y: i32
+
+fn field_typo() -> i32:
+    let p = Point{x = 1, y = 2}
+    return p.xx
+
+fn init_field_typo() -> i32:
+    let p = Point{x = 1, yy = 2}
+    return p.x
+
+fn type_typo() -> i32:
+    let p: Piont = Point{x = 1, y = 2}
+    return 0
+
+fn ident_typo() -> i32:
+    let total = 1
+    return totl
+
+fn function_typo() -> i32:
+    print_lin("hello")
+    return 0
+
+fn method_typo() -> i32:
+    let m = coll.StrMap.create()
+    m.pu("k", "v")
+    return 0
+
+fn builtin_method_typo() -> i32:
+    let s = "abc"
+    let u = s.uppr()
+    return u.len()

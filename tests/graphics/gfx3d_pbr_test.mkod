@@ -1,0 +1,207 @@
+// gfx3d_pbr_test.mkod - the lighting and batching additions of MKOD 1.0.7.
+//
+// Runs on every backend that can start (Direct3D 11, Direct3D 12, Vulkan,
+// OpenGL) and compares the pixels read back from the target:
+//
+//   * the physically based path: a white dielectric surface under a
+//     directional light of intensity 1 and 2, the emissive colour, a metallic
+//     mirror, and a point light;
+//   * the classic lambert path with a point light added;
+//   * frustum culling: boxes in front of, behind, beside and beyond the camera;
+//   * `gfx3d.Batch` - three instances of one mesh drawn in one call;
+//   * `gfx3d.Particles` - spawn, integrate, expire and draw.
+//
+// Expected output: pbr_ok=true
+
+import std.io
+import std.gfx3d as g3d
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_near(what: str, got: i64, want: i32, tolerance: i32) -> i32:
+    let value = ((got >> 16) & 255) as i32
+    if value - want > tolerance || want - value > tolerance:
+        print_line("    {what}: got {value} want {want} +-{tolerance}")
+        return 1
+    return 0
+
+fn check_true(what: str, got: bool) -> i32:
+    if !got:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn check_at_least(what: str, got: i64, minimum: i32) -> i32:
+    let value = ((got >> 16) & 255) as i32
+    if value < minimum:
+        print_line("    {what}: got {value} want at least {minimum}")
+        return 1
+    return 0
+
+// A 2x2 quad in the XY plane facing +Z.
+fn quad_mesh(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    mesh.vertex(-1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    mesh.vertex(1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    mesh.vertex(1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    mesh.vertex(-1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+fn test_backend(name: str) -> i32:
+    if !g3d.available(name):
+        print_line("backend {name}: unavailable, skipped")
+        return 0
+    let device = g3d.Device.open_as(name, 64, 64)
+    if !device.valid():
+        print_line("backend {name}: could not be created")
+        return 1
+    var failures = 0
+    let black = g3d.rgb(0, 0, 0)
+    let quad = quad_mesh(device)
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+
+    // --- the physically based path -------------------------------------------
+    device.pbr(true)
+    device.tint(1.0, 1.0, 1.0)
+    device.emissive(0.0, 0.0, 0.0)
+    device.material(0.0, 1.0)
+    device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+    device.begin(black)
+    device.identity()
+    device.draw_solid(quad)
+    device.end()
+    // 0.96 / pi * 255 = 78, plus a little specular.
+    failures += check_near("pbr dielectric", device.read_pixel(32, 32), 79, 4)
+
+    device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 2.0)
+    device.begin(black)
+    device.identity()
+    device.draw_solid(quad)
+    device.end()
+    failures += check_near("pbr intensity 2", device.read_pixel(32, 32), 158, 6)
+
+    // Emissive only: no lights at all.
+    device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0)
+    device.emissive(0.5, 0.0, 0.0)
+    device.begin(black)
+    device.identity()
+    device.draw_solid(quad)
+    device.end()
+    failures += check_near("pbr emissive", device.read_pixel(32, 32), 128, 4)
+    device.emissive(0.0, 0.0, 0.0)
+
+    // A metallic mirror: the diffuse term is gone and the highlight is white.
+    device.material(1.0, 0.2)
+    device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+    device.begin(black)
+    device.identity()
+    device.draw_solid(quad)
+    device.end()
+    failures += check_at_least("pbr metal highlight", device.read_pixel(32, 32), 200)
+
+    // A point light in front of the surface, no directional light.
+    device.material(0.0, 1.0)
+    device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0)
+    device.clear_lights()
+    failures += check("light count 0", device.point_light_count(), 0)
+    failures += check_true("set point light", device.point_light(0, 0.0, 0.0, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0))
+    failures += check("light count 1", device.point_light_count(), 1)
+    device.begin(black)
+    device.identity()
+    device.draw_solid(quad)
+    device.end()
+    failures += check_near("pbr point light", device.read_pixel(32, 32), 35, 5)
+    device.clear_lights()
+    failures += check("light count cleared", device.point_light_count(), 0)
+
+
+    // --- the classic path with a point light ---------------------------------
+    device.pbr(false)
+    device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0)
+    device.point_light(0, 0.0, 0.0, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0)
+    device.begin(black)
+    device.identity()
+    device.draw_solid(quad)
+    device.end()
+    failures += check_near("classic point light", device.read_pixel(32, 32), 113, 6)
+    device.clear_lights()
+
+    // --- frustum culling ------------------------------------------------------
+    failures += check_true("visible in front", device.visible_box(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0))
+    failures += check_true("culled behind", !device.visible_box(-1.0, -1.0, 5.0, 1.0, 1.0, 6.0))
+    failures += check_true("culled beside", !device.visible_box(100.0, 0.0, 0.0, 101.0, 1.0, 1.0))
+    failures += check_true("culled beyond far", !device.visible_box(-1.0, -1.0, -300.0, 1.0, 1.0, -200.0))
+
+    // --- a batch of three cubes ----------------------------------------------
+    let cube = g3d.Mesh.cube(device, 0.5)
+    var batch = g3d.Batch.create()
+    batch.add(-1.5, 0.0, 0.0, 0.0, 1.0)
+    batch.add(0.0, 0.0, 0.0, 0.0, 1.0)
+    batch.add(1.5, 0.0, 0.0, 0.0, 1.0)
+    failures += check("batch count", batch.count(), 3)
+    device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)   // ambient 1, no direct light
+    device.tint(1.0, 0.0, 0.0)
+    device.begin(black)
+    device.identity()
+    failures += check("batch draws", batch.draw_solid(device, cube), 3)
+    device.end()
+    failures += check("batch left", device.read_pixel(11, 32), 4294901760)
+    failures += check("batch centre", device.read_pixel(32, 32), 4294901760)
+    failures += check("batch right", device.read_pixel(53, 32), 4294901760)
+    failures += check("batch between", device.read_pixel(22, 32), 4278190080)
+    batch.clear()
+    failures += check("batch cleared", batch.count(), 0)
+
+    // --- particles ------------------------------------------------------------
+    var sparks = g3d.Particles.create(64)
+    sparks.set_gravity(0.0)
+    sparks.spawn(-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.3)
+    sparks.spawn(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.3)
+    failures += check("particles spawned", sparks.count(), 2)
+    sparks.update(0.1)
+    failures += check("particles alive", sparks.count(), 2)
+    device.tint(0.0, 1.0, 0.0)
+    device.begin(black)
+    device.identity()
+    failures += check("particles drawn", sparks.draw(device, quad), 2)
+    device.end()
+    failures += check("particle left", device.read_pixel(18, 32), 4278255360)
+    failures += check("particle right", device.read_pixel(46, 32), 4278255360)
+    sparks.update(2.0)
+    failures += check("particles expired", sparks.count(), 0)
+
+    // Gravity pulls a particle down (semi-implicit Euler: y = 1 + (-10 * 0.5) * 0.5 = -1.5).
+    var falling = g3d.Particles.create(8)
+    falling.set_gravity(10.0)
+    falling.spawn(0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.3)
+    falling.update(0.5)
+    device.tint(0.0, 0.0, 1.0)
+    device.begin(black)
+    device.identity()
+    falling.draw(device, quad)
+    device.end()
+    failures += check("falling particle", device.read_pixel(32, 53), 4278190335)
+
+    print_line("backend {name}: failures={failures}")
+    cube.close()
+    quad.close()
+    device.close()
+    return failures
+
+fn main() -> i32:
+    var failures = 0
+    for name in ["dx11", "dx12", "vulkan", "opengl"]:
+        failures += test_backend(name)
+    if failures > 0:
+        print_line("pbr_ok=false ({failures} failures)")
+        return 1
+    print_line("pbr_ok=true")
+    return 0
+

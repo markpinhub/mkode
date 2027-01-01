@@ -1,0 +1,102 @@
+// std/time.mkod - MKOD standard library: clocks, dates and formatting.
+
+extern "C":
+    fn mk_time_unix_ms() -> i64
+    fn mk_time_unix_s() -> i64
+    fn mk_time_ticks_ms() -> i64
+    fn mk_time_ticks_us() -> i64
+    fn mk_time_sleep_ms(milliseconds: i32) -> void
+    fn mk_time_year(unix_ms: i64) -> i32
+    fn mk_time_month(unix_ms: i64) -> i32
+    fn mk_time_day(unix_ms: i64) -> i32
+    fn mk_time_hour(unix_ms: i64) -> i32
+    fn mk_time_minute(unix_ms: i64) -> i32
+    fn mk_time_second(unix_ms: i64) -> i32
+    fn mk_time_millisecond(unix_ms: i64) -> i32
+    fn mk_time_weekday(unix_ms: i64) -> i32
+    fn mk_time_day_of_year(unix_ms: i64) -> i32
+    fn mk_time_make(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> i64
+    fn mk_time_format(unix_ms: i64, format: ptr u8, out: ptr) -> void
+    fn mk_time_format_iso(unix_ms: i64, out: ptr) -> void
+
+// Milliseconds since the Unix epoch (UTC).
+pub fn now_ms() -> i64:
+    return mk_time_unix_ms()
+
+pub fn now_s() -> i64:
+    return mk_time_unix_s()
+
+// Monotonic millisecond / microsecond counters for benchmarks.
+pub fn ticks_ms() -> i64:
+    return mk_time_ticks_ms()
+
+pub fn ticks_us() -> i64:
+    return mk_time_ticks_us()
+
+pub fn sleep_ms(milliseconds: i32) -> void:
+    mk_time_sleep_ms(milliseconds)
+
+pub fn year(unix_ms: i64) -> i32:
+    return mk_time_year(unix_ms)
+
+pub fn month(unix_ms: i64) -> i32:
+    return mk_time_month(unix_ms)
+
+pub fn day(unix_ms: i64) -> i32:
+    return mk_time_day(unix_ms)
+
+pub fn hour(unix_ms: i64) -> i32:
+    return mk_time_hour(unix_ms)
+
+pub fn minute(unix_ms: i64) -> i32:
+    return mk_time_minute(unix_ms)
+
+pub fn second(unix_ms: i64) -> i32:
+    return mk_time_second(unix_ms)
+
+pub fn millisecond(unix_ms: i64) -> i32:
+    return mk_time_millisecond(unix_ms)
+
+pub fn weekday(unix_ms: i64) -> i32:
+    return mk_time_weekday(unix_ms)
+
+pub fn day_of_year(unix_ms: i64) -> i32:
+    return mk_time_day_of_year(unix_ms)
+
+// Builds a Unix timestamp in milliseconds from local calendar fields.
+pub fn make_ms(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32) -> i64:
+    return mk_time_make(y, mo, d, h, mi, s)
+
+// strftime-style formatting in local time.
+pub fn format(unix_ms: i64, pattern: str) -> str:
+    var text: str = ""
+    mk_time_format(unix_ms, pattern, &text)
+    return text
+
+// ISO 8601 UTC timestamp, e.g. "2026-12-15T09:30:00.123Z".
+pub fn format_iso(unix_ms: i64) -> str:
+    var text: str = ""
+    mk_time_format_iso(unix_ms, &text)
+    return text
+
+pub fn now_text() -> str:
+    return format(now_ms(), "%Y-%m-%d %H:%M:%S")
+
+pub fn today() -> str:
+    return format(now_ms(), "%Y-%m-%d")
+
+// Convenience helpers used by the date/time utilities.
+pub fn pad2(value: i32) -> str:
+    if value < 10:
+        return "0{value}"
+    return "{value}"
+
+pub fn date_text(unix_ms: i64) -> str:
+    return "{pad2(day(unix_ms))}.{pad2(month(unix_ms))}.{year(unix_ms)}"
+
+pub fn time_text(unix_ms: i64) -> str:
+    return "{pad2(hour(unix_ms))}:{pad2(minute(unix_ms))}:{pad2(second(unix_ms))}"
+
+// Measures how many milliseconds `body` takes; useful in benchmarks.
+pub fn elapsed_ms(start_ticks: i64) -> i64:
+    return mk_time_ticks_ms() - start_ticks

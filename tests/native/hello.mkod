@@ -1,0 +1,7 @@
+// native/hello.mkod - hello world with a str variable.
+import std.io
+
+fn main() -> i32:
+    let message = "Hello from native MKOD!"
+    print_line(message)
+    return 0

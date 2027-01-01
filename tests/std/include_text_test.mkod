@@ -1,0 +1,25 @@
+// include_text_test.mkod - `include_text("path")` reads a text file at compile
+// time and becomes a pinned `str` literal (MKOD 1.0.6).
+//
+// The path is relative to the file that contains the call, so the same
+// expression works in a function body and in a global initialiser.
+import std.io
+
+let banner = include_text("data/include_text.txt")
+
+fn main() -> i32:
+    let text = include_text("data/include_text.txt")
+    io.print_line("len={text.len()}")
+    io.print_line("text={text.trim()}")
+    let joined = text.trim() + "|" + banner.trim()
+    io.print_line("joined={joined}")
+    let marker = include_text("data/include_text_marker.txt")
+    io.print_line("marker={marker}")
+    // The result is a plain `str`: it can be concatenated, compared and passed
+    // to a function like any other string.
+    if marker == "marker-42":
+        io.print_line("equal=true")
+    if text.len() == 30:
+        io.print_line("size=true")
+    io.print_line("include_text_ok=true")
+    return 0

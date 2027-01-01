@@ -1,0 +1,111 @@
+// gfx3d_lighting_demo.mkod - MKOD 1.0.7: PBR, point lights, batching, particles.
+//
+//   markk run examples\gfx3d_lighting_demo.mkod
+//
+// Opens a window and draws a small scene with the physically based path of
+// std.gfx3d: a dielectric floor of instanced tiles drawn with one `gfx3d.Batch`
+// call, a metallic sphere-like cube that catches the highlight, a red cube, a
+// point light that orbits them and a fountain of particles. The same program
+// runs on Direct3D 11, Direct3D 12, Vulkan and OpenGL.
+import std.io
+import std.args
+import std.gfx3d as g3d
+
+fn main() -> i32:
+    var wanted = args.option("--backend")
+    var device = g3d.Device.open_window(800, 520, "MKOD 1.0.7 - PBR, lights, batch, particles")
+    if wanted.len() > 0:
+        device.close()
+        device = g3d.Device.open_window_as(wanted, 800, 520, "MKOD 1.0.7 - PBR, lights, batch, particles")
+    if !device.valid():
+        print_line("no 3D backend is available on this machine")
+        return 1
+    print_line("backend {device.backend_name()} on {device.info()}")
+
+    let cube = g3d.Mesh.cube(device, 1.0)
+    let floor = g3d.Mesh.cube(device, 0.98)
+    let quad = g3d.Mesh.plane(device, 1.0)
+    if !cube.valid() || !floor.valid() || !quad.valid():
+        print_line("could not create the meshes: {device.last_error()}")
+        device.close()
+        return 1
+
+    // A 6 x 6 floor of instances: one batch, one draw call.
+    var tiles = g3d.Batch.create()
+    for x in 0..5:
+        for z in 0..5:
+            tiles.add((x - 2.5) * 1.0, -1.0, (z - 2.5) * 1.0, 0.0, 1.0)
+    print_line("floor tiles: {tiles.count()}")
+
+    device.pbr(true)
+    device.camera(0.0, 3.2, 6.5, 0.0, -0.2, 0.0, 55.0, 0.0, 0.1, 100.0)
+    device.light(0.3, -1.0, -0.4, 0.05, 1.0, 0.97, 0.9, 2.2)   // dim sun from above
+
+    var sparks = g3d.Particles.create(256)
+    sparks.set_gravity(6.0)
+
+    var angle = 0.0
+    var frame = 0
+    while frame < 300 && !device.closed():
+        // A point light orbiting the cubes.
+        let light_x = g3d.cos_deg(angle) * 2.2
+        let light_z = g3d.sin_deg(angle) * 2.2
+        device.point_light(0, light_x, 1.2, light_z, 6.0, 1.0, 0.55, 0.2, 6.0)
+
+        device.begin(g3d.rgb(10, 12, 18))
+
+        // Floor: dielectric tiles, tinted dark blue-grey.
+        device.tint(0.25, 0.28, 0.34)
+        device.material(0.0, 0.75)
+        device.emissive(0.0, 0.0, 0.0)
+        tiles.draw_solid(device, floor)
+
+        // A metal cube: the diffuse term is gone, the highlight is white.
+        device.identity()
+        device.translate(-1.6, 0.0, 0.0)
+        device.rotate_y(angle)
+        device.tint(0.9, 0.75, 0.4)
+        device.material(1.0, 0.25)
+        device.draw_solid(cube)
+
+        // A red dielectric cube.
+        device.identity()
+        device.translate(1.6, 0.0, 0.0)
+        device.rotate_x(20.0)
+        device.rotate_y(-angle)
+        device.tint(0.8, 0.15, 0.12)
+        device.material(0.0, 0.6)
+        device.draw_solid(cube)
+
+        // An emissive marker above them.
+        device.identity()
+        device.translate(0.0, 1.8, 0.0)
+        device.rotate_y(angle * 2.0)
+        device.scale(0.35, 0.35, 0.35)
+        device.tint(0.1, 0.1, 0.1)
+        device.emissive(0.2, 0.9, 1.0)
+        device.draw_solid(cube)
+        device.emissive(0.0, 0.0, 0.0)
+
+        // Particles from the marker.
+        if frame % 2 == 0:
+            sparks.spawn(0.0, 1.8, 0.0, (frame % 7 - 3) * 0.25, 1.6, (frame % 5 - 2) * 0.3,
+                         1.4, 0.05)
+        sparks.update(1.0 / 60.0)
+        device.tint(0.2, 0.85, 1.0)
+        device.material(0.0, 1.0)
+        sparks.draw(device, quad)
+
+        device.end()
+        if device.pump():
+            break
+        angle += 1.5
+        frame += 1
+
+    print_line("drew {frame} frames, {sparks.count()} particles alive")
+    tiles.clear()
+    cube.close()
+    floor.close()
+    quad.close()
+    device.close()
+    return 0

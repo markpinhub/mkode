@@ -1,0 +1,145 @@
+// data_formats_test.mkod - compression, Base64, hex, embedded DB and INI files.
+//
+// Base64 and hex are checked against RFC 4648 vectors; MSZIP is checked by
+// compressing 4 KB of repetitive text (must shrink), by a byte-exact binary
+// round trip (CRC-32 of 0..255 before and after), and by rejecting corrupt
+// payloads. The database is checked for persistence across reopen, tombstone
+// deletes, log compaction and binary-safe keys/values. INI parsing covers
+// comments, the global section, integer conversion and save/load round trips.
+//
+// Expected output:
+//   base64_ok=true
+//   hex_ok=true
+//   compress_ok=true
+//   binary_ok=true
+//   corrupt_ok=true
+//   db_ok=true
+//   db_persist_ok=true
+//   db_compact_ok=true
+//   ini_ok=true
+//   ini_roundtrip_ok=true
+
+import std.io
+import std.fs as fs
+import std.path as path
+import std.hash as hash
+import std.compress as zip
+import std.db as db
+import std.ini as ini
+
+fn main() -> i32:
+    var failures = 0
+
+    // --- Base64 (RFC 4648 test vectors) --------------------------------------
+    let base64_ok = zip.encode_base64("Man") == "TWFu" && zip.encode_base64("Ma") == "TWE=" && zip.encode_base64("M") == "TQ==" && zip.decode_base64("TWFu") == "Man" && zip.decode_base64("TWE=") == "Ma" && zip.encode_base64("") == ""
+    print_line("base64_ok={base64_ok}")
+    if !base64_ok:
+        failures += 1
+
+    // --- hex ------------------------------------------------------------------
+    let hex_ok = zip.encode_hex("AB") == "4142" && zip.encode_hex("") == "" && zip.decode_hex("4142") == "AB" && zip.decode_hex("414") == ""
+    print_line("hex_ok={hex_ok}")
+    if !hex_ok:
+        failures += 1
+
+    // --- MSZIP -----------------------------------------------------------------
+    var text: str = ""
+    var round = 0
+    while round < 64:
+        text += "MKOD compresses repetitive data very well; "
+        round += 1
+    let packed = zip.pack(text)
+    let plain = zip.unpack(packed)
+    let compress_ok = text.len() > 2000 && packed.len() > 0 && packed.len() < text.len() && plain == text
+    print_line("compress_ok={compress_ok}")
+    print_line("compress_ratio={packed.len()}/{text.len()}")
+    if !compress_ok:
+        failures += 1
+
+    // --- binary round trip ------------------------------------------------------
+    var data: [u8]
+    var index = 0
+    while index < 256:
+        data.push(index as u8)
+        index += 1
+    let before = hash.crc32_bytes(data)
+    let raw = zip.pack_bytes(data)
+    let restored = zip.unpack_bytes(raw)
+    let after = hash.crc32_len(restored, restored.len())
+    let binary_ok = data.len() == 256 && raw.len() > 0 && restored.len() == 256 && before == after
+    print_line("binary_ok={binary_ok}")
+    if !binary_ok:
+        failures += 1
+
+    let corrupt_ok = zip.unpack("not base64 !!") == ""
+    print_line("corrupt_ok={corrupt_ok}")
+    if !corrupt_ok:
+        failures += 1
+
+    // --- embedded database -------------------------------------------------------
+    let db_path = path.join(fs.temp_dir(), "mkod_data_formats.db")
+    fs.remove(db_path)
+    var store = db.Db.open(db_path)
+    var db_ok = store.put("alpha", "one") && store.put("beta", "two") && store.get("alpha") == "one" && store.get("beta") == "two" && store.has("alpha") && store.count() == 2
+    if db_ok:
+        db_ok = store.remove("alpha") && !store.has("alpha") && store.count() == 1
+    if db_ok:
+        db_ok = store.get_or("missing", "fallback") == "fallback"
+    print_line("db_ok={db_ok}")
+    if !db_ok:
+        failures += 1
+
+    // Keys and values with tabs and newlines survive the Base64 framing.
+    let tricky_key = "tab\tkey"
+    let tricky_value = "line one\nline two"
+    store.put(tricky_key, tricky_value)
+    store.put("empty", "")
+    store.flush()
+    var reopened = db.Db.open(db_path)
+    let db_persist_ok = reopened.get("beta") == "two" && reopened.get(tricky_key) == tricky_value && reopened.has("empty") && !reopened.has("alpha") && reopened.count() == 3
+    print_line("db_persist_ok={db_persist_ok}")
+    if !db_persist_ok:
+        failures += 1
+
+    // Compaction keeps the live records and drops the superseded ones.
+    reopened.put("beta", "two")
+    reopened.put("beta", "two")
+    reopened.flush()
+    let after_compact = fs.read_text(db_path)
+    let db_compact_ok = reopened.count() == 3 && reopened.get("beta") == "two" && after_compact.len() > 0
+    print_line("db_compact_ok={db_compact_ok}")
+    if !db_compact_ok:
+        failures += 1
+    reopened.clear()
+    reopened.close()
+    fs.remove(db_path)
+
+    // --- INI ----------------------------------------------------------------------
+    let source = "; service configuration\nname = root\n\n[server]\nport = 8080\nhost = localhost\n# trailing comment\n\n[paths]\ndata = /var/data\n"
+    let config = ini.Ini.parse(source)
+    var ini_ok = config.get("", "name") == "root" && config.get("server", "port") == "8080" && config.get("server", "host") == "localhost" && config.get("paths", "data") == "/var/data"
+    if ini_ok:
+        ini_ok = config.get_i32("server", "port", 0) == 8080 && config.get_i32("server", "host", -1) == -1
+    if ini_ok:
+        ini_ok = config.has("server", "host") && config.count() == 4
+    if ini_ok:
+        config.set("server", "port", "9090")
+        ini_ok = config.get("server", "port") == "9090" && config.remove("paths", "data") && config.count() == 3
+    print_line("ini_ok={ini_ok}")
+    if !ini_ok:
+        failures += 1
+
+    let ini_path = path.join(fs.temp_dir(), "mkod_data_formats.ini")
+    var ini_roundtrip_ok = config.save(ini_path)
+    if ini_roundtrip_ok:
+        let text_written = fs.read_text(ini_path)
+        ini_roundtrip_ok = text_written.contains("[server]") && text_written.contains("port = 9090")
+    if ini_roundtrip_ok:
+        let loaded = ini.Ini.load(ini_path)
+        ini_roundtrip_ok = loaded.get("server", "port") == "9090" && loaded.get("", "name") == "root"
+    print_line("ini_roundtrip_ok={ini_roundtrip_ok}")
+    if !ini_roundtrip_ok:
+        failures += 1
+    fs.remove(ini_path)
+
+    return failures

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MKOD language server descriptor for the Notepad++ LSP client plugin.
+     Installed by `markk editors install --editors notepadpp` (MKOD setup). -->
+<MkodLsp>
+    <Server name="MKOD" language="mkod" filePattern="*.mkod" command="markk" arguments="lsp" transport="stdio" />
+</MkodLsp>

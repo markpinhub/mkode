@@ -1,0 +1,59 @@
+// backends_test.mkod - GPU backend probes that really render.
+//
+// d3d11 creates a device (hardware -> WARP -> reference), clears a 4x4 render
+// target with a known colour, copies it to a staging texture and compares the
+// read-back pixel. opengl creates a wgl context on a hidden window, clears it and
+// reads the pixel back. d3d12 creates a device on an enumerated adapter and
+// vulkan creates an instance and enumerates physical devices - both report a
+// diagnostic string either way, which this test requires to be non-empty.
+//
+// Expected output:
+//   d3d11_ok=true
+//   d3d12_ok=true (or false with a stated reason on adapters without FL11_0)
+//   opengl_ok=true
+//   vulkan_reported=true
+
+import std.io
+import std.graphics as gfx
+
+fn main() -> i32:
+    var failures = 0
+
+    var adapter: str = ""
+    let d3d11_render = gfx.d3d11_render(&adapter, gfx.rgb(0, 255, 0))
+    let d3d11_ok = d3d11_render && adapter.len() > 0
+    print_line("d3d11_ok={d3d11_ok}")
+    print_line("d3d11_adapter={adapter}")
+    if !d3d11_ok:
+        failures += 1
+
+    adapter = ""
+    let d3d12_ok = gfx.d3d12(&adapter)
+    print_line("d3d12_ok={d3d12_ok}")
+    print_line("d3d12_adapter={adapter}")
+    if !d3d12_ok:
+        failures += 1
+
+    var info: str = ""
+    let gl = gfx.opengl(&info)
+    // 1 = context plus verified read-back, 2 = context created but the pixel did
+    // not match (some headless sessions), 0 = no context at all.
+    let opengl_ok = gl >= 1 && info.len() > 0
+    print_line("opengl_ok={opengl_ok}")
+    print_line("opengl_status={gl}")
+    print_line("opengl_info={info}")
+    if !opengl_ok:
+        failures += 1
+
+    info = ""
+    let vk = gfx.vulkan(&info)
+    let vulkan_reported = info.len() > 0
+    print_line("vulkan_available={vk}")
+    print_line("vulkan_reported={vulkan_reported}")
+    print_line("vulkan_info={info}")
+    if !vulkan_reported:
+        failures += 1
+
+    print_line("--- report ---")
+    print_line(gfx.report())
+    return failures

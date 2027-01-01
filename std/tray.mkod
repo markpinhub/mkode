@@ -1,0 +1,126 @@
+// std/tray.mkod - MKOD standard library: tray icon with a menu, autostart,
+// the single-instance lock and Windows 10/11 notifications (MKOD 1.0.7).
+//
+//   var tray = tray.create("My app", "")          // "" = the default icon
+//   tray.add_item(1, "Show window")
+//   tray.add_item(2, "Quit")
+//   tray.notify("Started", "The app is running in the notification area")
+//   while running:
+//       let event = tray.poll()                    // 0 when nothing happened
+//       if event == tray.EVENT_ACTIVATE: ...
+//       if event >= 1000: ... menu id = event - 1000
+//
+// A left click on the icon reports EVENT_ACTIVATE, a right click opens the
+// menu and reports 1000 + the id of the chosen entry, and clicking a
+// notification reports EVENT_NOTIFY_CLICK. `poll` pumps the tray's messages, so
+// a program that also runs a window loop keeps calling it.
+//
+// Autostart writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no
+// administrator rights needed); the single-instance lock is a named mutex, so a
+// second copy of the program can exit at once instead of opening a second
+// window.
+
+extern "C":
+    link "shell32"
+    link "advapi32"
+    fn mk_tray_create(tooltip: ptr u8, icon_path: ptr u8) -> i32
+    fn mk_tray_valid() -> i32
+    fn mk_tray_destroy() -> void
+    fn mk_tray_set_tooltip(tooltip: ptr u8) -> i32
+    fn mk_tray_set_icon(icon_path: ptr u8) -> i32
+    fn mk_tray_menu_reset() -> i32
+    fn mk_tray_menu_add(id: i32, label: ptr u8) -> i32
+    fn mk_tray_menu_separator() -> i32
+    fn mk_tray_poll() -> i32
+    fn mk_tray_notify(title: ptr u8, text: ptr u8) -> i32
+    fn mk_autostart_enable(name: ptr u8, command: ptr u8) -> i32
+    fn mk_autostart_disable(name: ptr u8) -> i32
+    fn mk_autostart_enabled(name: ptr u8) -> i32
+    fn mk_instance_acquire(name: ptr u8) -> i32
+    fn mk_instance_release() -> void
+
+// What `poll` reports when nothing happened.
+pub const EVENT_NONE: i32 = 0
+// A left click on the icon.
+pub const EVENT_ACTIVATE: i32 = 1
+// A click on a notification.
+pub const EVENT_NOTIFY_CLICK: i32 = 2
+// Menu entries report 1000 + their id.
+pub const MENU_BASE: i32 = 1000
+
+// The event value of menu entry `id`.
+pub fn menu_event(id: i32) -> i32:
+    return MENU_BASE + id
+
+// The menu id inside an event, or 0 when the event was not a menu choice.
+pub fn menu_id(event: i32) -> i32:
+    if event >= MENU_BASE:
+        return event - MENU_BASE
+    return 0
+
+// The icon in the notification area.
+pub struct Tray:
+    active: bool
+
+    // Adds the icon. `icon_path` may be "" for the default application icon.
+    pub fn create(tooltip: str, icon_path: str) -> Tray:
+        return Tray{active = mk_tray_create(tooltip, icon_path) == 1}
+
+    pub fn valid(self) -> bool:
+        return self.active && mk_tray_valid() == 1
+
+    pub fn set_tooltip(self, tooltip: str) -> bool:
+        return mk_tray_set_tooltip(tooltip) == 1
+
+    // Replaces the icon with an .ico file.
+    pub fn set_icon(self, icon_path: str) -> bool:
+        return mk_tray_set_icon(icon_path) == 1
+
+    // Empties the menu; the entries added afterwards are shown on a right click.
+    pub fn clear_menu(self) -> void:
+        mk_tray_menu_reset()
+
+    // Adds a menu entry; `id` is 1..999 and comes back as 1000 + id.
+    pub fn add_item(self, id: i32, label: str) -> bool:
+        return mk_tray_menu_add(id, label) == 1
+
+    pub fn add_separator(self) -> bool:
+        return mk_tray_menu_separator() == 1
+
+    // Raises a Windows 10/11 notification through the tray icon.
+    pub fn notify(self, title: str, text: str) -> bool:
+        return mk_tray_notify(title, text) == 1
+
+    // Pumps the tray messages and returns the next event (EVENT_NONE when
+    // nothing happened).
+    pub fn poll(self) -> i32:
+        return mk_tray_poll()
+
+    // Removes the icon and its menu.
+    pub fn close(self) -> void:
+        if self.active:
+            mk_tray_destroy()
+            self.active = false
+
+// --- autostart -------------------------------------------------------------
+
+// Registers `command` under `name` in the per-user Run key, so Windows starts
+// the program when the user signs in.
+pub fn autostart_enable(name: str, command: str) -> bool:
+    return mk_autostart_enable(name, command) == 1
+
+pub fn autostart_disable(name: str) -> bool:
+    return mk_autostart_disable(name) == 1
+
+pub fn autostart_enabled(name: str) -> bool:
+    return mk_autostart_enabled(name) == 1
+
+// --- single instance -------------------------------------------------------
+
+// True when this is the only running instance for `name`; false when another
+// one already holds the lock (that copy can then exit).
+pub fn single_instance(name: str) -> bool:
+    return mk_instance_acquire(name) == 1
+
+pub fn release_instance() -> void:
+    mk_instance_release()

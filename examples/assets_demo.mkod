@@ -1,0 +1,123 @@
+// assets_demo.mkod - MKOD 1.0.7: std.assets in action.
+//
+//   markk run examples\assets_demo.mkod
+//
+// Loads a glTF 2.0 model and a PNG image, prints what the file says (meshes,
+// materials, the node hierarchy, the animation clip), loads the same model
+// again on a worker thread while the main thread keeps going, and then draws
+// the model in a window on every backend that can start: the glTF primitive
+// becomes a std.gfx3d mesh, the image becomes its texture, and the node's world
+// matrix is the model matrix of the draw.
+//
+// The fixtures live in examples\data (quad.gltf + checker.png); `--data <dir>`
+// points the demo at another folder. The window closes itself after 180 frames.
+import std.io
+import std.args
+import std.fs
+import std.assets as assets
+import std.gfx3d as g3d
+
+fn find_data() -> str:
+    for dir in ["examples\\data", "..\\examples\\data", "tests\\std\\data", "..\\tests\\std\\data"]:
+        if fs.exists(dir + "\\quad.gltf") && fs.exists(dir + "\\checker.png"):
+            return dir
+    return ""
+
+fn print_material(material: assets.Material) -> void:
+    let color = material.color()
+    let emissive = material.emissive()
+    print_line("  material '{material.name()}' colour=({color[0]}, {color[1]}, {color[2]}, {color[3]}) metallic={material.metallic()} roughness={material.roughness()}")
+    print_line("    emissive=({emissive[0]}, {emissive[1]}, {emissive[2]}) alpha_mode={material.alpha_mode()} double_sided={material.double_sided()}")
+    print_line("    base colour texture: {material.texture(assets.SLOT_BASE_COLOR)}")
+
+fn main() -> i32:
+    var data = args.option("--data")
+    if data.len() == 0:
+        data = find_data()
+    if data.len() == 0:
+        print_line("assets_demo: no fixtures found (run it from the MKOD folder, or pass --data <dir>)")
+        return 1
+
+    // --- an image ------------------------------------------------------------
+    var image = assets.Image.load(data + "\\checker.png")
+    if !image.valid():
+        print_line("cannot load the image: {assets.last_error()}")
+        return 1
+    print_line("image: {image.width}x{image.height}, {image.channels()} channels, pixel(0,0)=0x{image.pixel(0, 0)}")
+
+    // --- a model -------------------------------------------------------------
+    var model = assets.Model.load(data + "\\quad.gltf")
+    if !model.valid():
+        print_line("cannot load the model: {assets.last_error()}")
+        return 1
+    print_line("model: {model.path()} ({model.generator()})")
+    print_line("  meshes={model.mesh_count()} materials={model.material_count()} nodes={model.node_count()} animations={model.animation_count()} images={model.image_count()}")
+    var mesh = model.mesh(0)
+    let bounds = mesh.bounds()
+    print_line("  mesh '{mesh.name()}': {mesh.vertex_count()} vertices, {mesh.triangle_count()} triangles, bounds=({bounds[0]}, {bounds[1]}, {bounds[2]})..({bounds[3]}, {bounds[4]}, {bounds[5]})")
+    for i in 0..model.material_count() - 1:
+        print_material(model.material(i))
+    for i in 0..model.node_count() - 1:
+        var node = model.node(i)
+        let world = node.world()
+        print_line("  node '{node.name()}' parent={node.parent()} mesh={node.mesh()} world position=({world[12]}, {world[13]}, {world[14]})")
+    for i in 0..model.animation_count() - 1:
+        var animation = model.animation(i)
+        print_line("  animation '{animation.name()}': {animation.duration()} s, {animation.channels()} channels")
+
+    // --- the same model on a worker thread -----------------------------------
+    var job = assets.Job.model_async(data + "\\quad.gltf")
+    var polls = 0
+    while job.pending():
+        polls += 1
+    if job.ready():
+        var loaded = job.take_model()
+        print_line("async: model ready after {polls} polls, {loaded.mesh(0).vertex_count()} vertices")
+        loaded.close()
+    else:
+        print_line("async: load failed: {job.error()}")
+    job.close()
+
+    // --- draw it -------------------------------------------------------------
+    if !g3d.available("auto"):
+        print_line("no 3D backend on this machine; skipping the window")
+        image.close()
+        model.close()
+        return 0
+
+    var device = g3d.Device.open_window(640, 480, "MKOD 1.0.7 - assets demo")
+    if !device.valid():
+        print_line("could not open a window: {device.last_error()}")
+        image.close()
+        model.close()
+        return 1
+    print_line("backend {device.backend_name()} on {device.info()}")
+    var gfxMesh = mesh.to_gfx(device)
+    var texture = image.to_texture(device)
+    if !gfxMesh.valid() || !texture.valid():
+        print_line("could not upload the mesh or the texture: {device.last_error()}")
+        device.close()
+        image.close()
+        model.close()
+        return 1
+
+    device.light(0.4, 0.6, -1.0, 0.25, 1.0, 1.0, 1.0, 1.0)
+    device.tint(1.0, 1.0, 1.0)
+    device.camera(1.5, 2.5, 6.0, 1.5, 2.5, 3.0, 55.0, 0.0, 0.1, 100.0)
+    var frame = 0
+    while frame < 180 && !device.closed():
+        device.begin(g3d.rgb(18, 22, 34))
+        model.node(0).apply(device)
+        device.draw(gfxMesh, texture)
+        device.end()
+        if device.pump():
+            break
+        frame += 1
+    print_line("drew {frame} frames of the glTF model")
+
+    gfxMesh.close()
+    texture.close()
+    device.close()
+    image.close()
+    model.close()
+    return 0

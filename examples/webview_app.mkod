@@ -1,0 +1,60 @@
+// webview_app.mkod - a web UI in a WebView2 window of its own (std.webview).
+//
+// The page has a counter and two buttons. Every click is a message to the
+// program, which keeps the count and answers with the new value; "quit" ends
+// the program. The page sends "inc" once when it loads, so the window shows a
+// round trip immediately.
+//
+// The window belongs to this program: its title, its icon, its size and the
+// DevTools window (F12) are the program's own, and the page is rendered by the
+// WebView2 runtime embedded in the process. `webview.WebView.open("https://...")`
+// opens a real site in the same kind of window.
+//
+// Usage: webview_app
+//
+// Expected output:
+//   url=about:blank
+//   message=inc
+//   count=<n>
+import std.io
+import std.webview
+
+fn app_page() -> str:
+    return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">" +
+        "<title>MKOD webview</title>\n<style>" +
+        "body{{font-family:Segoe UI,sans-serif;margin:2rem;}}" +
+        "button{{font-size:1.1rem;margin-right:.5rem;}}" +
+        "#count{{font-size:2.5rem;margin:.4rem 0;}}</style>\n</head>\n<body>\n" +
+        "<h1>MKOD webview</h1>\n<p id=\"count\">0</p>\n" +
+        "<button onclick=\"mkod.send('inc')\">+1</button>\n" +
+        "<button onclick=\"mkod.send('quit')\">quit</button>\n" +
+        "<script>\n" +
+        "  mkod.onMessage(function (text) {{ " +
+        "document.getElementById(\"count\").textContent = text; }});\n" +
+        "  mkod.send(\"inc\");\n" +
+        "</script>\n</body></html>\n"
+
+fn main() -> i32:
+    if !webview.available():
+        io.print_line("webview unavailable")
+        return 1
+    let view = webview.WebView.from_html(app_page(), 520, 360)
+    if !view.valid():
+        io.print_line("webview unavailable")
+        return 1
+    io.print_line("url=" + view.url())
+    var count = 0
+    var running = true
+    while running && view.running():
+        let text = view.poll(30)
+        if text.len() == 0:
+            continue
+        io.print_line("message=" + text)
+        if text == "inc":
+            count = count + 1
+            view.send(count as str)
+        elif text == "quit":
+            running = false
+    io.print_line("count={count}")
+    view.close()
+    return 0

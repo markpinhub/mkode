@@ -1,0 +1,139 @@
+// std/db.mkod - MKOD standard library: embedded key/value database.
+//
+// The store is an append-only log of tab-separated records:
+//   K <base64 key> <base64 value>   - put/replace
+//   D <base64 key>                  - delete (tombstone)
+// `open` replays the log into memory, every mutation appends one record (durable
+// without a flush), `flush` compacts the log to one record per live key and
+// `close` flushes and forgets the contents. Base64 keeps arbitrary UTF-8 keys and
+// values - tabs, newlines and NULs included - unambiguous.
+
+import std.fs
+import std.compress
+
+pub struct Db:
+    path: str
+    key_list: [str]
+    value_list: [str]
+
+    // Opens (or creates) the database at `path` and replays its log.
+    pub fn open(path: str) -> Db:
+        var keys: [str]
+        var values: [str]
+        var db = Db{path = path, key_list = keys, value_list = values}
+        db.load()
+        return db
+
+    fn load(self) -> void:
+        if self.path.len() == 0:
+            return
+        if !fs.exists(self.path):
+            return
+        let text = fs.read_text(self.path)
+        for raw in text.lines():
+            let line = raw.trim()
+            if line.len() == 0:
+                continue
+            let parts = line.split("\t")
+            if parts.len() < 2:
+                continue
+            if parts[0] == "K":
+                var value: str = ""
+                if parts.len() > 2:
+                    value = compress.decode_base64(parts[2])
+                self.assign(compress.decode_base64(parts[1]), value)
+            else:
+                if parts[0] == "D":
+                    self.forget(compress.decode_base64(parts[1]))
+
+    fn assign(self, key: str, value: str) -> void:
+        let index = self.key_list.index_of(key)
+        if index < 0:
+            self.key_list.push(key)
+            self.value_list.push(value)
+        else:
+            self.value_list[index] = value
+
+    fn forget(self, key: str) -> bool:
+        let index = self.key_list.index_of(key)
+        if index < 0:
+            return false
+        self.key_list.remove_at(index)
+        self.value_list.remove_at(index)
+        return true
+
+    fn persist(self, line: str) -> bool:
+        if self.path.len() == 0:
+            return true
+        return fs.append_text(self.path, line)
+
+    // Inserts or replaces a value and appends the record to the log.
+    pub fn put(self, key: str, value: str) -> bool:
+        self.assign(key, value)
+        var line: str = "K\t"
+        line += compress.encode_base64(key)
+        line += "\t"
+        line += compress.encode_base64(value)
+        line += "\n"
+        return self.persist(line)
+
+    // Value for `key`, or "" when the key is absent.
+    pub fn get(self, key: str) -> str:
+        let index = self.key_list.index_of(key)
+        if index < 0:
+            return ""
+        return self.value_list[index]
+
+    pub fn get_or(self, key: str, fallback: str) -> str:
+        let index = self.key_list.index_of(key)
+        if index < 0:
+            return fallback
+        return self.value_list[index]
+
+    pub fn has(self, key: str) -> bool:
+        return self.key_list.index_of(key) >= 0
+
+    // Removes a key and appends a tombstone; false when the key was absent.
+    pub fn remove(self, key: str) -> bool:
+        if !self.forget(key):
+            return false
+        var line: str = "D\t"
+        line += compress.encode_base64(key)
+        line += "\n"
+        return self.persist(line)
+
+    pub fn count(self) -> i32:
+        return self.key_list.len()
+
+    // A snapshot of all live keys.
+    pub fn keys(self) -> [str]:
+        return self.key_list.copy()
+
+    // A snapshot of all live values, in key order.
+    pub fn values(self) -> [str]:
+        return self.value_list.copy()
+
+    // Rewrites the log with exactly one record per live key.
+    pub fn flush(self) -> bool:
+        if self.path.len() == 0:
+            return true
+        var text: str = ""
+        var index = 0
+        while index < self.key_list.len():
+            text += "K\t"
+            text += compress.encode_base64(self.key_list[index])
+            text += "\t"
+            text += compress.encode_base64(self.value_list[index])
+            text += "\n"
+            index += 1
+        return fs.write_text(self.path, text)
+
+    pub fn clear(self) -> bool:
+        self.key_list.clear()
+        self.value_list.clear()
+        return self.flush()
+
+    pub fn close(self) -> void:
+        self.flush()
+        self.key_list.clear()
+        self.value_list.clear()

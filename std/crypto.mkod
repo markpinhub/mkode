@@ -1,0 +1,111 @@
+// std/crypto.mkod - MKOD standard library: cryptography helpers backed by
+// Windows CNG (BCrypt): SHA-1/SHA-256/SHA-512, HMAC, PBKDF2 and secure
+// constant-time comparison. Digests are lowercase hex strings.
+
+import std.random as random
+
+extern "C":
+    fn mk_crypto_sha1(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_crypto_sha256(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_crypto_sha512(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_crypto_hmac_sha256(key: ptr u8, key_length: i64, data: ptr u8, data_length: i64, out: ptr) -> i32
+    fn mk_crypto_hmac_sha512(key: ptr u8, key_length: i64, data: ptr u8, data_length: i64, out: ptr) -> i32
+    fn mk_crypto_pbkdf2_sha256(password: ptr u8, password_length: i64, salt: ptr u8,
+                               salt_length: i64, iterations: i32, length: i32, out: ptr) -> i32
+    fn mk_crypto_constant_time_eq(a: ptr u8, b: ptr u8) -> i32
+
+pub fn sha1(text: str) -> str:
+    var out: str = ""
+    if mk_crypto_sha1(text, text.len() as i64, &out) != 1:
+        return ""
+    return out
+
+pub fn sha256(text: str) -> str:
+    var out: str = ""
+    if mk_crypto_sha256(text, text.len() as i64, &out) != 1:
+        return ""
+    return out
+
+pub fn sha512(text: str) -> str:
+    var out: str = ""
+    if mk_crypto_sha512(text, text.len() as i64, &out) != 1:
+        return ""
+    return out
+
+pub fn hmac_sha256(key: str, data: str) -> str:
+    var out: str = ""
+    if mk_crypto_hmac_sha256(key, key.len() as i64, data, data.len() as i64, &out) != 1:
+        return ""
+    return out
+
+pub fn hmac_sha512(key: str, data: str) -> str:
+    var out: str = ""
+    if mk_crypto_hmac_sha512(key, key.len() as i64, data, data.len() as i64, &out) != 1:
+        return ""
+    return out
+
+// PBKDF2-HMAC-SHA256. Returns `length` bytes as lowercase hex ("" on failure).
+pub fn pbkdf2_sha256(password: str, salt: str, iterations: i32, length: i32) -> str:
+    var out: str = ""
+    if mk_crypto_pbkdf2_sha256(password, password.len() as i64, salt, salt.len() as i64,
+                               iterations, length, &out) != 1:
+        return ""
+    return out
+
+// Compares two strings without short-circuiting on the first mismatch.
+pub fn constant_time_eq(a: str, b: str) -> bool:
+    if a.len() != b.len():
+        return false
+    return mk_crypto_constant_time_eq(a, b) == 1
+
+// Binary-safe SHA-256/HMAC over byte arrays.
+pub fn sha256_bytes(data: [u8]) -> str:
+    var out: str = ""
+    if data.len() == 0:
+        if mk_crypto_sha256("", 0, &out) != 1:
+            return ""
+        return out
+    let base: ptr u8 = (&data[0]) as ptr u8
+    if mk_crypto_sha256(base, data.len() as i64, &out) != 1:
+        return ""
+    return out
+
+pub fn hmac_sha256_bytes(key: str, data: [u8]) -> str:
+    var out: str = ""
+    if data.len() == 0:
+        if mk_crypto_hmac_sha256(key, key.len() as i64, "", 0, &out) != 1:
+            return ""
+        return out
+    let base: ptr u8 = (&data[0]) as ptr u8
+    if mk_crypto_hmac_sha256(key, key.len() as i64, base, data.len() as i64, &out) != 1:
+        return ""
+    return out
+
+// Secure random bytes as lowercase hex (BCryptGenRandom).
+pub fn random_hex(count: i32) -> str:
+    return random.secure_hex(count)
+
+// Secure random bytes as a byte array.
+pub fn random_bytes(count: i32) -> [u8]:
+    return random.secure_bytes(count)
+
+// True when a hex digest has the expected length for the algorithm name
+// ("sha1", "sha256", "sha512").
+pub fn is_digest(text: str, algorithm: str) -> bool:
+    let name = algorithm.lower()
+    var expected = 64
+    if name == "sha1":
+        expected = 40
+    elif name == "sha256":
+        expected = 64
+    elif name == "sha512":
+        expected = 128
+    if text.len() != expected:
+        return false
+    let valid_chars = "0123456789abcdefABCDEF"
+    var i = 0
+    while i < text.len():
+        if valid_chars.find(text.substr(i, 1)) < 0:
+            return false
+        i += 1
+    return true

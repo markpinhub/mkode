@@ -1,0 +1,41 @@
+// std/hash.mkod - MKOD standard library: checksums (BCrypt backed).
+
+extern "C":
+    link "bcrypt"
+    fn mk_hash_sha256(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_hash_md5(data: ptr u8, length: i64, out: ptr) -> i32
+    fn mk_hash_file_sha256(path: ptr u8, out: ptr) -> i32
+    fn mk_hash_crc32(data: ptr u8, length: i64) -> i32
+
+pub fn sha256(text: str) -> str:
+    var digest: str = ""
+    if mk_hash_sha256(text, -1, &digest) != 1:
+        return ""
+    return digest
+
+pub fn md5(text: str) -> str:
+    var digest: str = ""
+    if mk_hash_md5(text, -1, &digest) != 1:
+        return ""
+    return digest
+
+pub fn file_sha256(path: str) -> str:
+    var digest: str = ""
+    if mk_hash_file_sha256(path, &digest) != 1:
+        return ""
+    return digest
+
+pub fn crc32(text: str) -> i32:
+    return mk_hash_crc32(text, -1)
+
+// CRC-32 over the first `length` bytes of a string (binary safe - no NUL
+// truncation), so raw buffers returned by other modules can be checksummed.
+pub fn crc32_len(text: str, length: i64) -> i32:
+    return mk_hash_crc32(text, length)
+
+// CRC-32 over a byte array.
+pub fn crc32_bytes(data: [u8]) -> i32:
+    if data.len() == 0:
+        return 0
+    let base: ptr u8 = (&data[0]) as ptr u8
+    return mk_hash_crc32(base, data.len())

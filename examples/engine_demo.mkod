@@ -1,0 +1,162 @@
+// engine_demo.mkod - MKOD 1.0.7: std.engine, the game layer over gfx3d,
+// physics, assets and audio.
+//
+//   markk run examples\engine_demo.mkod
+//
+// A small game loop, all of it in MKOD: a floor and three crates are described
+// by an `engine.Scene` and a `std.physics` world, the simulation runs at a
+// fixed 60 Hz through `engine.FixedStep` whatever the frame rate is, the crates
+// are synced from the physics bodies, an `engine.Camera` orbits the scene (the
+// arrow keys and WASD move it, the left stick of a gamepad works too) and the
+// whole scene is drawn with one `scene.draw(device)` call. It also saves the
+// scene to JSON and loads it back, and prints what happened.
+import std.io
+import std.args
+import std.gfx3d as g3d
+import std.physics as physics
+import std.engine as engine
+
+fn main() -> i32:
+    var wanted = args.option("--backend")
+    var device = g3d.Device.open_window(800, 520, "MKOD 1.0.7 - std.engine")
+    if wanted.len() > 0:
+        device.close()
+        device = g3d.Device.open_window_as(wanted, 800, 520, "MKOD 1.0.7 - std.engine")
+    if !device.valid():
+        print_line("no 3D backend is available on this machine")
+        return 1
+    print_line("backend {device.backend_name()} on {device.info()}")
+
+    let cube = g3d.Mesh.cube(device, 1.0)
+    if !cube.valid():
+        print_line("could not create the cube: {device.last_error()}")
+        device.close()
+        return 1
+
+    // The world: a floor slab and three crates above it.
+    var world = physics.World.create()
+    let floor_body = world.add_solid(0.0, -0.5, 0.0, 6.0, 0.5, 6.0, 0.0)
+    let crate_a = world.add_box(-1.2, 4.0, 0.0, 0.4, 0.4, 0.4, 2.0, 0.15, 0.5, false)
+    let crate_b = world.add_box(0.2, 6.0, 0.3, 0.4, 0.4, 0.4, 2.0, 0.15, 0.5, false)
+    let crate_c = world.add_box(1.4, 5.0, -0.4, 0.4, 0.4, 0.4, 2.0, 0.15, 0.5, false)
+
+    // The scene: the floor plus the three crates, each pointing at its body.
+    var scene = engine.Scene.create()
+    let floor_index = scene.add("floor")
+    scene.set_mesh(floor_index, cube)
+    scene.set_tag(floor_index, "static")
+    scene.set_scale(floor_index, 12.0, 1.0, 12.0)
+    scene.set_position(floor_index, 0.0, -0.5, 0.0)
+    scene.set_body(floor_index, floor_body)
+    for i in 0..2:
+        var name = "crate_a"
+        var body = crate_a
+        if i == 1:
+            name = "crate_b"
+            body = crate_b
+        if i == 2:
+            name = "crate_c"
+            body = crate_c
+        let index = scene.add(name)
+        scene.set_mesh(index, cube)
+        scene.set_tag(index, "crate")
+        scene.set_scale(index, 0.8, 0.8, 0.8)
+        scene.set_body(index, body)
+    print_line("scene: {scene.count()} objects, {scene.find_tag(\"crate\")} first crate, "
+               + "find(crate_b)={scene.find(\"crate_b\")}")
+
+    // A child object hangs from crate_b: it is drawn with the matrix of its
+    // parent, so it follows the crate wherever physics takes it.
+    let marker = scene.add("crate_b_marker")
+    scene.set_mesh(marker, cube)
+    scene.set_scale(marker, 0.3, 0.3, 0.3)
+    scene.set_position(marker, 0.0, 0.9, 0.0)
+    scene.set_parent(marker, scene.find("crate_b"))
+
+    // A component: how fast the marker spins, in degrees per second.
+    let spin = scene.add_component(marker, "spin")
+    scene.set_value(spin, "speed", 180.0)
+    print_line("hierarchy: marker parent={scene.parent_of(marker)}, "
+               + "children of crate_b={scene.children_of(scene.find(\"crate_b\")).len()}, "
+               + "spin={scene.value(spin, \"speed\")} deg/s")
+
+    device.pbr(true)
+    device.light(0.3, -1.0, -0.4, 0.05, 1.0, 0.97, 0.9, 2.4)
+
+    var camera = engine.Camera.create()
+    var input = engine.InputMap.create()
+    input.bind_key("quit", 27)
+    input.bind_key("reset", 82)
+    input.bind_gamepad("reset", 2048)
+    var clock = engine.FixedStep.create(60)
+    var yaw = 30.0
+    var frame = 0
+    while frame < 300 && !device.closed():
+        input.poll()
+        let steps = clock.advance(1.0 / 60.0)
+        var step = 0
+        while step < steps:
+            world.step(clock.step_seconds())
+            step += 1
+        let crates = scene.count()
+        var i = 1
+        while i < crates:
+            scene.sync_from_physics(i, world)
+            i += 1
+        // The marker spins around its parent at the speed of its component.
+        scene.set_rotation(marker, 0.0, scene.value(spin, "speed") * frame / 60.0, 0.0)
+
+        // The camera orbits the crates, and WASD / the arrow keys / the stick
+        // turn it.
+        yaw += 0.6 + input.axis_x(device) * 6.0
+        camera.orbit(0.0, 0.5, 0.0, 7.5, yaw, -12.0)
+        camera.apply(device)
+        device.point_light(0, 0.0, 3.0, 0.0, 5.0, 1.0, 0.8, 0.6, 5.0)
+
+        device.begin(g3d.rgb(10, 12, 18))
+        device.material(0.0, 0.7)
+        device.tint(0.28, 0.3, 0.36)
+        let drawn = scene.draw(device)
+        device.end()
+        if drawn != scene.count():
+            print_line("frame {frame}: drew {drawn} of {scene.count()} objects")
+        if device.pump():
+            break
+        if input.pressed(device, "quit"):
+            break
+        frame += 1
+
+    device.identity()
+    let crate_position = scene.position(scene.find("crate_b"))
+    print_line("ran {frame} frames, {world.body_count()} bodies, crate_b at "
+               + "({crate_position[0]}, {crate_position[1]}, {crate_position[2]})")
+    print_line("fixed step: {clock.step_seconds()} s per step, alpha={clock.alpha()}")
+
+    // The scene round-trips through JSON: positions are saved with the objects.
+    var saved = "engine_demo_scene.json"
+    if scene.save(saved):
+        var loaded = engine.Scene.load(saved)
+        let index = loaded.find("crate_b")
+        print_line("saved and loaded: {loaded.count()} objects, crate_b at y="
+                   + "{loaded.position(index)[1]}, tag={loaded.objects[index].tag}")
+    else:
+        print_line("could not save {saved}")
+
+    // A prefab: crate_b with its marker and the spin component, stamped into
+    // the scene as a copy at (3, 0.5, 3).
+    let prefab = "engine_demo_prefab.json"
+    if scene.save_prefab(scene.find("crate_b"), prefab):
+        let before = scene.count()
+        let copy = scene.spawn_prefab(prefab, 3.0, 0.5, 3.0)
+        let stamped = scene.count() - before
+        let copy_world = scene.world_position(copy)
+        print_line("prefab: stamped {stamped} objects, root index {copy} at "
+                   + "({copy_world[0]}, {copy_world[1]}, {copy_world[2]}), "
+                   + "components={scene.component_count()}")
+    else:
+        print_line("could not save the prefab {prefab}")
+
+    cube.close()
+    world.close()
+    device.close()
+    return 0

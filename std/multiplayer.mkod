@@ -1,0 +1,761 @@
+// std/multiplayer.mkod - MKOD standard library: multiplayer over ENet (MKOD 1.0.7).
+//
+// The transport is ENet (github.com/lsalzman/enet, MIT), vendored in
+// runtime/third_party/enet and compiled into the runtime: a UDP protocol with
+// reliable channels, fragmentation of big messages and congestion control. On
+// top of it this module gives a game what it needs to be a multiplayer game:
+//
+//   * `Host` - a server (a port, a peer per client) or a client (one peer): the
+//     connect / disconnect / receive events, reliable and unreliable sends on a
+//     channel, the round trip time of a peer;
+//   * the wire format - `encode_input`, `encode_state`, `encode_rpc` and the
+//     matching decoders. Every incoming packet is checked before it is used:
+//     the size must be 1 .. 512 bytes, the type must be a known one and the
+//     sender must have the right to send that type (a client may only send its
+//     own input and RPCs, only the server may send a snapshot or a welcome);
+//   * `NetWorld` - the replicated objects of a session: the server stamps a
+//     snapshot every tick, a client keeps the last two snapshots and
+//     interpolates between them, predicts its own object from the input and
+//     reconciles when the authoritative state arrives; RPCs are queued for the
+//     game to read;
+//   * `Lobby` - LAN discovery: the server broadcasts a beacon on UDP 27400, a
+//     client listens for a moment and gets the list of games on the network.
+//
+//   import std.multiplayer as mp
+//
+//   var host = mp.Host.create_server(7777, 8)
+//   var world = mp.NetWorld.create_server()
+//   while true:
+//       let event = host.service(10)
+//       if event.kind == mp.EVENT_RECEIVE:
+//           world.handle(host, event)
+//       world.tick(1.0 / 30.0)
+//       world.send_snapshot(host)
+import std.net as net
+import std.time as time
+
+extern "C":
+    fn mk_mp_last_error(out: ptr) -> void
+    fn mk_mp_host_create(port: i32, max_peers: i32, channels: i32, server: i32,
+                         incoming_bandwidth: i32, outgoing_bandwidth: i32) -> ptr
+    fn mk_mp_host_destroy(host: ptr) -> void
+    fn mk_mp_host_port(host: ptr) -> i32
+    fn mk_mp_connect(host: ptr, address: ptr u8, port: i32, channels: i32) -> i32
+    fn mk_mp_service(host: ptr, timeout_ms: i32) -> i32
+    fn mk_mp_event_kind(host: ptr) -> i32
+    fn mk_mp_event_peer(host: ptr) -> i32
+    fn mk_mp_event_channel(host: ptr) -> i32
+    fn mk_mp_event_size(host: ptr) -> i32
+    fn mk_mp_event_data(host: ptr, out: ptr) -> void
+    fn mk_mp_send(host: ptr, peer: i32, channel: i32, reliable: i32, data: ptr u8, length: i32) -> i32
+    fn mk_mp_broadcast(host: ptr, channel: i32, reliable: i32, data: ptr u8, length: i32) -> i32
+    fn mk_mp_disconnect(host: ptr, peer: i32) -> void
+    fn mk_mp_peer_connected(host: ptr, peer: i32) -> i32
+    fn mk_mp_peer_count(host: ptr) -> i32
+    fn mk_mp_peer_at(host: ptr, slot: i32) -> i32
+    fn mk_mp_peer_rtt(host: ptr, peer: i32) -> i32
+
+// What `Host.service` reports.
+pub const EVENT_NONE: i32 = 0
+pub const EVENT_CONNECT: i32 = 1
+pub const EVENT_DISCONNECT: i32 = 2
+pub const EVENT_RECEIVE: i32 = 3
+
+// The channels a game gets by default: 0 is reliable (welcome, RPCs, joins),
+// 1 is unreliable (input and snapshots - a late one is worthless).
+pub const CHANNEL_RELIABLE: i32 = 0
+pub const CHANNEL_UNRELIABLE: i32 = 1
+pub const CHANNELS: i32 = 2
+
+// The biggest packet the protocol accepts; anything longer is dropped.
+pub const MAX_PACKET: i32 = 512
+
+// Why the last call failed ("" after a success).
+pub fn last_error() -> str:
+    var text: str = ""
+    mk_mp_last_error(&text)
+    return text
+
+// One event of a host: what happened, to which peer, on which channel and - for
+// a received packet - the bytes.
+pub struct Event:
+    kind: i32
+    peer: i32
+    channel: i32
+    size: i32
+    data: str
+
+    pub fn received(self) -> bool:
+        return self.kind == EVENT_RECEIVE
+
+// An ENet host: a server with a port and a peer slot per client, or a client
+// with one peer slot.
+pub struct Host:
+    handle: ptr
+    server: bool
+
+    // A server on `port` that takes up to `max_clients` connections.
+    pub fn create_server(port: i32, max_clients: i32) -> Host:
+        var peers = max_clients
+        if peers < 1:
+            peers = 1
+        return Host{handle = mk_mp_host_create(port, peers + 1, CHANNELS, 1, 0, 0), server = true}
+
+    // A client host; it owns no port until it connects.
+    pub fn create_client() -> Host:
+        return Host{handle = mk_mp_host_create(0, 1, CHANNELS, 0, 0, 0), server = false}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    // The port the host is bound to (useful with port 0: the system picks one).
+    pub fn port(self) -> i32:
+        return mk_mp_host_port(self.handle)
+
+    // Asks to connect to a server; returns the peer id of the pending
+    // connection (-1 on failure) - the EVENT_CONNECT arrives from `service`.
+    pub fn connect(self, address: str, port: i32) -> i32:
+        return mk_mp_connect(self.handle, address, port, CHANNELS)
+
+    // Pumps the host for at most `timeout_ms` and returns what happened.
+    pub fn service(self, timeout_ms: i32) -> Event:
+        let kind = mk_mp_service(self.handle, timeout_ms)
+        if kind <= 0:
+            return Event{kind = EVENT_NONE, peer = -1, channel = 0, size = 0, data = ""}
+        var data: str = ""
+        if kind == EVENT_RECEIVE:
+            mk_mp_event_data(self.handle, &data)
+        return Event{kind = kind, peer = mk_mp_event_peer(self.handle),
+                     channel = mk_mp_event_channel(self.handle),
+                     size = mk_mp_event_size(self.handle), data = data}
+
+    // Sends one packet to one peer; `reliable` asks ENet to retransmit it until
+    // it arrives. False when the peer is gone or the packet is refused.
+    pub fn send(self, peer: i32, channel: i32, reliable: bool, data: str) -> bool:
+        var flag = 0
+        if reliable:
+            flag = 1
+        return mk_mp_send(self.handle, peer, channel, flag, data, data.len()) == 1
+
+    // Sends one packet to every connected peer; returns true when it was queued.
+    pub fn broadcast(self, channel: i32, reliable: bool, data: str) -> bool:
+        var flag = 0
+        if reliable:
+            flag = 1
+        return mk_mp_broadcast(self.handle, channel, flag, data, data.len()) == 1
+
+    pub fn disconnect(self, peer: i32) -> void:
+        mk_mp_disconnect(self.handle, peer)
+
+    pub fn peer_connected(self, peer: i32) -> bool:
+        return mk_mp_peer_connected(self.handle, peer) == 1
+
+    // How many peers are connected right now.
+    pub fn peer_count(self) -> i32:
+        return mk_mp_peer_count(self.handle)
+
+    // The peer id of the `slot`-th connected peer, -1 past the end.
+    pub fn peer_at(self, slot: i32) -> i32:
+        return mk_mp_peer_at(self.handle, slot)
+
+    // The round trip time of a peer in milliseconds, -1 when it is gone.
+    pub fn peer_rtt(self, peer: i32) -> i32:
+        return mk_mp_peer_rtt(self.handle, peer)
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_mp_host_destroy(self.handle)
+            self.handle = null
+
+// --- the wire format --------------------------------------------------------
+// A packet is one line of text: a type letter, then fields separated by "|".
+//   W|<player>|<max_players>      the server welcomes a client
+//   J|<player>                    a player joined (server -> all)
+//   L|<player>                    a player left   (server -> all)
+//   I|<seq>|<x>|<y>|<z>|<yaw>     the input of the sending client
+//   S|<id>,<x>,<y>,<z>,<ry>|...   the state of the world (server -> all)
+//   R|<name>|<args>               a remote call (no "|" inside the name or args)
+// A game adds its own types on top; `allowed` is the gate every packet goes
+// through before a decoder sees it.
+pub const MSG_WELCOME: str = "W"
+pub const MSG_JOIN: str = "J"
+pub const MSG_LEAVE: str = "L"
+pub const MSG_INPUT: str = "I"
+pub const MSG_STATE: str = "S"
+pub const MSG_RPC: str = "R"
+
+// The type letter of a packet ("" when it is empty).
+pub fn packet_type(text: str) -> str:
+    if text.len() < 1:
+        return ""
+    return text.substr(0, 1)
+
+// The first gate: the size and the type must be sane and the sender must have
+// the right to send that type. On a client `from_server` is true and only the
+// server's messages pass; on a server it is false and only what a client may
+// say passes (its input and RPCs).
+pub fn allowed(text: str, from_server: bool) -> bool:
+    if text.len() < 1 || text.len() > MAX_PACKET:
+        return false
+    let kind = packet_type(text)
+    if from_server:
+        if kind == MSG_WELCOME || kind == MSG_JOIN || kind == MSG_LEAVE || kind == MSG_STATE:
+            return true
+        return kind == MSG_RPC
+    if kind == MSG_INPUT || kind == MSG_RPC:
+        return true
+    return false
+
+// The input a client sends every tick: a sequence number (so the server can
+// drop a packet that arrived late) and the movement of the frame.
+pub struct Input:
+    seq: i32
+    x: f64
+    y: f64
+    z: f64
+    yaw: f64
+    valid: bool
+
+pub fn encode_input(seq: i32, x: f64, y: f64, z: f64, yaw: f64) -> str:
+    return "I|{seq}|{x}|{y}|{z}|{yaw}"
+
+pub fn decode_input(text: str) -> Input:
+    var out = Input{seq = 0, x = 0.0, y = 0.0, z = 0.0, yaw = 0.0, valid = false}
+    let parts = text.split("|")
+    if parts.len() != 6 || parts[0] != MSG_INPUT:
+        return out
+    if !parts[1].is_int():
+        return out
+    if !parts[2].is_float() || !parts[3].is_float() || !parts[4].is_float() || !parts[5].is_float():
+        return out
+    out.seq = parts[1].to_i32()
+    out.x = parts[2].to_f64()
+    out.y = parts[3].to_f64()
+    out.z = parts[4].to_f64()
+    out.yaw = parts[5].to_f64()
+    out.valid = true
+    return out
+
+// The welcome: the player number the server gave us and how many players the
+// game takes.
+pub struct Welcome:
+    player: i32
+    max_players: i32
+    valid: bool
+
+pub fn encode_welcome(player: i32, max_players: i32) -> str:
+    return "W|{player}|{max_players}"
+
+pub fn decode_welcome(text: str) -> Welcome:
+    var out = Welcome{player = -1, max_players = 0, valid = false}
+    let parts = text.split("|")
+    if parts.len() != 3 || parts[0] != MSG_WELCOME:
+        return out
+    if !parts[1].is_int() || !parts[2].is_int():
+        return out
+    out.player = parts[1].to_i32()
+    out.max_players = parts[2].to_i32()
+    out.valid = true
+    return out
+
+// A remote call: a name the game knows and its arguments as text.
+pub struct Rpc:
+    name: str
+    args: str
+    sender: i32
+    valid: bool
+
+pub fn encode_rpc(name: str, args: str) -> str:
+    return "R|{name}|{args}"
+
+pub fn decode_rpc(text: str) -> Rpc:
+    var out = Rpc{name = "", args = "", sender = -1, valid = false}
+    let parts = text.split("|")
+    if parts.len() != 3 || parts[0] != MSG_RPC || parts[1].len() == 0:
+        return out
+    out.name = parts[1]
+    out.args = parts[2]
+    out.valid = true
+    return out
+
+// --- replicated objects -----------------------------------------------------
+// One object both sides know: the id the server gave it, where it is and which
+// player drives it (0 = the server).
+pub struct NetObject:
+    id: i32
+    x: f64
+    y: f64
+    z: f64
+    ry: f64
+    owner: i32
+    used: bool
+
+// The state of the world in one packet: "S|id,x,y,z,ry|...".
+pub fn encode_state(objects: [NetObject]) -> str:
+    var text = "S"
+    var i = 0
+    while i < objects.len():
+        if objects[i].used:
+            let o = objects[i]
+            text += "|{o.id},{o.x},{o.y},{o.z},{o.ry}"
+        i += 1
+    return text
+
+// Reads a snapshot; an entry that does not parse is skipped, so a damaged
+// packet loses its bad entries instead of the whole world.
+pub fn decode_state(text: str) -> [NetObject]:
+    var out: [NetObject]
+    let parts = text.split("|")
+    if parts.len() < 1 || parts[0] != MSG_STATE:
+        return out
+    var i = 1
+    while i < parts.len():
+        let fields = parts[i].split(",")
+        if fields.len() == 5:
+            var ok = fields[0].is_int()
+            if !fields[1].is_float() || !fields[2].is_float():
+                ok = false
+            if !fields[3].is_float() || !fields[4].is_float():
+                ok = false
+            if ok:
+                out.push(NetObject{id = fields[0].to_i32(), x = fields[1].to_f64(),
+                                   y = fields[2].to_f64(), z = fields[3].to_f64(),
+                                   ry = fields[4].to_f64(), owner = 0, used = true})
+        i += 1
+    return out
+
+// --- the replicated world ---------------------------------------------------
+// What a session shares: the objects, the players and the RPC queue.
+//
+// Server: `handle` welcomes a peer, gives it a player number, moves the objects
+// its inputs ask for and answers with a snapshot every tick.
+// Client: `handle` takes the welcome and the snapshots, `send_input` sends the
+// input and predicts the local object at once, and a snapshot reconciles the
+// prediction: a small difference is blended away, a big one snaps and counts as
+// a correction. Between two snapshots the game draws `objects`, which
+// `interpolate(alpha)` moves smoothly from the previous snapshot to the last.
+pub struct NetWorld:
+    objects: [NetObject]      // the view the game draws
+    previous: [NetObject]     // the snapshot before the last one
+    current: [NetObject]      // the last snapshot from the server
+    is_server: bool
+    local_player: i32         // 0 on the server, the welcome number on a client
+    max_players: i32
+    local_object: i32         // the object this player drives, -1 when none
+    predicted_x: f64
+    predicted_y: f64
+    predicted_z: f64
+    peer_ids: [i32]           // the peers connected to a server
+    peer_players: [i32]       // the player number of each of them
+    next_player: i32
+    rpcs: [Rpc]
+    snapshots_sent: i32
+    snapshots_received: i32
+    inputs_received: i32
+    packets_rejected: i32
+    corrections: i32
+
+    pub fn create_server(max_players: i32) -> NetWorld:
+        var none: [NetObject]
+        var no_i: [i32]
+        var no_rpc: [Rpc]
+        return NetWorld{objects = none, previous = none, current = none, is_server = true,
+                        local_player = 0, max_players = max_players, local_object = -1,
+                        predicted_x = 0.0, predicted_y = 0.0, predicted_z = 0.0, peer_ids = no_i,
+                        peer_players = no_i, next_player = 1, rpcs = no_rpc, snapshots_sent = 0,
+                        snapshots_received = 0, inputs_received = 0, packets_rejected = 0,
+                        corrections = 0}
+
+    pub fn create_client() -> NetWorld:
+        var none: [NetObject]
+        var no_i: [i32]
+        var no_rpc: [Rpc]
+        return NetWorld{objects = none, previous = none, current = none, is_server = false,
+                        local_player = -1, max_players = 0, local_object = -1, predicted_x = 0.0,
+                        predicted_y = 0.0, predicted_z = 0.0, peer_ids = no_i,
+                        peer_players = no_i, next_player = 1, rpcs = no_rpc, snapshots_sent = 0,
+                        snapshots_received = 0, inputs_received = 0, packets_rejected = 0,
+                        corrections = 0}
+
+    // Adds an object and returns its index. `owner` is the player that drives
+    // it: 0 for the server, 1 .. max_players for the clients.
+    pub fn add(self, id: i32, x: f64, y: f64, z: f64, ry: f64, owner: i32) -> i32:
+        let object = NetObject{id = id, x = x, y = y, z = z, ry = ry, owner = owner, used = true}
+        self.objects.push(object)
+        self.previous.push(object)
+        self.current.push(object)
+        return self.objects.len() - 1
+
+    pub fn count(self) -> i32:
+        return self.objects.len()
+
+    // The index of the object with that id, -1 when there is none.
+    pub fn index_of(self, id: i32) -> i32:
+        var i = 0
+        while i < self.objects.len():
+            if self.objects[i].id == id:
+                return i
+            i += 1
+        return -1
+
+    // Moves an object (both the view and the authoritative copy).
+    pub fn set(self, id: i32, x: f64, y: f64, z: f64, ry: f64) -> void:
+        let i = self.index_of(id)
+        if i < 0:
+            return
+        self.objects[i].x = x
+        self.objects[i].y = y
+        self.objects[i].z = z
+        self.objects[i].ry = ry
+        self.current[i].x = x
+        self.current[i].y = y
+        self.current[i].z = z
+        self.current[i].ry = ry
+
+    // Drops the object with that id from the world (the view, the previous
+    // snapshot and the current one). Returns false when there is no such object.
+    pub fn remove(self, id: i32) -> bool:
+        let i = self.index_of(id)
+        if i < 0:
+            return false
+        self.objects.remove_at(i)
+        self.previous.remove_at(i)
+        self.current.remove_at(i)
+        if self.local_object == i:
+            self.local_object = -1
+        elif self.local_object > i:
+            self.local_object -= 1
+        return true
+
+    // Drops every object a player owns and returns how many went away. A player
+    // who leaves the game takes their avatar with them: the server calls this
+    // when a peer disconnects and every client when it sees the leave packet,
+    // so the world on all sides keeps the same set of objects.
+    pub fn remove_owned(self, player: i32) -> i32:
+        var removed = 0
+        var i = 0
+        while i < self.objects.len():
+            if self.objects[i].owner == player:
+                self.objects.remove_at(i)
+                self.previous.remove_at(i)
+                self.current.remove_at(i)
+                if self.local_object == i:
+                    self.local_object = -1
+                elif self.local_object > i:
+                    self.local_object -= 1
+                removed += 1
+            else:
+                i += 1
+        return removed
+
+    // Which player number a peer got, -1 when it is not one of ours.
+    pub fn player_of(self, peer: i32) -> i32:
+        var i = 0
+        while i < self.peer_ids.len():
+            if self.peer_ids[i] == peer:
+                return self.peer_players[i]
+            i += 1
+        return -1
+
+    // On a client: binds the object this player drives (the one with the
+    // player number of the welcome) and remembers where prediction starts.
+    pub fn bind_local(self) -> i32:
+        var i = 0
+        while i < self.objects.len():
+            if self.objects[i].owner == self.local_player:
+                self.local_object = i
+                self.predicted_x = self.objects[i].x
+                self.predicted_y = self.objects[i].y
+                self.predicted_z = self.objects[i].z
+                return i
+            i += 1
+        return -1
+
+    // --- the server side ----------------------------------------------------
+    // Sends the state of the world to every client (unreliable: a snapshot that
+    // arrives late is worthless).
+    pub fn send_snapshot(self, host: Host) -> bool:
+        if !self.is_server:
+            return false
+        if host.broadcast(CHANNEL_UNRELIABLE, false, encode_state(self.objects)):
+            self.snapshots_sent += 1
+            return true
+        return false
+
+    // Sends a remote call to every client (reliable).
+    pub fn broadcast_rpc(self, host: Host, name: str, args: str) -> bool:
+        if !self.is_server:
+            return false
+        return host.broadcast(CHANNEL_RELIABLE, true, encode_rpc(name, args))
+
+    // --- the client side ----------------------------------------------------
+    // Sends the input of this frame to the server and predicts the local object
+    // at once, so the game does not wait for the answer.
+    pub fn send_input(self, host: Host, peer: i32, seq: i32, dx: f64, dy: f64, dz: f64,
+                      yaw: f64) -> bool:
+        if self.is_server:
+            return false
+        let sent = host.send(peer, CHANNEL_UNRELIABLE, false,
+                             encode_input(seq, dx, dy, dz, yaw))
+        if self.local_object >= 0:
+            self.objects[self.local_object].x += dx
+            self.objects[self.local_object].y += dy
+            self.objects[self.local_object].z += dz
+            self.objects[self.local_object].ry = yaw
+            self.predicted_x = self.objects[self.local_object].x
+            self.predicted_y = self.objects[self.local_object].y
+            self.predicted_z = self.objects[self.local_object].z
+        return sent
+
+    // Sends a remote call to the server (reliable).
+    pub fn send_rpc(self, host: Host, peer: i32, name: str, args: str) -> bool:
+        return host.send(peer, CHANNEL_RELIABLE, true, encode_rpc(name, args))
+
+    // Takes the RPCs that arrived since the last call and empties the queue.
+    pub fn take_rpcs(self) -> [Rpc]:
+        var out: [Rpc]
+        var i = 0
+        while i < self.rpcs.len():
+            out.push(self.rpcs[i])
+            i += 1
+        self.rpcs.clear()
+        return out
+
+    // The slot of a peer in the server tables, -1 when it is unknown.
+    fn peer_slot(self, peer: i32) -> i32:
+        var i = 0
+        while i < self.peer_ids.len():
+            if self.peer_ids[i] == peer:
+                return i
+            i += 1
+        return -1
+
+    // Feeds one event of the host to the world: validates it, applies it and
+    // queues what the game has to look at.
+    pub fn handle(self, host: Host, event: Event) -> void:
+        if event.kind == EVENT_CONNECT:
+            if self.is_server:
+                let player = self.next_player
+                self.next_player += 1
+                self.peer_ids.push(event.peer)
+                self.peer_players.push(player)
+                host.send(event.peer, CHANNEL_RELIABLE, true,
+                          encode_welcome(player, self.max_players))
+                host.broadcast(CHANNEL_RELIABLE, true, "J|{player}")
+            return
+        if event.kind == EVENT_DISCONNECT:
+            if self.is_server:
+                let slot = self.peer_slot(event.peer)
+                if slot >= 0:
+                    let player = self.peer_players[slot]
+                    self.peer_ids.remove_at(slot)
+                    self.peer_players.remove_at(slot)
+                    // The leaver's objects go with the player: a disconnected
+                    // avatar must not stay in the world as a ghost.
+                    self.remove_owned(player)
+                    host.broadcast(CHANNEL_RELIABLE, true, "L|{player}")
+            return
+        if event.kind != EVENT_RECEIVE:
+            return
+        if !allowed(event.data, !self.is_server):
+            self.packets_rejected += 1
+            return
+        let kind = packet_type(event.data)
+        if kind == MSG_WELCOME:
+            let welcome = decode_welcome(event.data)
+            if welcome.valid:
+                self.local_player = welcome.player
+                self.max_players = welcome.max_players
+            else:
+                self.packets_rejected += 1
+            return
+        if kind == MSG_STATE:
+            self.apply_snapshot(decode_state(event.data))
+            return
+        if kind == MSG_LEAVE:
+            // A player left: their objects go away here too, so a client never
+            // keeps drawing an avatar the server has already dropped.
+            if !self.is_server:
+                let parts = event.data.split("|")
+                if parts.len() >= 2 && parts[1].is_int():
+                    self.remove_owned(parts[1].to_i32())
+            return
+        if kind == MSG_INPUT:
+            let input = decode_input(event.data)
+            if !input.valid:
+                self.packets_rejected += 1
+                return
+            let player = self.player_of(event.peer)
+            if player < 0:
+                self.packets_rejected += 1
+                return
+            self.apply_input(player, input)
+            return
+        if kind == MSG_RPC:
+            var rpc = decode_rpc(event.data)
+            if !rpc.valid:
+                self.packets_rejected += 1
+                return
+            // On a server the sender is the player number of the peer; on a
+            // client the only voice is the server, player 0.
+            if self.is_server:
+                rpc.sender = self.player_of(event.peer)
+            else:
+                rpc.sender = 0
+            self.rpcs.push(rpc)
+            return
+
+    // The server moves the object a player drives by what its input asks for.
+    fn apply_input(self, player: i32, input: Input) -> void:
+        self.inputs_received += 1
+        var i = 0
+        while i < self.objects.len():
+            if self.objects[i].owner == player:
+                self.objects[i].x += input.x
+                self.objects[i].y += input.y
+                self.objects[i].z += input.z
+                self.objects[i].ry = input.yaw
+                self.current[i].x = self.objects[i].x
+                self.current[i].y = self.objects[i].y
+                self.current[i].z = self.objects[i].z
+                self.current[i].ry = self.objects[i].ry
+            i += 1
+
+    // A snapshot from the server: the last one becomes the previous one, the new
+    // one becomes the current one and the local object is reconciled with the
+    // prediction.
+    fn apply_snapshot(self, entries: [NetObject]) -> void:
+        self.snapshots_received += 1
+        var i = 0
+        while i < self.current.len():
+            self.previous[i].x = self.current[i].x
+            self.previous[i].y = self.current[i].y
+            self.previous[i].z = self.current[i].z
+            self.previous[i].ry = self.current[i].ry
+            i += 1
+        var e = 0
+        while e < entries.len():
+            let index = self.index_of(entries[e].id)
+            if index >= 0:
+                self.current[index].x = entries[e].x
+                self.current[index].y = entries[e].y
+                self.current[index].z = entries[e].z
+                self.current[index].ry = entries[e].ry
+            e += 1
+        // Reconciliation: the server is right. A small error is blended away
+        // over the next frames, a big one snaps at once.
+        if self.local_object >= 0:
+            let local = self.local_object
+            let dx = self.current[local].x - self.predicted_x
+            let dy = self.current[local].y - self.predicted_y
+            let dz = self.current[local].z - self.predicted_z
+            let error = dx * dx + dy * dy + dz * dz
+            if error > 1.0:
+                self.corrections += 1
+                self.objects[local].x = self.current[local].x
+                self.objects[local].y = self.current[local].y
+                self.objects[local].z = self.current[local].z
+            else:
+                self.objects[local].x = self.current[local].x + dx * 0.8
+                self.objects[local].y = self.current[local].y + dy * 0.8
+                self.objects[local].z = self.current[local].z + dz * 0.8
+            self.objects[local].ry = self.current[local].ry
+            self.predicted_x = self.objects[local].x
+            self.predicted_y = self.objects[local].y
+            self.predicted_z = self.objects[local].z
+
+    // Moves the view from the previous snapshot to the last one: `alpha` 0 is
+    // the previous snapshot, 1 the last. The local object is left alone - it is
+    // predicted, not interpolated.
+    pub fn interpolate(self, alpha: f64) -> void:
+        var a = alpha
+        if a < 0.0:
+            a = 0.0
+        if a > 1.0:
+            a = 1.0
+        var i = 0
+        while i < self.objects.len():
+            if i == self.local_object && !self.is_server:
+                i += 1
+                continue
+            self.objects[i].x = self.previous[i].x + (self.current[i].x - self.previous[i].x) * a
+            self.objects[i].y = self.previous[i].y + (self.current[i].y - self.previous[i].y) * a
+            self.objects[i].z = self.previous[i].z + (self.current[i].z - self.previous[i].z) * a
+            self.objects[i].ry = self.previous[i].ry + (self.current[i].ry - self.previous[i].ry) * a
+            i += 1
+
+// --- the LAN lobby ----------------------------------------------------------
+// A game on the local network announces itself with a UDP beacon on port 27400:
+// "MKODGAME|<name>|<players>|<max_players>|<port>". A client listens for a
+// moment and gets the list of what answered.
+pub const LOBBY_PORT: i32 = 27400
+pub const LOBBY_BEACON: str = "MKODGAME"
+
+// One game the lobby found.
+pub struct LobbyEntry:
+    address: str
+    name: str
+    players: i32
+    max_players: i32
+    port: i32
+
+// The beacon of a server: its name, how many players it has and the port the
+// game itself listens on.
+pub struct Lobby:
+    name: str
+    port: i32
+    players: i32
+    max_players: i32
+    socket: net.UdpSocket
+    last_beacon_ms: i64
+
+    pub fn create(name: str, port: i32, max_players: i32) -> Lobby:
+        return Lobby{name = name, port = port, players = 1, max_players = max_players,
+                     socket = net.UdpSocket.bind("0.0.0.0", 0), last_beacon_ms = 0}
+
+    // Sends a beacon when half a second passed since the last one (call it
+    // every frame); true when it went out.
+    pub fn beacon(self, now_ms: i64) -> bool:
+        if self.socket.port() == 0:
+            return false
+        if now_ms - self.last_beacon_ms < 500:
+            return false
+        self.last_beacon_ms = now_ms
+        let text = "MKODGAME|{self.name}|{self.players}|{self.max_players}|{self.port}"
+        self.socket.send_to("127.0.0.1", LOBBY_PORT, text)
+        self.socket.send_to("255.255.255.255", LOBBY_PORT, text)
+        return true
+
+    pub fn close(self) -> void:
+        self.socket.close()
+
+// Listens for the beacons of the network for `milliseconds` and returns the
+// games it heard from (each one once).
+pub fn discover(milliseconds: i32) -> [LobbyEntry]:
+    var entries: [LobbyEntry]
+    var socket = net.UdpSocket.bind("0.0.0.0", LOBBY_PORT)
+    if socket.port() == 0:
+        return entries
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < milliseconds as i64:
+        var host: str = ""
+        var port: i32 = 0
+        let text = socket.recv_from(&host, &port, 50)
+        if text.len() > 0:
+            let parts = text.split("|")
+            if parts.len() == 5 && parts[0] == LOBBY_BEACON:
+                var ok = parts[2].is_int() && parts[3].is_int() && parts[4].is_int()
+                if ok:
+                    var known = false
+                    var i = 0
+                    while i < entries.len():
+                        if entries[i].address == host && entries[i].port == parts[4].to_i32():
+                            known = true
+                        i += 1
+                    if !known:
+                        entries.push(LobbyEntry{address = host, name = parts[1],
+                                                players = parts[2].to_i32(),
+                                                max_players = parts[3].to_i32(),
+                                                port = parts[4].to_i32()})
+    socket.close()
+    return entries

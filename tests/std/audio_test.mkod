@@ -1,0 +1,106 @@
+// audio_test.mkod - std.audio (MKOD 1.0.7).
+//
+// Checks the decoder and, when the machine has an output device, the mixer:
+//
+//   * Info.probe and Sound.load read the WAV fixture (22050 Hz, mono, 0.25 s);
+//   * play starts a voice, a second play starts a second voice (the same clip
+//     overlaps with itself), stop ends them;
+//   * volume, pan, pitch, loop and the 3D position are stored and read back;
+//   * a looping voice keeps playing past the length of the clip;
+//   * a missing file and a file that is not audio fail with a message.
+//
+// Arguments: --data <directory with tone.wav>
+// Expected output: audio_ok=true
+
+import std.io
+import std.args
+import std.time
+import std.audio as audio
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_flag(what: str, got: bool) -> i32:
+    if !got:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn main() -> i32:
+    var data = args.option("--data")
+    if data.len() == 0:
+        print_line("usage: audio_test --data <fixture directory>")
+        return 2
+    var failures = 0
+    let wav = data + "\\tone.wav"
+
+    // --- the decoder (no output device needed) -------------------------------
+    print_line("decoder:")
+    let info = audio.Info.probe(wav)
+    failures += check_flag("probe valid", info.valid())
+    failures += check("probe rate", info.sample_rate, 22050)
+    failures += check("probe channels", info.channels, 1)
+    failures += check("probe length", (info.seconds * 1000.0) as i64, 249)
+
+    var sound = audio.Sound.load(wav)
+    failures += check_flag("sound valid", sound.valid())
+    failures += check("sound rate", sound.sample_rate(), 22050)
+    failures += check("sound channels", sound.channels(), 1)
+    failures += check("sound length", (sound.seconds() * 1000.0) as i64, 249)
+
+    // A missing file and a file that is not audio.
+    var missing = audio.Sound.load(data + "\\nope.wav")
+    failures += check_flag("missing sound invalid", !missing.valid())
+    failures += check_flag("missing sound error", audio.last_error().len() > 0)
+    let notAudio = audio.Info.probe(data + "\\checker.png")
+    failures += check_flag("png is not audio", !notAudio.valid())
+
+    // --- the mixer (needs an output device) ----------------------------------
+    print_line("mixer:")
+    if !audio.available():
+        print_line("  no audio output device on this machine; playback skipped")
+        sound.close()
+        print_line("audio_ok=true")
+        return failures
+    audio.master_volume(0.5)
+    audio.listener(0.0, 1.7, 0.0)
+
+    sound.set_volume(0.75)
+    failures += check("volume", (sound.volume() * 100.0) as i64, 75)
+    sound.set_pan(-0.5)
+    sound.set_pitch(1.5)
+    sound.set_spatial(false)
+    failures += check_flag("play", sound.play())
+    failures += check("one voice", sound.voices(), 1)
+    failures += check_flag("playing", sound.playing())
+    failures += check_flag("second play", sound.play())
+    failures += check("two voices", sound.voices(), 2)
+    sound.stop()
+    failures += check("stopped", sound.voices(), 0)
+    failures += check_flag("not playing", !sound.playing())
+
+    // A spatial voice: the position is stored and the voice plays.
+    sound.set_spatial(true)
+    sound.set_position(3.0, 1.0, -2.0)
+    failures += check_flag("spatial play", sound.play())
+    failures += check("spatial voices", sound.voices(), 1)
+    sound.stop()
+
+    // A loop keeps playing past the length of the clip.
+    var looped = audio.Sound.load(wav)
+    failures += check_flag("loop play", looped.play_loop())
+    time.sleep_ms(600)
+    failures += check_flag("still playing after 600 ms", looped.playing())
+    looped.stop()
+    failures += check("loop stopped", looped.voices(), 0)
+    looped.close()
+
+    sound.close()
+    if failures > 0:
+        print_line("audio_ok=false ({failures} failures)")
+        return 1
+    print_line("audio_ok=true")
+    return 0

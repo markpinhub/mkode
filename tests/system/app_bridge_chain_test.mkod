@@ -1,0 +1,65 @@
+// app_bridge_chain_test.mkod - MKOD 1.0.7 regression: the page and the host
+// must not lose a message while the program drains the window's own events.
+//
+// `App.run` pumps the page messages and then drains the informational events
+// (navigating, navigated, title, script, ...) with `next_event`, which pumps the
+// window too. A page message that arrives while draining used to be thrown away
+// with the informational events, so the page's `invoke` never got its answer and
+// the program waited forever. The page here runs 200 `invoke`s one after another -
+// each answer starts the next one - so a single lost message breaks the chain
+// (each answer also pushes a `script` event into the host queue: draining it is
+// the window a page message used to fall into).
+//
+// Expected output: app_chain_ok=true (or app_skipped=true).
+import std.io
+import std.time
+import std.app as app
+
+let chain_length = 200
+
+fn echo(payload: str) -> str:
+    return "echo:" + payload
+
+fn page() -> str:
+    return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>app chain</title>" +
+        "</head>\n<body><p id=\"out\">starting</p>\n<script>\n" +
+        "  var total = {chain_length};\n" +
+        "  function step(n) {{\n" +
+        "    mkod.invoke(\"echo\", \"n\" + n).then(function (r) {{\n" +
+        "      if (r !== \"echo:n\" + n) {{ mkod.emit(\"chain-bad\", \"round \" + n + \" got \" + r); return; }}\n" +
+        "      if (n + 1 < total) {{ step(n + 1); }} else {{ mkod.emit(\"chain-done\", \"\" + total); }}\n" +
+        "    }}, function (e) {{ mkod.emit(\"chain-bad\", \"round \" + n + \" failed: \" + e.message); }});\n" +
+        "  }}\n" +
+        "  step(0);\n" +
+        "</script>\n</body></html>\n"
+
+fn main() -> i32:
+    if !app.available():
+        print_line("app_skipped=true (no WebView2 runtime)")
+        return 0
+    var application = app.App.create_page("mkod_app_chain_test", "MKOD app chain", page(), 420, 320, true)
+    if !application.valid():
+        print_line("app_chain_ok=false (the window failed: {application.last_error()})")
+        return 1
+    application.allow("echo")
+    application.command("echo", echo)
+    var done = ""
+    var failed = ""
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < 30000:
+        if application.run(50) == 0:
+            break
+        let event = application.next_event(0)
+        if event.kind == "chain-done":
+            done = event.payload
+        elif event.kind == "chain-bad":
+            failed = event.payload
+        if done.len() > 0 && failed.len() == 0:
+            break
+    application.close()
+    print_line("chain_done={done} failed={failed}")
+    let ok = done == "{chain_length}" && failed.len() == 0
+    print_line("app_chain_ok={ok}")
+    if ok:
+        return 0
+    return 1

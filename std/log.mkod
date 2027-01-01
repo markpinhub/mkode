@@ -1,0 +1,39 @@
+// std/log.mkod - MKOD standard library: timestamped logging.
+//
+// A logger writes "YYYY-MM-DD HH:MM:SS message" lines to a file (and mirrors
+// them to the console when `echo` is enabled).
+
+import std.io
+import std.time
+import std.fs
+
+pub struct Logger:
+    path: str
+    echo: bool
+
+    pub fn create(path: str) -> Logger:
+        return Logger{path = path, echo = false}
+
+    pub fn create_echo(path: str) -> Logger:
+        return Logger{path = path, echo = true}
+
+    pub fn info(self, message: str) -> void:
+        let line = "{time.now_text()} INFO  {message}"
+        fs.append_text(self.path, line + "\n")
+        if self.echo:
+            print_line(line)
+
+    pub fn warn(self, message: str) -> void:
+        let line = "{time.now_text()} WARN  {message}"
+        fs.append_text(self.path, line + "\n")
+        if self.echo:
+            print_line(line)
+
+    pub fn error(self, message: str) -> void:
+        let line = "{time.now_text()} ERROR {message}"
+        fs.append_text(self.path, line + "\n")
+        if self.echo:
+            print_line(line)
+
+    pub fn clear(self) -> bool:
+        return fs.write_text(self.path, "")

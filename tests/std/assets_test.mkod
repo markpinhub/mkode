@@ -1,0 +1,489 @@
+// assets_test.mkod - std.assets (MKOD 1.0.7).
+//
+// Checks the two loaders and the asynchronous jobs against the fixtures in
+// tests\std\data:
+//
+//   * images   - PNG decode, pixel values, decode from memory, save_png and
+//                the error of a file that is not an image;
+//   * models   - a glTF 2.0 file: primitives (vertices, indices, bounds,
+//                normals), the material (colour, metallic, roughness, emissive,
+//                alpha mode, texture URI), the node hierarchy and the world
+//                matrices, the animation clip, the image of the file, an
+//                embedded data: URI image, and the error of a missing file;
+//   * animation - the keyframes of the clip (track, path, interpolation, keys),
+//                a player that samples it: the pose of a node over time,
+//                looping, speed, stopping and a cross-fade between clips;
+//   * async    - a model and an image loaded on a worker thread, and a job that
+//                fails;
+//   * gfx3d    - `Mesh.to_gfx` and `Image.to_texture` drawn on every backend
+//                that can start, with the pixels read back.
+//
+// Arguments: --data <directory with the fixtures>
+// Expected output: assets_ok=true
+
+import std.io
+import std.args
+import std.fs
+import std.assets as assets
+import std.gfx3d as g3d
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_text(what: str, got: str, want: str) -> i32:
+    if got != want:
+        print_line("    {what}: got '{got}' want '{want}'")
+        return 1
+    return 0
+
+fn check_flag(what: str, got: bool) -> i32:
+    if !got:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+// Compares the red, green and blue channels of a 0xAARRGGBB pixel.
+fn near(got: i64, r: i32, g: i32, b: i32, tolerance: i32) -> bool:
+    if got < 0:
+        return false
+    let gr = ((got >> 16) & 255) as i32
+    let gg = ((got >> 8) & 255) as i32
+    let gb = (got & 255) as i32
+    if gr - r > tolerance || r - gr > tolerance:
+        return false
+    if gg - g > tolerance || g - gg > tolerance:
+        return false
+    if gb - b > tolerance || b - gb > tolerance:
+        return false
+    return true
+
+fn check_pixel(what: str, got: i64, r: i32, g: i32, b: i32) -> i32:
+    if !near(got, r, g, b, 3):
+        print_line("    {what}: got {got} want about rgb({r}, {g}, {b})")
+        return 1
+    return 0
+
+fn test_images(data: str, work: str) -> i32:
+    print_line("images:")
+    var failures = 0
+    let png = data + "\\checker.png"
+    var image = assets.Image.load(png)
+    failures += check_flag("png valid", image.valid())
+    failures += check("png width", image.width, 4)
+    failures += check("png height", image.height, 4)
+    failures += check("png channels", image.channels(), 4)
+    failures += check("png red pixel", image.pixel(0, 0), 4291322930)    // 0xFFC86432
+    failures += check("png blue pixel", image.pixel(3, 3), 4278850590)   // 0xFF0A141E
+    failures += check("png out of range", image.pixel(4, 0), -1)
+
+    // Decoding from memory gives the same pixels.
+    let bytes = fs.read_bytes(png)
+    failures += check_flag("png bytes read", bytes.len() > 0)
+    var memory = assets.Image.decode(bytes)
+    failures += check_flag("memory image valid", memory.valid())
+    failures += check("memory pixel", memory.pixel(1, 2), 4291322930)
+
+    // save_png round trip.
+    let copy = work + "\\assets_copy.png"
+    failures += check_flag("save_png", image.save_png(copy))
+    var reloaded = assets.Image.load(copy)
+    failures += check_flag("reloaded valid", reloaded.valid())
+    failures += check("reloaded pixel", reloaded.pixel(2, 1), 4278850590)
+    failures += check_flag("reloaded file written", fs.size(copy) > 0)
+
+    // A file that is not an image fails and says why.
+    var broken = assets.Image.load(data + "\\quad.gltf")
+    failures += check_flag("broken image invalid", !broken.valid())
+    failures += check_flag("broken image error", assets.last_error().len() > 0)
+
+    // The same image as a std.gfx3d texture on every backend that can start.
+    for name in ["dx11", "dx12", "vulkan", "opengl"]:
+        if !g3d.available(name):
+            print_line("  backend {name}: unavailable, skipped")
+            continue
+        let device = g3d.Device.open_as(name, 64, 64)
+        if !device.valid():
+            failures += check_flag("device {name}", false)
+            continue
+        let texture = image.to_texture(device)
+        failures += check_flag("texture {name}", texture.valid())
+        texture.close()
+        device.close()
+    image.close()
+    memory.close()
+    reloaded.close()
+    return failures
+
+
+fn test_model(data: str) -> i32:
+    print_line("model:")
+    var failures = 0
+    var model = assets.Model.load(data + "\\quad.gltf")
+    failures += check_flag("model valid", model.valid())
+    if !model.valid():
+        print_line("    last_error: {assets.last_error()}")
+        return failures
+    failures += check("mesh count", model.mesh_count(), 1)
+    failures += check("material count", model.material_count(), 1)
+    failures += check("node count", model.node_count(), 2)
+    failures += check("root count", model.root_count(), 1)
+    failures += check("root index", model.root(0), 0)
+    failures += check("animation count", model.animation_count(), 1)
+    failures += check("image count", model.image_count(), 1)
+    failures += check_text("generator", model.generator(), "MKOD test fixture")
+    failures += check_flag("path", model.path().ends_with("quad.gltf"))
+
+    var mesh = model.mesh(0)
+    failures += check_text("mesh name", mesh.name(), "Quad")
+    failures += check("vertex count", mesh.vertex_count(), 4)
+    failures += check("index count", mesh.index_count(), 6)
+    failures += check("triangle count", mesh.triangle_count(), 2)
+    failures += check("mesh material", mesh.material(), 0)
+    failures += check_flag("not skinned", !mesh.skinned())
+    let bounds = mesh.bounds()
+    failures += check("bounds min x", (bounds[0] * 1000.0) as i64, 0)
+    failures += check("bounds max x", (bounds[3] * 1000.0) as i64, 1000)
+    failures += check("bounds max y", (bounds[4] * 1000.0) as i64, 1000)
+    failures += check("bounds max z", (bounds[5] * 1000.0) as i64, 0)
+    let positions = mesh.positions()
+    failures += check("position 1 x", (positions[3] * 1000.0) as i64, 1000)
+    failures += check("position 3 y", (positions[10] * 1000.0) as i64, 1000)
+    let normals = mesh.normals()
+    failures += check("normal z", (normals[2] * 1000.0) as i64, 1000)
+    let uvs = mesh.uvs()
+    failures += check("uv 1 v", (uvs[3] * 1000.0) as i64, 1000)
+    let indices = mesh.indices()
+    failures += check("index 2", indices[2], 2)
+    failures += check("index 5", indices[5], 3)
+
+
+    var material = model.material(0)
+    failures += check_text("material name", material.name(), "Red")
+    let color = material.color()
+    failures += check("base red", (color[0] * 1000.0) as i64, 1000)
+    failures += check("base green", (color[1] * 1000.0) as i64, 0)
+    failures += check("base alpha", (color[3] * 1000.0) as i64, 1000)
+    failures += check("metallic", (material.metallic() * 1000.0) as i64, 250)
+    failures += check("roughness", (material.roughness() * 1000.0) as i64, 750)
+    let emissive = material.emissive()
+    failures += check("emissive red", (emissive[0] * 1000.0) as i64, 500)
+    failures += check("emissive green", (emissive[1] * 1000.0) as i64, 250)
+    failures += check("alpha mode", material.alpha_mode(), assets.ALPHA_MASK)
+    failures += check("alpha cutoff", (material.alpha_cutoff() * 1000.0) as i64, 400)
+    failures += check_flag("double sided", material.double_sided())
+    failures += check("base colour image", material.image(assets.SLOT_BASE_COLOR), 0)
+    failures += check_flag("texture path",
+                           material.texture(assets.SLOT_BASE_COLOR).ends_with("checker.png"))
+    failures += check_text("normal slot", material.texture(assets.SLOT_NORMAL), "")
+    failures += check("normal image", material.image(assets.SLOT_NORMAL), -1)
+
+    var node = model.node(0)
+    failures += check_text("node name", node.name(), "QuadNode")
+    failures += check("node parent", node.parent(), -1)
+    failures += check("node mesh", node.mesh(), 0)
+    failures += check("node primitives", node.primitives(), 1)
+    failures += check("node children", node.child_count(), 1)
+    failures += check("node child", node.child(0), 1)
+    failures += check("node skin", node.skin(), -1)
+    let world = node.world()
+    failures += check("world x", (world[12] * 1000.0) as i64, 1000)
+    failures += check("world y", (world[13] * 1000.0) as i64, 2000)
+    failures += check("world z", (world[14] * 1000.0) as i64, 3000)
+    var child = model.node(1)
+    failures += check_text("child name", child.name(), "Child")
+    failures += check("child parent", child.parent(), 0)
+    failures += check("child mesh", child.mesh(), -1)
+    let childWorld = child.world()
+    failures += check("child world x", (childWorld[12] * 1000.0) as i64, 1000)
+    failures += check("child world y", (childWorld[13] * 1000.0) as i64, 2000)
+    failures += check("child world z", (childWorld[14] * 1000.0) as i64, 8000)
+
+    var animation = model.animation(0)
+    failures += check_text("animation name", animation.name(), "Spin")
+    failures += check("animation duration", (animation.duration() * 1000.0) as i64, 2000)
+    failures += check("animation channels", animation.channels(), 1)
+
+    var imageRef = model.image(0)
+    failures += check_text("image name", imageRef.name(), "checker")
+    failures += check_flag("image path", imageRef.path().ends_with("checker.png"))
+    failures += check("file image has no bytes", imageRef.bytes().len(), 0)
+    var decoded = imageRef.decode()
+    failures += check_flag("decoded valid", decoded.valid())
+    failures += check("decoded pixel", decoded.pixel(0, 0), 4291322930)
+    decoded.close()
+    model.close()
+
+    // The image stored inside the file as a data: URI.
+    var embedded = assets.Model.load(data + "\\embedded.gltf")
+    failures += check_flag("embedded valid", embedded.valid())
+    if embedded.valid():
+        var embeddedImage = embedded.image(0)
+        failures += check_text("embedded path empty", embeddedImage.path(), "")
+        failures += check_flag("embedded bytes", embeddedImage.bytes().len() > 0)
+        var embeddedDecoded = embeddedImage.decode()
+        failures += check_flag("embedded decode", embeddedDecoded.valid())
+        failures += check("embedded pixel", embeddedDecoded.pixel(3, 0), 4278850590)
+        embeddedDecoded.close()
+        embedded.close()
+
+    // A missing file fails and says why.
+    var missing = assets.Model.load(data + "\\does_not_exist.gltf")
+    failures += check_flag("missing model invalid", !missing.valid())
+    failures += check_flag("missing model error", assets.last_error().len() > 0)
+    return failures
+
+
+fn check_near(what: str, got: f64, want: f64) -> i32:
+    var diff = got - want
+    if diff < 0.0:
+        diff = -diff
+    if diff > 0.01:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn abs_val(value: f64) -> f64:
+    if value < 0.0:
+        return -value
+    return value
+
+// The clip of the fixture: one rotation channel on node 0 with two linear keys
+// - the rest rotation at 0 s and a quarter turn about Z at 2 s. Node 0 keeps
+// its own translation (1, 2, 3) because the clip drives only the rotation, and
+// the child stays 5 units along Z.
+fn test_animation(data: str) -> i32:
+    print_line("animation:")
+    var failures = 0
+    var model = assets.Model.load(data + "\\quad.gltf")
+    if !model.valid():
+        return check_flag("animation model", false)
+    var clip = model.animation(0)
+    failures += check("track count", clip.track_count(), 1)
+    failures += check("track node", clip.track_node(0), 0)
+    failures += check("track path", clip.track_path(0), assets.PATH_ROTATION)
+    failures += check("track interpolation", clip.track_interpolation(0),
+                      assets.INTERPOLATION_LINEAR)
+    failures += check("track keys", clip.track_key_count(0), 2)
+    failures += check_near("key 0 time", clip.track_key_time(0, 0), 0.0)
+    failures += check_near("key 1 time", clip.track_key_time(0, 1), 2.0)
+    let first = clip.track_key_value(0, 0)
+    failures += check("key 0 values", first.len(), 4)
+    failures += check_near("key 0 w", first[3], 1.0)
+    let second = clip.track_key_value(0, 1)
+    failures += check_near("key 1 z", second[2], 0.7071)
+    failures += check_near("key 1 w", second[3], 0.7071)
+    failures += check("no track 1 node", clip.track_node(1), -1)
+    failures += check("no track 1 path", clip.track_path(1), -1)
+
+    var player = model.player()
+    failures += check_flag("player valid", player.valid())
+    failures += check("player clip before play", player.clip(), -1)
+    failures += check_near("player duration before play", player.duration(), 0.0)
+    failures += check_flag("player play", player.play(0, 0.0))
+    failures += check("player clip", player.clip(), 0)
+    failures += check_near("player duration", player.duration(), 2.0)
+    failures += check_flag("player not blending", !player.blending())
+    failures += check("player from clip", player.from_clip(), -1)
+
+    // At the first key the pose is the rest pose: node 0 has the identity
+    // rotation and its translation (1, 2, 3), and the child keeps (1, 2, 8).
+    let rest = player.node_matrix(0)
+    failures += check_near("rest m00", rest[0], 1.0)
+    failures += check_near("rest m11", rest[5], 1.0)
+    failures += check_near("rest m22", rest[10], 1.0)
+    failures += check_near("rest m01", rest[1], 0.0)
+    failures += check_near("rest x", rest[12], 1.0)
+    failures += check_near("rest y", rest[13], 2.0)
+    failures += check_near("rest z", rest[14], 3.0)
+    let restChild = player.node_matrix(1)
+    failures += check_near("rest child z", restChild[14], 8.0)
+
+    // Halfway through the quarter turn the rotation is 45 degrees about Z, and
+    // the clip leaves the translation of the node alone.
+    player.update(1.0)
+    failures += check_near("time after 1 s", player.time(), 1.0)
+    let half = player.node_matrix(0)
+    failures += check_near("half m00", half[0], 0.7071)
+    failures += check_near("half m11", half[5], 0.7071)
+    failures += check_near("half m22", half[10], 1.0)
+    failures += check_near("half sin", abs_val(half[1]), 0.7071)
+    failures += check_near("half sin transposed", abs_val(half[4]), 0.7071)
+    failures += check_near("half x", half[12], 1.0)
+    failures += check_near("half y", half[13], 2.0)
+    failures += check_near("half z", half[14], 3.0)
+
+    // At the second key the turn is complete. Without looping the time stops at
+    // the end of the clip.
+    player.set_looping(false)
+    player.set_time(1.5)
+    player.update(1.0)
+    failures += check_near("clamped time", player.time(), 2.0)
+    let last = player.node_matrix(0)
+    failures += check_near("end m00", last[0], 0.0)
+    failures += check_near("end m11", last[5], 0.0)
+    failures += check_near("end m22", last[10], 1.0)
+    failures += check_near("end sin", abs_val(last[1]), 1.0)
+    failures += check_near("end z", last[14], 3.0)
+
+    // Looping wraps a time past the end back to the start, and the speed scales
+    // the time step.
+    player.set_looping(true)
+    player.update(0.5)
+    failures += check_near("wrapped time", player.time(), 0.5)
+    player.set_speed(2.0)
+    player.update(0.25)
+    failures += check_near("speed time", player.time(), 1.0)
+    player.set_speed(1.0)
+
+    // A cross-fade: `play(clip, blend)` fades the running clip out over the
+    // blend time while the new clip starts from its first frame.
+    failures += check_flag("fade play", player.play(0, 0.5))
+    failures += check_flag("fade blending", player.blending())
+    failures += check("fade from clip", player.from_clip(), 0)
+    failures += check_near("fade left", player.blend_left(), 0.5)
+    failures += check_near("fade time restarts", player.time(), 0.0)
+    player.update(0.2)
+    failures += check_near("fade left after 0.2 s", player.blend_left(), 0.3)
+    failures += check_flag("still blending", player.blending())
+    player.update(0.4)
+    failures += check_flag("fade finished", !player.blending())
+    failures += check("fade from clip cleared", player.from_clip(), -1)
+    failures += check_near("fade left cleared", player.blend_left(), 0.0)
+    failures += check("clip still playing", player.clip(), 0)
+
+    // A play that names a clip the file does not have fails and changes nothing.
+    failures += check_flag("missing clip refused", !player.play(7, 0.0))
+    failures += check("clip kept", player.clip(), 0)
+
+    // Stopping returns the model to its rest pose.
+    failures += check_flag("stop", player.stop(0.0))
+    failures += check("stopped clip", player.clip(), -1)
+    let stopped = player.node_matrix(1)
+    failures += check_near("stopped child x", stopped[12], 1.0)
+    failures += check_near("stopped child z", stopped[14], 8.0)
+    player.close()
+    model.close()
+    return failures
+
+fn test_async(data: str) -> i32:
+    print_line("async:")
+    var failures = 0
+    var job = assets.Job.model_async(data + "\\quad.gltf")
+    failures += check_flag("job valid", job.valid())
+    job.wait()
+    failures += check("job state", job.state(), assets.JOB_READY)
+    failures += check_flag("job ready", job.ready())
+    var model = job.take_model()
+    failures += check_flag("job model valid", model.valid())
+    if model.valid():
+        failures += check("job mesh count", model.mesh_count(), 1)
+        failures += check("job vertex count", model.mesh(0).vertex_count(), 4)
+        model.close()
+    job.close()
+
+    var imageJob = assets.Job.image_async(data + "\\checker.png")
+    imageJob.wait()
+    failures += check_flag("image job ready", imageJob.ready())
+    var image = imageJob.take_image()
+    failures += check_flag("image job image", image.valid())
+    failures += check("image job pixel", image.pixel(0, 0), 4291322930)
+    image.close()
+    imageJob.close()
+
+    var badJob = assets.Job.model_async(data + "\\nope.gltf")
+    badJob.wait()
+    failures += check_flag("bad job failed", badJob.failed())
+    failures += check_flag("bad job error", badJob.error().len() > 0)
+    var nothing = badJob.take_model()
+    failures += check_flag("bad job has no model", !nothing.valid())
+    badJob.close()
+    return failures
+
+fn test_gfx(data: str) -> i32:
+    print_line("gfx3d:")
+    var failures = 0
+    var model = assets.Model.load(data + "\\quad.gltf")
+    var image = assets.Image.load(data + "\\checker.png")
+    if !model.valid() || !image.valid():
+        return check_flag("gfx fixtures", false)
+    var mesh = model.mesh(0)
+    for name in ["dx11", "dx12", "vulkan", "opengl"]:
+        if !g3d.available(name):
+            print_line("  backend {name}: unavailable, skipped")
+            continue
+        let device = g3d.Device.open_as(name, 64, 64)
+        if !device.valid():
+            failures += check_flag("device {name}", false)
+            continue
+        let gfxMesh = mesh.to_gfx(device)
+        let texture = image.to_texture(device)
+        failures += check_flag("mesh {name}", gfxMesh.valid())
+        failures += check("vertices {name}", gfxMesh.vertex_count(), 4)
+        failures += check("triangles {name}", gfxMesh.triangle_count(), 2)
+
+        // The quad spans x 0..1, y 0..1 at z = 0 and the camera looks at its
+        // centre: its left half samples the red half of the texture and its
+        // right half the blue one.
+        device.camera(0.5, 0.5, 2.0, 0.5, 0.5, 0.0, 60.0, 0.0, 0.1, 100.0)
+        device.light(0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+        device.tint(1.0, 1.0, 1.0)
+        device.begin(g3d.rgb(0, 0, 0))
+        device.identity()
+        device.draw(gfxMesh, texture)
+        device.end()
+        failures += check_pixel("left {name}", device.read_pixel(22, 32), 200, 99, 50)
+        failures += check_pixel("right {name}", device.read_pixel(42, 32), 10, 20, 30)
+        failures += check_pixel("background {name}", device.read_pixel(2, 2), 0, 0, 0)
+
+        // Node.apply loads the world matrix of the node (translation 1, 2, 3).
+        device.camera(1.5, 2.5, 5.0, 1.5, 2.5, 3.0, 60.0, 0.0, 0.1, 100.0)
+        device.begin(g3d.rgb(0, 0, 0))
+        model.node(0).apply(device)
+        device.draw(gfxMesh, texture)
+        device.end()
+        failures += check_pixel("node left {name}", device.read_pixel(26, 32), 200, 99, 50)
+        failures += check_pixel("node right {name}", device.read_pixel(38, 32), 10, 20, 30)
+
+        // The player drives the model matrix the same way: at the first key the
+        // pose is the rest pose, so the quad lands where Node.apply puts it.
+        var player = model.player()
+        failures += check_flag("player {name}", player.valid())
+        failures += check_flag("player play {name}", player.play(0, 0.0))
+        device.begin(g3d.rgb(0, 0, 0))
+        player.apply(device, 0)
+        device.draw(gfxMesh, texture)
+        device.end()
+        failures += check_pixel("pose left {name}", device.read_pixel(26, 32), 200, 99, 50)
+        failures += check_pixel("pose right {name}", device.read_pixel(38, 32), 10, 20, 30)
+        player.close()
+
+        gfxMesh.close()
+        texture.close()
+        device.close()
+    image.close()
+    model.close()
+    return failures
+
+fn main() -> i32:
+    var data = args.option("--data")
+    if data.len() == 0:
+        print_line("usage: assets_test --data <fixture directory> [--work <dir>]")
+        return 2
+    var work = args.option("--work")
+    if work.len() == 0:
+        work = "."
+    var failures = 0
+    failures += test_images(data, work)
+    failures += test_model(data)
+    failures += test_animation(data)
+    failures += test_async(data)
+    failures += test_gfx(data)
+    if failures > 0:
+        print_line("assets_ok=false ({failures} failures)")
+        return 1
+    print_line("assets_ok=true")
+    return 0
+

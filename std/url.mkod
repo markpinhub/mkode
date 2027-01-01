@@ -1,0 +1,258 @@
+// std/url.mkod - MKOD standard library: URL percent-encoding, query strings
+// and a small URL splitter.
+
+fn hex_char(value: i32) -> str:
+    let digits = "0123456789ABCDEF"
+    return digits.substr(((value % 16) + 16) % 16, 1)
+
+fn hex_value(ch: char) -> i32:
+    let v = ch as i32
+    if v >= 48 && v <= 57: return v - 48
+    if v >= 65 && v <= 70: return v - 55
+    if v >= 97 && v <= 102: return v - 87
+    return -1
+
+fn chr(value: i32) -> str:
+    return "{(value & 255) as char}"
+
+fn is_unreserved(value: i32) -> bool:
+    if value >= 48 && value <= 57: return true
+    if value >= 65 && value <= 90: return true
+    if value >= 97 && value <= 122: return true
+    return value == 45 || value == 46 || value == 95 || value == 126
+
+// Percent-encodes every byte except RFC 3986 unreserved characters.
+// Spaces become %20 (uppercase hex digits).
+pub fn encode(text: str) -> str:
+    var out: str = ""
+    var i = 0
+    while i < text.len():
+        let b = (text.char_at(i) as i32) & 255
+        if is_unreserved(b):
+            out += text.substr(i, 1)
+        else:
+            out += "%"
+            out += hex_char((b >> 4) & 15)
+            out += hex_char(b & 15)
+        i += 1
+    return out
+
+// Percent-encodes a query component: spaces become '+'.
+pub fn encode_query(text: str) -> str:
+    var out: str = ""
+    var i = 0
+    while i < text.len():
+        let b = (text.char_at(i) as i32) & 255
+        if b == 32:
+            out += "+"
+        elif is_unreserved(b):
+            out += text.substr(i, 1)
+        else:
+            out += "%"
+            out += hex_char((b >> 4) & 15)
+            out += hex_char(b & 15)
+        i += 1
+    return out
+
+fn decode_impl(text: str, plus_is_space: bool) -> str:
+    var out: str = ""
+    var i = 0
+    while i < text.len():
+        let c = (text.char_at(i) as i32) & 255
+        if c == 37 && i + 2 < text.len():
+            let hi = hex_value(text.char_at(i + 1))
+            let lo = hex_value(text.char_at(i + 2))
+            if hi >= 0 && lo >= 0:
+                out += chr(hi * 16 + lo)
+                i += 3
+                continue
+        if plus_is_space && c == 43:
+            out += " "
+        else:
+            out += text.substr(i, 1)
+        i += 1
+    return out
+
+// Decodes %XX escapes (does not treat '+' as a space).
+pub fn decode(text: str) -> str:
+    return decode_impl(text, false)
+
+// Decodes a form/query value: %XX escapes and '+' -> space.
+pub fn decode_query(text: str) -> str:
+    return decode_impl(text, true)
+
+// Ordered key/value query string container.
+pub struct Query:
+    keys: [str]
+    values: [str]
+
+    pub fn create() -> Query:
+        var keys: [str]
+        var values: [str]
+        return Query{keys = keys, values = values}
+
+    fn find(self, key: str) -> i32:
+        return self.keys.index_of(key)
+
+    pub fn put(self, key: str, value: str) -> void:
+        let index = self.find(key)
+        if index < 0:
+            self.keys.push(key)
+            self.values.push(value)
+        else:
+            self.values[index] = value
+
+    pub fn get(self, key: str) -> str:
+        let index = self.find(key)
+        if index < 0:
+            return ""
+        return self.values[index]
+
+    pub fn get_or(self, key: str, fallback: str) -> str:
+        let index = self.find(key)
+        if index < 0:
+            return fallback
+        return self.values[index]
+
+    pub fn has(self, key: str) -> bool:
+        return self.find(key) >= 0
+
+    pub fn remove(self, key: str) -> bool:
+        let index = self.find(key)
+        if index < 0:
+            return false
+        self.keys.remove_at(index)
+        self.values.remove_at(index)
+        return true
+
+    pub fn clear(self) -> void:
+        self.keys.clear()
+        self.values.clear()
+
+    pub fn count(self) -> i32:
+        return self.keys.len()
+
+    pub fn key_at(self, index: i32) -> str:
+        if index < 0 || index >= self.keys.len():
+            return ""
+        return self.keys[index]
+
+    pub fn value_at(self, index: i32) -> str:
+        if index < 0 || index >= self.values.len():
+            return ""
+        return self.values[index]
+
+// Parses "a=1&b=two+words" (an optional leading '?' is ignored).
+pub fn parse_query(text: str) -> Query:
+    var query = Query.create()
+    var source = text
+    if source.len() > 0 && source.char_at(0) == '?':
+        source = source.substr(1, source.len() - 1)
+    if source.len() == 0:
+        return query
+    for part in source.split("&"):
+        if part.len() == 0:
+            continue
+        let eq = part.find("=")
+        if eq < 0:
+            query.put(decode_query(part), "")
+        else:
+            let key = decode_query(part.substr(0, eq))
+            let value = decode_query(part.substr(eq + 1, part.len() - eq - 1))
+            query.put(key, value)
+    return query
+
+// Serialises a Query back to "key=value&..." using percent-encoding.
+pub fn build_query(query: Query) -> str:
+    var out: str = ""
+    var i = 0
+    while i < query.keys.len():
+        if i > 0:
+            out += "&"
+        out += encode(query.keys[i])
+        out += "="
+        out += encode(query.values[i])
+        i += 1
+    return out
+
+// Splits an absolute or relative URL into its parts.
+pub struct Url:
+    scheme: str
+    host: str
+    port: i32
+    path: str
+    query: str
+    fragment: str
+
+    fn last_colon(text: str) -> i32:
+        var found = -1
+        var i = 0
+        while i < text.len():
+            if text.char_at(i) == ':':
+                found = i
+            i += 1
+        return found
+
+    pub fn parse(text: str) -> Url:
+        var rest = text.trim()
+        var scheme: str = ""
+        var host: str = ""
+        var port = 0
+        var path: str = ""
+        var query: str = ""
+        var fragment: str = ""
+        let scheme_at = rest.find("://")
+        if scheme_at >= 0:
+            scheme = rest.substr(0, scheme_at)
+            rest = rest.substr(scheme_at + 3, rest.len() - scheme_at - 3)
+        let hash_at = rest.find("#")
+        if hash_at >= 0:
+            fragment = rest.substr(hash_at + 1, rest.len() - hash_at - 1)
+            rest = rest.substr(0, hash_at)
+        let query_at = rest.find("?")
+        if query_at >= 0:
+            query = rest.substr(query_at + 1, rest.len() - query_at - 1)
+            rest = rest.substr(0, query_at)
+        let slash_at = rest.find("/")
+        var authority = rest
+        if slash_at >= 0:
+            authority = rest.substr(0, slash_at)
+            path = rest.substr(slash_at, rest.len() - slash_at)
+        if authority.len() > 0:
+            if authority.char_at(0) == '[':
+                let close = authority.find("]")
+                if close > 0:
+                    host = authority.substr(1, close - 1)
+                    if close + 2 < authority.len() && authority.char_at(close + 1) == ':':
+                        port = authority.substr(close + 2, authority.len() - close - 2).to_i32()
+                else:
+                    host = authority
+            else:
+                let colon = Url.last_colon(authority)
+                if colon >= 0:
+                    host = authority.substr(0, colon)
+                    port = authority.substr(colon + 1, authority.len() - colon - 1).to_i32()
+                else:
+                    host = authority
+        return Url{scheme = scheme, host = host, port = port, path = path, query = query, fragment = fragment}
+
+    pub fn to_text(self) -> str:
+        var out: str = ""
+        if self.scheme.len() > 0:
+            out += self.scheme
+            out += "://"
+        out += self.host
+        if self.port > 0:
+            out += ":{self.port}"
+        out += self.path
+        if self.query.len() > 0:
+            out += "?"
+            out += self.query
+        if self.fragment.len() > 0:
+            out += "#"
+            out += self.fragment
+        return out
+
+pub fn parse_url(text: str) -> Url:
+    return Url.parse(text)
+

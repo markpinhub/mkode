@@ -1,0 +1,55 @@
+// std/sync.mkod - MKOD standard library: mutexes and condition variables.
+
+extern "C":
+    fn mk_mutex_new() -> ptr
+    fn mk_mutex_lock(handle: ptr) -> i32
+    fn mk_mutex_try_lock(handle: ptr) -> i32
+    fn mk_mutex_unlock(handle: ptr) -> void
+    fn mk_mutex_free(handle: ptr) -> void
+    fn mk_cond_new() -> ptr
+    fn mk_cond_wait(cond: ptr, mutex: ptr) -> i32
+    fn mk_cond_wait_ms(cond: ptr, mutex: ptr, milliseconds: i32) -> i32
+    fn mk_cond_signal(cond: ptr) -> void
+    fn mk_cond_broadcast(cond: ptr) -> void
+    fn mk_cond_free(cond: ptr) -> void
+
+pub struct Mutex:
+    handle: ptr
+
+    pub fn create() -> Mutex:
+        return Mutex{handle = mk_mutex_new()}
+
+    pub fn lock(self) -> bool:
+        return mk_mutex_lock(self.handle) == 1
+
+    pub fn try_lock(self) -> bool:
+        return mk_mutex_try_lock(self.handle) == 1
+
+    pub fn unlock(self) -> void:
+        mk_mutex_unlock(self.handle)
+
+    pub fn free(self) -> void:
+        mk_mutex_free(self.handle)
+
+pub struct CondVar:
+    handle: ptr
+
+    pub fn create() -> CondVar:
+        return CondVar{handle = mk_cond_new()}
+
+    // Waits for a signal; the caller must hold `mutex`.
+    pub fn wait(self, mutex: Mutex) -> void:
+        mk_cond_wait(self.handle, mutex.handle)
+
+    // Waits at most `milliseconds`; returns false on timeout.
+    pub fn wait_for(self, mutex: Mutex, milliseconds: i32) -> bool:
+        return mk_cond_wait_ms(self.handle, mutex.handle, milliseconds) == 1
+
+    pub fn signal(self) -> void:
+        mk_cond_signal(self.handle)
+
+    pub fn broadcast(self) -> void:
+        mk_cond_broadcast(self.handle)
+
+    pub fn free(self) -> void:
+        mk_cond_free(self.handle)

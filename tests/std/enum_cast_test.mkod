@@ -1,0 +1,29 @@
+// enum_cast_test.mkod - enum <-> number conversions (MKOD 1.0.5).
+import std.io
+
+enum Color:
+    Red = 1
+    Green = 2
+    Blue = 4
+
+enum Level:
+    Low
+    High
+
+fn main() -> i32:
+    var ok = true
+    let c = Color.Green
+    let n = c as i32
+    ok = ok && n == 2
+    let back = n as Color
+    ok = ok && back == Color.Green
+    let wide = Color.Blue as i64
+    ok = ok && wide == 4 as i64
+    let lvl = Level.High
+    ok = ok && (lvl as i32) == 1
+    ok = ok && (0 as Level) == Level.Low
+    if ok:
+        io.print_line("enum_cast_ok=true")
+        return 0
+    io.print_line("enum_cast_ok=false")
+    return 1

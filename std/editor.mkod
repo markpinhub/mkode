@@ -1,0 +1,284 @@
+// std/editor.mkod - the document behind the MKOD editor (MKOD 1.0.7).
+//
+// What an editor does to a scene, without any user interface: add and delete
+// objects, select one, move / rotate / scale it, hang it under another object,
+// attach components, import a glTF model, run the scene as a game (a physics
+// world made of the boxes), save the scene and export a prefab.
+//
+// `examples\editor.mkod` draws the panels on top of `std.imgui` and calls these
+// functions; `tests\std\editor_test.mkod` calls them without a window, so the
+// editor's logic is tested on every build.
+//
+//   import std.editor as editor
+//
+//   var doc = editor.Document.create(device)
+//   let crate = doc.add_box("crate", 0.0, 2.0, 0.0)
+//   doc.select(crate)
+//   doc.move_selected(0.5, 0.0, 0.0)
+//   doc.play()
+//   doc.step(1.0 / 60.0)
+//   doc.stop()
+//   doc.save("level.json")
+import std.gfx3d as g3d
+import std.engine as engine
+import std.physics as physics
+import std.assets as assets
+
+// The tag every editable box carries: Play builds a physics body for each one.
+pub const TAG_BOX: str = "box"
+
+// The document: the scene, the selection, the play mode and the cube every new
+// box is drawn with.
+pub struct Document:
+    scene: engine.Scene
+    world: physics.World
+    selection: i32
+    playing: bool
+    path: str
+    device: g3d.Device
+    cube: g3d.Mesh
+    has_cube: bool
+    before_play: [engine.Transform]
+    steps: i32
+
+    // A document with a floor slab and two crates: something to look at.
+    pub fn create(device: g3d.Device) -> Document:
+        var cube = g3d.Mesh.create(device)
+        var has_cube = false
+        if device.valid():
+            cube = g3d.Mesh.cube(device, 1.0)
+            has_cube = cube.valid()
+        var before: [engine.Transform]
+        var doc = Document{scene = engine.Scene.create(), world = physics.World.create(),
+                           selection = -1, playing = false, path = "", device = device, cube = cube,
+                           has_cube = has_cube, before_play = before, steps = 0}
+        let floor = doc.scene.add("floor")
+        doc.scene.set_tag(floor, "floor")
+        doc.scene.set_scale(floor, 12.0, 0.5, 12.0)
+        doc.scene.set_position(floor, 0.0, -0.25, 0.0)
+        if has_cube:
+            doc.scene.set_mesh(floor, cube)
+        doc.add_box("crate_a", -1.5, 2.0, 0.0)
+        doc.add_box("crate_b", 0.5, 4.0, 0.5)
+        doc.select(1)
+        return doc
+
+    // Adds a box: a cube drawn at `scale` with the tag `box`, so Play gives it a
+    // physics body.
+    pub fn add_box(self, name: str, x: f64, y: f64, z: f64) -> i32:
+        let index = self.scene.add(name)
+        self.scene.set_tag(index, TAG_BOX)
+        self.scene.set_scale(index, 0.8, 0.8, 0.8)
+        self.scene.set_position(index, x, y, z)
+        if self.has_cube:
+            self.scene.set_mesh(index, self.cube)
+        return index
+
+    // Adds an empty object: a transform without a mesh.
+    pub fn add_empty(self, name: str) -> i32:
+        let index = self.scene.add(name)
+        self.scene.set_position(index, 0.0, 0.0, 0.0)
+        return index
+
+    pub fn count(self) -> i32:
+        return self.scene.count()
+
+    pub fn select(self, index: i32) -> void:
+        if index < 0 || index >= self.scene.count():
+            self.selection = -1
+            return
+        self.selection = index
+
+    pub fn selected(self) -> i32:
+        return self.selection
+
+    pub fn selected_name(self) -> str:
+        if self.selection < 0:
+            return ""
+        return self.scene.objects[self.selection].name
+
+    // --- editing the selected object ----------------------------------------
+    pub fn move_selected(self, dx: f64, dy: f64, dz: f64) -> void:
+        if self.selection < 0:
+            return
+        let t = self.scene.objects[self.selection].transform
+        self.scene.set_position(self.selection, t.x + dx, t.y + dy, t.z + dz)
+
+    pub fn rotate_selected(self, rx: f64, ry: f64, rz: f64) -> void:
+        if self.selection < 0:
+            return
+        let t = self.scene.objects[self.selection].transform
+        self.scene.set_rotation(self.selection, t.rx + rx, t.ry + ry, t.rz + rz)
+
+    pub fn scale_selected(self, factor: f64) -> void:
+        if self.selection < 0:
+            return
+        let t = self.scene.objects[self.selection].transform
+        var f = factor
+        if f < 0.05:
+            f = 0.05
+        self.scene.set_scale(self.selection, t.sx * f, t.sy * f, t.sz * f)
+
+    // Hangs the selected object under `parent` (or detaches it with -1).
+    pub fn parent_selected(self, parent: i32) -> bool:
+        if self.selection < 0:
+            return false
+        return self.scene.set_parent(self.selection, parent)
+
+    // Deletes the selected object. The floor (object 0) and an object with
+    // children stay: the scene keeps its root and its tree.
+    pub fn delete_selected(self) -> bool:
+        if self.selection <= 0 || self.selection >= self.scene.count():
+            return false
+        if self.scene.children_of(self.selection).len() > 0:
+            return false
+        self.scene.objects.remove_at(self.selection)
+        // Components of the deleted object go with it; the owners after it move
+        // one index down.
+        var keep: [engine.Component]
+        var i = 0
+        while i < self.scene.components.len():
+            let owner = self.scene.components[i].owner
+            if owner != self.selection:
+                var component = self.scene.components[i]
+                if owner > self.selection:
+                    component.owner = owner - 1
+                keep.push(component)
+            i += 1
+        self.scene.components = keep
+        // The parents after the deleted object move down too.
+        var j = 0
+        while j < self.scene.count():
+            let parent = self.scene.objects[j].parent
+            if parent > self.selection:
+                self.scene.objects[j].parent = parent - 1
+            j += 1
+        self.selection = -1
+        return true
+
+    // Attaches a component of `kind` to the selected object; -1 when nothing is
+    // selected.
+    pub fn attach_component(self, kind: str) -> i32:
+        if self.selection < 0:
+            return -1
+        return self.scene.add_component(self.selection, kind)
+
+    // --- importing a model ---------------------------------------------------
+    // Loads a glTF / GLB model and adds one object per mesh, named after the
+    // mesh, each with its own gfx3d mesh. Returns how many objects were added
+    // (-1 when the file could not be read).
+    pub fn import_model(self, path: str) -> i32:
+        let model = assets.Model.load(path)
+        if !model.valid():
+            return -1
+        var added = 0
+        var i = 0
+        while i < model.mesh_count():
+            let mesh = model.mesh(i)
+            var name = mesh.name()
+            if name.len() == 0:
+                name = "mesh"
+            let index = self.scene.add(name)
+            self.scene.set_tag(index, "model")
+            if self.device.valid() && mesh.vertex_count() > 0:
+                let gfx = mesh.to_gfx(self.device)
+                if gfx.valid():
+                    self.scene.set_mesh(index, gfx)
+            added += 1
+            i += 1
+        model.close()
+        return added
+
+    // --- play mode -----------------------------------------------------------
+    // Starts playing the scene: every `box` object gets a physics body, the
+    // transforms are remembered so Stop can put them back.
+    pub fn play(self) -> bool:
+        if self.playing:
+            return true
+        var saved: [engine.Transform]
+        var i = 0
+        while i < self.scene.count():
+            saved.push(self.scene.objects[i].transform)
+            i += 1
+        self.before_play = saved
+        self.world.close()
+        self.world = physics.World.create()
+        self.world.add_solid(0.0, -0.25, 0.0, 6.0, 0.25, 6.0, 0.0)
+        var j = 0
+        while j < self.scene.count():
+            let object = self.scene.objects[j]
+            if object.tag == TAG_BOX:
+                let t = object.transform
+                let body = self.world.add_box(t.x, t.y, t.z, t.sx * 0.5, t.sy * 0.5, t.sz * 0.5, 2.0,
+                                              0.1, 0.5, false)
+                self.scene.set_body(j, body)
+            j += 1
+        self.playing = true
+        self.steps = 0
+        return true
+
+    // One physics step of the play mode; the objects follow their bodies.
+    pub fn step(self, dt: f64) -> void:
+        if !self.playing:
+            return
+        self.world.step(dt)
+        self.steps += 1
+        var i = 0
+        while i < self.scene.count():
+            if self.scene.body(i) >= 0:
+                self.scene.sync_from_physics(i, self.world)
+            i += 1
+
+    // Stops playing and puts every transform back where it was.
+    pub fn stop(self) -> void:
+        if !self.playing:
+            return
+        var i = 0
+        while i < self.before_play.len() && i < self.scene.count():
+            let t = self.before_play[i]
+            self.scene.set_position(i, t.x, t.y, t.z)
+            self.scene.set_rotation(i, t.rx, t.ry, t.rz)
+            self.scene.set_scale(i, t.sx, t.sy, t.sz)
+            i += 1
+        var j = 0
+        while j < self.scene.count():
+            self.scene.set_body(j, -1)
+            j += 1
+        self.playing = false
+        self.world.close()
+        self.world = physics.World.create()
+
+    // --- files ---------------------------------------------------------------
+    pub fn save(self, path: str) -> bool:
+        if self.scene.save(path):
+            self.path = path
+            return true
+        return false
+
+    pub fn load(self, path: str) -> bool:
+        let loaded = engine.Scene.load(path)
+        if loaded.count() == 0:
+            return false
+        self.scene = loaded
+        // The meshes are resources of the editor: a loaded object that is a box
+        // or the floor gets the cube again.
+        if self.has_cube:
+            var i = 0
+            while i < self.scene.count():
+                if self.scene.objects[i].tag == TAG_BOX || self.scene.objects[i].tag == "floor":
+                    self.scene.set_mesh(i, self.cube)
+                i += 1
+        self.path = path
+        self.selection = -1
+        self.playing = false
+        return true
+
+    // Writes an object with its children and components as a prefab file.
+    pub fn export_prefab(self, index: i32, path: str) -> bool:
+        return self.scene.save_prefab(index, path)
+
+    pub fn close(self) -> void:
+        self.world.close()
+        if self.has_cube:
+            self.cube.close()
+            self.has_cube = false

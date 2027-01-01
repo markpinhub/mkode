@@ -1,0 +1,33 @@
+// io_key_test.mkod - MKOD 1.0.4 std.term.read_key / key_pressed with
+// redirected stdin: one byte per call, then KEY_NONE at end of input.
+// Driven by tests/std/data/key_input.txt ("az9", no line ending).
+// stdin should be a real file (cmd `< file`): key_pressed() right after
+// process start is only deterministic when stdin has a known size.
+//
+// Expected output ends with io_key_ok=true.
+import std.io
+import std.term as term
+
+fn main() -> i32:
+    var ok = true
+    ok = ok && term.key_pressed()
+    ok = ok && term.read_key() == 97      // 'a'
+    ok = ok && term.key_pressed()
+    ok = ok && term.read_key() == 122     // 'z'
+    ok = ok && term.read_key() == 57      // '9'
+    // End of redirected input: KEY_NONE, nothing blocks.
+    ok = ok && term.read_key() == term.KEY_NONE
+    ok = ok && term.read_key() == term.KEY_NONE
+    ok = ok && !term.key_pressed()
+    // The documented key codes are stable negative values.
+    ok = ok && term.KEY_UP == -1 && term.KEY_DOWN == -2 && term.KEY_LEFT == -3
+    ok = ok && term.KEY_RIGHT == -4 && term.KEY_ENTER == -5 && term.KEY_ESCAPE == -6
+    ok = ok && term.KEY_BACKSPACE == -7 && term.KEY_TAB == -8 && term.KEY_HOME == -9
+    ok = ok && term.KEY_END == -10 && term.KEY_PAGE_UP == -11 && term.KEY_PAGE_DOWN == -12
+    ok = ok && term.KEY_DELETE == -13 && term.KEY_INSERT == -14
+    ok = ok && term.KEY_F1 == -15 && term.KEY_F12 == -26
+    if ok:
+        io.print_line("io_key_ok=true")
+    else:
+        io.print_line("io_key_ok=false")
+    return 0

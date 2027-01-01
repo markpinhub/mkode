@@ -1,0 +1,80 @@
+// system_report.mkod - prints a machine + runtime report from the standard
+// library: clock, paths, CPUs, hashing, JSON, INI and the graphics / browser
+// backends. Useful as a smoke test after installing MKOD somewhere new.
+//
+// Expected output:
+//   sha256_ok=true
+//   json_ok=true
+//   ini_ok=true
+//   report_ok=true
+//   --- graphics backends ---
+//   --- browser engine ---
+
+import std.io
+import std.fs as fs
+import std.path as path
+import std.env as env
+import std.time as time
+import std.thread as thread
+import std.hash as hash
+import std.json as json
+import std.ini as ini
+import std.graphics as gfx
+import std.browser as browser
+
+fn main() -> i32:
+    var failures = 0
+
+    let stamp = time.now_text()
+    let cwd = fs.cwd()
+    let exe = fs.exe_path()
+    let temp = fs.temp_dir()
+    let cores = thread.available()
+    let user = env.get("USERNAME")
+    let machine = env.get("COMPUTERNAME")
+
+    print_line("time={stamp}")
+    print_line("cwd={cwd}")
+    print_line("exe={exe}")
+    print_line("temp={temp}")
+    print_line("cpus={cores}")
+    print_line("user={user}")
+    print_line("machine={machine}")
+
+    // SHA-256 against the published vector for "abc".
+    let digest = hash.sha256("abc")
+    let sha256_ok = digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    print_line("sha256_ok={sha256_ok}")
+    if !sha256_ok:
+        failures += 1
+
+    // JSON build -> text -> parse round trip.
+    var doc = json.Json.object()
+    doc.set_str("name", "system_report")
+    doc.set_int("cpus", cores as i64)
+    let text = doc.to_text()
+    doc.free()
+    let parsed = json.Json.parse(text)
+    let json_ok = parsed.valid() && parsed.get_str("name") == "system_report" && parsed.get_i32("cpus") == cores
+    parsed.free()
+    print_line("json_ok={json_ok}")
+    if !json_ok:
+        failures += 1
+
+    // INI parse of a small document.
+    let config = ini.Ini.parse("[app]\nname = system_report\n[limits]\nthreads = 8\n")
+    let ini_ok = config.get_i32("limits", "threads", 0) == 8 && config.get("app", "name") == "system_report"
+    print_line("ini_ok={ini_ok}")
+    if !ini_ok:
+        failures += 1
+
+    print_line("--- graphics backends ---")
+    print_line(gfx.report())
+    print_line("--- browser engine ---")
+    print_line(browser.report())
+
+    let report_ok = sha256_ok && json_ok && ini_ok && cores > 0
+    print_line("report_ok={report_ok}")
+    if !report_ok:
+        failures += 1
+    return failures

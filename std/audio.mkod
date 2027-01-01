@@ -1,0 +1,172 @@
+// std/audio.mkod - MKOD standard library: audio (MKOD 1.0.7).
+//
+// The engine is miniaudio (github.com/mackron/miniaudio, public domain / MIT-0),
+// vendored in runtime/third_party/miniaudio and compiled into mkod_rtlib.lib and
+// mkod_rt.dll: WAV, FLAC, MP3 and OGG Vorbis decoding, a mixer that sums every
+// voice, and 3D positioning. Nothing has to be installed.
+//
+//   import std.audio as audio
+//
+//   let music = audio.Sound.load("music\\theme.ogg")
+//   music.set_loop(true)
+//   music.play()
+//   let shot = audio.Sound.load("sfx\\shot.wav")
+//   shot.set_spatial(true)
+//   shot.set_position(3.0, 1.0, 0.0)
+//   shot.play()                        // a second voice: the first keeps playing
+//   audio.listener(0.0, 1.7, 0.0)      // the ear
+//
+// A `Sound` is a decoded clip. `play` starts a new voice every time, so the
+// same clip overlaps with itself (that is the mixing); each voice follows the
+// volume, pan, pitch, loop and 3D settings of its clip. When the machine has no
+// output device `available()` is false, `play()` returns false and every other
+// call is a no-op, so a game keeps running without sound.
+//
+// `Info.probe` reads the format and the length of a file without opening an
+// output device - tests and asset scanners use it.
+extern "C":
+    fn mk_audio_last_error(out: ptr) -> void
+    fn mk_audio_engine_valid() -> i32
+    fn mk_audio_master_volume(volume: f32) -> void
+    fn mk_audio_listener(x: f32, y: f32, z: f32) -> void
+    fn mk_audio_decode_info(path: ptr u8, sample_rate: ptr i32, channels: ptr i32,
+                            seconds: ptr f64) -> i32
+    fn mk_audio_sound_load(path: ptr u8) -> ptr
+    fn mk_audio_sound_free(sound: ptr) -> void
+    fn mk_audio_sound_play(sound: ptr) -> i32
+    fn mk_audio_sound_stop(sound: ptr) -> void
+    fn mk_audio_sound_playing(sound: ptr) -> i32
+    fn mk_audio_sound_voices(sound: ptr) -> i32
+    fn mk_audio_sound_set_volume(sound: ptr, volume: f32) -> void
+    fn mk_audio_sound_volume(sound: ptr) -> f32
+    fn mk_audio_sound_set_pan(sound: ptr, pan: f32) -> void
+    fn mk_audio_sound_set_pitch(sound: ptr, pitch: f32) -> void
+    fn mk_audio_sound_set_loop(sound: ptr, loop: i32) -> void
+    fn mk_audio_sound_set_spatial(sound: ptr, spatial: i32) -> void
+    fn mk_audio_sound_set_position(sound: ptr, x: f32, y: f32, z: f32) -> void
+    fn mk_audio_sound_seconds(sound: ptr) -> f32
+    fn mk_audio_sound_rate(sound: ptr) -> i32
+    fn mk_audio_sound_channels(sound: ptr) -> i32
+
+// Why the last call failed ("" after a success).
+pub fn last_error() -> str:
+    var text: str = ""
+    mk_audio_last_error(&text)
+    return text
+
+// True when the machine has an output device. The engine is created on the
+// first call, so this is also the "is there any sound at all" question.
+pub fn available() -> bool:
+    return mk_audio_engine_valid() == 1
+
+// The master volume of the mixer (1.0 is the default).
+pub fn master_volume(volume: f64) -> void:
+    mk_audio_master_volume(volume as f32)
+
+// Places the ear: every spatial voice is heard from here.
+pub fn listener(x: f64, y: f64, z: f64) -> void:
+    mk_audio_listener(x as f32, y as f32, z as f32)
+
+// The format and the length of an audio file, read without an output device.
+pub struct Info:
+    seconds: f64
+    sample_rate: i32
+    channels: i32
+
+    // Reads the header of a WAV, FLAC, MP3 or OGG file. `valid()` is false when
+    // the file cannot be decoded.
+    pub fn probe(path: str) -> Info:
+        var sample_rate: i32 = 0
+        var channels: i32 = 0
+        var seconds: f64 = 0.0
+        let ok = mk_audio_decode_info(path, &sample_rate, &channels, &seconds)
+        if ok != 1:
+            return Info{seconds = 0.0, sample_rate = 0, channels = 0}
+        return Info{seconds = seconds, sample_rate = sample_rate, channels = channels}
+
+    pub fn valid(self) -> bool:
+        return self.sample_rate > 0 && self.seconds > 0.0
+
+// A decoded clip. Any number of voices can play at once.
+pub struct Sound:
+    handle: ptr
+
+    // Decodes a WAV, FLAC, MP3 or OGG file into memory. An invalid value when
+    // the file cannot be decoded - `last_error()` says why.
+    pub fn load(path: str) -> Sound:
+        return Sound{handle = mk_audio_sound_load(path)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    // Starts one more voice of the clip; false when no output device is
+    // available.
+    pub fn play(self) -> bool:
+        return mk_audio_sound_play(self.handle) > 0
+
+    // The same with the loop flag on: the voice repeats until `stop()`.
+    pub fn play_loop(self) -> bool:
+        self.set_loop(true)
+        return self.play()
+
+    // Stops every voice of the clip.
+    pub fn stop(self) -> void:
+        mk_audio_sound_stop(self.handle)
+
+    // True while at least one voice of the clip is playing.
+    pub fn playing(self) -> bool:
+        return mk_audio_sound_playing(self.handle) == 1
+
+    // How many voices of the clip are alive (one per `play` that has not
+    // finished yet).
+    pub fn voices(self) -> i32:
+        return mk_audio_sound_voices(self.handle)
+
+    pub fn set_volume(self, volume: f64) -> void:
+        mk_audio_sound_set_volume(self.handle, volume as f32)
+
+    pub fn volume(self) -> f64:
+        return mk_audio_sound_volume(self.handle) as f64
+
+    // -1.0 is fully left, 0.0 the centre, 1.0 fully right.
+    pub fn set_pan(self, pan: f64) -> void:
+        mk_audio_sound_set_pan(self.handle, pan as f32)
+
+    // 1.0 is the normal speed; 2.0 doubles the pitch and the speed.
+    pub fn set_pitch(self, pitch: f64) -> void:
+        mk_audio_sound_set_pitch(self.handle, pitch as f32)
+
+    pub fn set_loop(self, loop: bool) -> void:
+        if loop:
+            mk_audio_sound_set_loop(self.handle, 1)
+        else:
+            mk_audio_sound_set_loop(self.handle, 0)
+
+    // Turns the 3D positioning on: the voice is placed with `set_position` and
+    // heard from `listener`, attenuated by the distance.
+    pub fn set_spatial(self, on: bool) -> void:
+        if on:
+            mk_audio_sound_set_spatial(self.handle, 1)
+        else:
+            mk_audio_sound_set_spatial(self.handle, 0)
+
+    // Places a spatial voice in the world.
+    pub fn set_position(self, x: f64, y: f64, z: f64) -> void:
+        mk_audio_sound_set_position(self.handle, x as f32, y as f32, z as f32)
+
+    // The length of the clip in seconds.
+    pub fn seconds(self) -> f64:
+        return mk_audio_sound_seconds(self.handle) as f64
+
+    pub fn sample_rate(self) -> i32:
+        return mk_audio_sound_rate(self.handle)
+
+    pub fn channels(self) -> i32:
+        return mk_audio_sound_channels(self.handle)
+
+    // Stops the voices and frees the decoded clip.
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_audio_sound_free(self.handle)
+            self.handle = null
+

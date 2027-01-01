@@ -1,0 +1,294 @@
+// gfx3d_test.mkod - std.gfx3d on every backend that can start.
+//
+// The same scene is rendered by Direct3D 11, Direct3D 12, Vulkan and OpenGL and
+// the pixels are read back and compared with the values the shader must produce,
+// so the four backends are checked against the same numbers:
+//
+//   * the clear colour and the depth buffer;
+//   * the camera, the model matrix (a translated quad lands in the right place,
+//     +Y is up) and one directional light;
+//   * a texture, the built-in cube and plane meshes, an OBJ file, a custom
+//     vertex buffer and a custom shader pack (HLSL translated at build time).
+//
+// A backend that cannot start on this machine is reported and skipped; one that
+// starts but draws the wrong pixel fails the test.
+//
+// Arguments (both optional; the shader-pack and OBJ checks are skipped without
+// them):
+//   --obj <file.obj>      Wavefront OBJ to load
+//   --pack <file.g3dpack> shader pack written by tools\shader\translate_shaders.ps1 -Pack
+//
+// Expected output: gfx3d_ok=true
+
+import std.io
+import std.args
+import std.gfx3d as g3d
+
+fn quad_mesh(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    mesh.vertex(-1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    mesh.vertex(1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    mesh.vertex(1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    mesh.vertex(-1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn test_backend(name: str, obj_path: str, pack_path: str) -> i32:
+    if !g3d.available(name):
+        print_line("backend {name}: unavailable, skipped")
+        return 0
+    let device = g3d.Device.open_as(name, 64, 64)
+    if !device.valid():
+        print_line("backend {name}: could not be created")
+        return 1
+    var failures = 0
+    let clear = 4279246896      // 0xFF102030
+    let red = 4294901760        // 0xFFFF0000
+    let green = 4278255360      // 0xFF00FF00
+    let blue = 4278190335       // 0xFF0000FF
+
+    print_line("backend {name}: active={device.backend_name()} fallback={device.fallback()} info={device.info()}")
+
+    // Clear colour.
+    device.begin(g3d.rgb(16, 32, 48))
+    device.end()
+    failures += check("clear", device.read_pixel(0, 0), clear)
+    failures += check("clear-oob", device.read_pixel(64, 64), -1)
+
+    let mesh = quad_mesh(device)
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    device.light(0.0, 0.0, -1.0, 0.5, 1.0, 1.0, 1.0, 0.5)
+
+    // A centred quad: the light term is 0.5 + 1.0 * 0.5 = 1.0, so the pixel is
+    // exactly the tint.
+    device.begin(g3d.rgb(16, 32, 48))
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("centre", device.read_pixel(32, 32), red)
+    failures += check("corner", device.read_pixel(0, 0), clear)
+
+    // The model matrix moves the quad right: it covers world x 0.5..2.5, which
+    // is screen x 39..64 at z = 0 with this camera.
+    device.begin(g3d.rgb(16, 32, 48))
+    device.identity()
+    device.translate(1.5, 0.0, 0.0)
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("right", device.read_pixel(50, 32), red)
+    failures += check("left", device.read_pixel(20, 32), clear)
+
+    // +Y is up: the quad moves to the top half of the target.
+    device.begin(g3d.rgb(16, 32, 48))
+    device.identity()
+    device.translate(0.0, 1.0, 0.0)
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("up", device.read_pixel(32, 18), red)
+    failures += check("down", device.read_pixel(32, 46), clear)
+
+    // A rotation around Z: the quad is still centred on the origin.
+    device.begin(g3d.rgb(16, 32, 48))
+    device.identity()
+    device.rotate_z(45.0)
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("rotate", device.read_pixel(32, 32), red)
+
+    // Depth: a green quad behind a blue one, in both draw orders.
+    device.begin(g3d.rgb(16, 32, 48))
+    device.identity()
+    device.translate(0.0, 0.0, -1.0)
+    device.tint(0.0, 1.0, 0.0)
+    device.draw_solid(mesh)
+    device.identity()
+    device.translate(0.0, 0.0, 0.5)
+    device.tint(0.0, 0.0, 1.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("depth-near-last", device.read_pixel(32, 32), blue)
+
+    device.begin(g3d.rgb(16, 32, 48))
+    device.identity()
+    device.translate(0.0, 0.0, 0.5)
+    device.tint(0.0, 0.0, 1.0)
+    device.draw_solid(mesh)
+    device.identity()
+    device.translate(0.0, 0.0, -1.0)
+    device.tint(0.0, 1.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("depth-near-first", device.read_pixel(32, 32), blue)
+
+    // A solid green texture multiplied by a white tint.
+    let texture = g3d.Texture.solid(device, 8, 8, g3d.rgb(0, 255, 0))
+    if texture.valid():
+        device.begin(g3d.rgb(16, 32, 48))
+        device.identity()
+        device.tint(1.0, 1.0, 1.0)
+        device.draw(mesh, texture)
+        device.end()
+        failures += check("texture", device.read_pixel(32, 32), green)
+    else:
+        print_line("    texture creation failed")
+        failures += 1
+    texture.close()
+
+    // The built-in cube and plane meshes.
+    let cube = g3d.Mesh.cube(device, 2.0)
+    if cube.valid() && cube.vertex_count() == 24 && cube.triangle_count() == 12:
+        device.begin(g3d.rgb(16, 32, 48))
+        device.identity()
+        device.camera_default()
+        device.light_default()
+        device.tint(1.0, 0.0, 0.0)
+        device.draw_solid(cube)
+        device.end()
+        failures += check("cube", device.read_pixel(32, 32), red)
+    else:
+        print_line("    cube mesh failed")
+        failures += 1
+    cube.close()
+
+    let plane = g3d.Mesh.plane(device, 2.0)
+    if plane.valid() && plane.triangle_count() == 2:
+        device.begin(g3d.rgb(16, 32, 48))
+        device.identity()
+        device.camera(0.0, 2.0, 0.5, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+        device.light(0.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+        device.tint(1.0, 0.0, 0.0)
+        device.draw_solid(plane)
+        device.end()
+        failures += check("plane", device.read_pixel(32, 32), red)
+    else:
+        print_line("    plane mesh failed")
+        failures += 1
+    plane.close()
+
+    // An OBJ file with negative indices and the v/vt/vn corner form.
+    if obj_path.len() > 0:
+        let loaded = g3d.Mesh.load_obj(device, obj_path)
+        if loaded.valid() && loaded.vertex_count() == 6 && loaded.triangle_count() == 2:
+            device.begin(g3d.rgb(16, 32, 48))
+            device.identity()
+            device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+            device.light(0.0, 0.0, -1.0, 0.5, 1.0, 1.0, 1.0, 0.5)
+            device.tint(1.0, 0.0, 0.0)
+            device.draw_solid(loaded)
+            device.end()
+            failures += check("obj", device.read_pixel(32, 32), red)
+        else:
+            print_line("    obj load failed: {device.last_error()}")
+            failures += 1
+        loaded.close()
+
+    // A custom vertex buffer drawn with the default shader.
+    var buffer = g3d.Buffer.create(device, 0)
+    buffer.vertex(-2.0, -2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    buffer.vertex(2.0, -2.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    buffer.vertex(0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.0)
+    if buffer.size() == 96 && buffer.upload():
+        device.begin(g3d.rgb(16, 32, 48))
+        device.identity()
+        device.light(0.0, 0.0, -1.0, 0.5, 1.0, 1.0, 1.0, 0.5)
+        device.tint(1.0, 0.0, 0.0)
+        device.draw_buffer(buffer, 0, 3)
+        device.end()
+        failures += check("buffer", device.read_pixel(32, 32), red)
+    else:
+        print_line("    custom buffer failed: {device.last_error()}")
+        failures += 1
+    buffer.close()
+
+    // A custom shader: the same scene, but the pack writes blue.
+    if pack_path.len() > 0:
+        let shader = g3d.Shader.load(device, pack_path)
+        if shader.valid():
+            device.begin(g3d.rgb(16, 32, 48))
+            device.identity()
+            device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+            device.light(0.0, 0.0, -1.0, 0.5, 1.0, 1.0, 1.0, 0.5)
+            device.tint(1.0, 0.0, 0.0)
+            device.use(shader)
+            device.draw_solid(mesh)
+            device.end()
+            failures += check("shader-pack", device.read_pixel(32, 32), blue)
+
+            // Back to the built-in shader: the tint is red again.
+            device.begin(g3d.rgb(16, 32, 48))
+            device.use_default_shader()
+            device.draw_solid(mesh)
+            device.end()
+            failures += check("shader-default", device.read_pixel(32, 32), red)
+        else:
+            print_line("    shader pack failed: {device.last_error()}")
+            failures += 1
+        shader.close()
+
+    mesh.close()
+    device.close()
+    print_line("backend {name}: failures={failures}")
+    return failures
+
+fn main() -> i32:
+    var obj_path = args.option("--obj")
+    var pack_path = args.option("--pack")
+    var failures = 0
+    failures += test_backend("dx11", obj_path, pack_path)
+    failures += test_backend("dx12", obj_path, pack_path)
+    failures += test_backend("vulkan", obj_path, pack_path)
+    failures += test_backend("opengl", obj_path, pack_path)
+
+    // "auto" must give a working device on any Windows machine, and an unknown
+    // name must be treated as "auto" rather than failing.
+    let automatic = g3d.Device.open(32, 32)
+    if !automatic.valid():
+        print_line("auto device failed")
+        failures += 1
+    automatic.close()
+    let unknown = g3d.Device.open_as("nosuchbackend", 32, 32)
+    if !unknown.valid():
+        print_line("unknown backend did not fall back")
+        failures += 1
+    unknown.close()
+
+    // MKOD 1.0.7: every GPU the runtime reports must give a working device, and
+    // -1 goes back to the automatic choice (the discrete GPU on a laptop).
+    let gpu_total = g3d.gpu_count()
+    if gpu_total <= 0:
+        print_line("no GPU was reported")
+        failures += 1
+    var gpu = 0
+    while gpu < gpu_total:
+        let gpu_label = g3d.gpu_name(gpu)
+        if !g3d.use_gpu(gpu):
+            print_line("use_gpu({gpu}) was refused")
+            failures += 1
+        let picked = g3d.Device.open(32, 32)
+        if !picked.valid():
+            print_line("gpu {gpu} ({gpu_label}): no device: {picked.last_error()}")
+            failures += 1
+        else:
+            print_line("gpu {gpu}: {gpu_label} -> {picked.info()}")
+        picked.close()
+        gpu += 1
+    if !g3d.use_gpu(-1):
+        print_line("use_gpu(-1) was refused")
+        failures += 1
+    if g3d.gpu_choice() != -1:
+        print_line("gpu_choice() stayed on a GPU after use_gpu(-1)")
+        failures += 1
+
+    print_line("gfx3d_ok={failures == 0}")
+    return failures

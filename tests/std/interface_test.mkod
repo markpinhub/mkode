@@ -1,0 +1,71 @@
+// interface_test.mkod - interfaces, impl blocks and dynamic dispatch (MKOD 1.0.5 stage 2).
+//
+// A value of interface type is a {data, tag} pair; a method call on it
+// dispatches on the tag to the implementing struct's method.
+// Expected output ends with interface_ok=true.
+import std.io
+
+interface Shape:
+    fn area() -> f64
+    fn name() -> str
+
+interface Named:
+    fn label() -> str
+
+struct Circle:
+    r: f64
+
+struct Rect:
+    w: f64
+    h: f64
+
+impl Shape for Circle:
+    fn area(self) -> f64:
+        return 3.0 * self.r * self.r
+    fn name(self) -> str:
+        return "circle"
+
+impl Shape for Rect:
+    fn area(self) -> f64:
+        return self.w * self.h
+    fn name(self) -> str:
+        return "rect"
+
+// One struct can implement two interfaces.
+impl Named for Rect:
+    fn label(self) -> str:
+        return "rectangle"
+
+fn describe(s: Shape) -> str:
+    return "{s.name()}:{s.area()}"
+
+fn total_area(shapes: [Shape]) -> f64:
+    var total = 0.0
+    for s in shapes:
+        total = total + s.area()
+    return total
+
+fn main() -> i32:
+    var ok = true
+    let c = Circle{r = 2.0}
+    let r = Rect{w = 3.0, h = 4.0}
+    let s1: Shape = c
+    let s2: Shape = r
+    ok = ok && s1.area() == 12.0
+    ok = ok && s2.area() == 12.0
+    ok = ok && s1.name() == "circle"
+    ok = ok && s2.name() == "rect"
+    ok = ok && describe(s1) == "circle:12.000000"
+    var shapes: [Shape]
+    shapes.push(c)
+    shapes.push(r)
+    ok = ok && total_area(shapes) == 24.0
+    let named: Named = r
+    ok = ok && named.label() == "rectangle"
+    // The same struct used directly still calls its own method.
+    ok = ok && c.area() == 12.0
+    if ok:
+        io.print_line("interface_ok=true")
+        return 0
+    io.print_line("interface_ok=false")
+    return 1

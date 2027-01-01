@@ -1,0 +1,440 @@
+// std/app.mkod - MKOD standard library: a desktop app framework on WebView2
+// (MKOD 1.0.7).
+//
+// `App` is the MKOD-native answer to Tauri: a window of the program's own that
+// hosts a page, with the program and the page calling each other directly.
+//
+//   import std.app as app
+//   import std.io
+//
+//   fn add(payload: str) -> str:
+//       return "42"                      // the page gets this as the result
+//
+//   fn main() -> i32:
+//       var application = app.App.create("notes", "Notes", 900, 640)
+//       application.allow("add")          // permissions: only these commands run
+//       application.command("add", add)
+//       application.set_setting("theme", "dark")
+//       application.save()
+//       while application.run(50) == 1:   // pumps the window, serves the page
+//           ...
+//       return 0
+//
+// The page gets `window.mkod` (see `bridge_script`):
+//
+//   mkod.invoke("add", "hello").then(function (result) { ... });  // MKOD -> page
+//   mkod.emit("saved", "notes.json");                             // page -> MKOD
+//   mkod.on("status", function (text) { ... });                   // MKOD -> page event
+//
+// so a call goes page -> `command` handler -> result back to the page, and an
+// event goes either way. Commands a program has not allowed are refused with
+// "permission denied" and never reach the handler.
+//
+// Settings live in `%APPDATA%\MKOD\<app name>\settings.json` as JSON, embedded
+// resources are text the program puts into the build with `include_text` and
+// registers with `add_resource` (the page reads them through
+// `mkod.invoke("resource", "<name>")` when that command is allowed).
+//
+// When the WebView2 runtime is missing the app says so in one sentence
+// (`unavailable_message`) instead of failing with a COM error, and `run` returns
+// 0 straight away.
+
+import std.webview as wv
+import std.json as json
+import std.fs
+import std.path
+import std.strings
+import std.tray as tray
+import std.env
+
+// A command the page can call: `mkod.invoke(name, payload)` runs `handler` with
+// the payload text and sends the returned text back as the result.
+pub struct Command:
+    name: str
+    handler: fn(payload: str) -> str
+
+// An event the page sent with `mkod.emit(name, payload)`.
+pub struct Event:
+    kind: str
+    payload: str
+
+// Text the program embedded in its build (an HTML page, a script, a style
+// sheet) and serves through the `resource` command.
+pub struct Resource:
+    name: str
+    text: str
+
+// The page-side bridge: `window.mkod` with `invoke`, `emit` and `on`.
+pub fn bridge_script() -> str:
+    return "(function () {{\n" +
+        "  var pending = {{}};\n" +
+        "  var listeners = {{}};\n" +
+        "  var nextId = 1;\n" +
+        "  function post(message) {{\n" +
+        "    if (window.mkod && window.mkod.send) {{ return window.mkod.send(JSON.stringify(message)); }}\n" +
+        "    return false;\n" +
+        "  }}\n" +
+        "  var api = {{\n" +
+        "    invoke: function (command, payload) {{\n" +
+        "      return new Promise(function (resolve, reject) {{\n" +
+        "        var id = nextId++;\n" +
+        "        pending[id] = {{ resolve: resolve, reject: reject }};\n" +
+        "        if (!post({{ kind: \"call\", id: id, cmd: command, payload: payload === undefined ? \"\" : String(payload) }})) {{\n" +
+        "          delete pending[id];\n" +
+        "          reject(new Error(\"the MKOD bridge is not connected\"));\n" +
+        "        }}\n" +
+        "      }});\n" +
+        "    }},\n" +
+        "    emit: function (event, payload) {{\n" +
+        "      post({{ kind: \"emit\", event: event, payload: payload === undefined ? \"\" : String(payload) }});\n" +
+        "    }},\n" +
+        "    on: function (event, handler) {{\n" +
+        "      if (!listeners[event]) {{ listeners[event] = []; }}\n" +
+        "      listeners[event].push(handler);\n" +
+        "    }},\n" +
+        "    _result: function (id, ok, payload) {{\n" +
+        "      var entry = pending[id];\n" +
+        "      if (!entry) {{ return; }}\n" +
+        "      delete pending[id];\n" +
+        "      if (ok) {{ entry.resolve(payload); }} else {{ entry.reject(new Error(payload)); }}\n" +
+        "    }},\n" +
+        "    _event: function (event, payload) {{\n" +
+        "      var handlers = listeners[event];\n" +
+        "      if (!handlers) {{ return; }}\n" +
+        "      for (var i = 0; i < handlers.length; i++) {{\n" +
+        "        try {{ handlers[i](payload); }} catch (e) {{}}\n" +
+        "      }}\n" +
+        "    }}\n" +
+        "  }};\n" +
+        "  window.mkodApp = api;\n" +
+        "  window.mkod = window.mkod || {{}};\n" +
+        "  window.mkod.invoke = api.invoke;\n" +
+        "  window.mkod.emit = api.emit;\n" +
+        "  window.mkod.on = api.on;\n" +
+        "  window.mkod.onEvent = api.on;\n" +
+        "}})();\n"
+
+// Escapes a string so it can be embedded in JavaScript source.
+fn js_quote(text: str) -> str:
+    var out = strings.replace_all(text, "\\", "\\\\")
+    out = strings.replace_all(out, "\"", "\\\"")
+    out = strings.replace_all(out, "\r", "\\r")
+    out = strings.replace_all(out, "\n", "\\n")
+    return "\"" + out + "\""
+
+// True when the WebView2 runtime is installed.
+pub fn available() -> bool:
+    return wv.available()
+
+// The sentence a program shows when the WebView2 runtime is missing.
+pub fn unavailable_message() -> str:
+    return "This app needs the Microsoft Edge WebView2 runtime, which Windows 10 and 11 " +
+           "usually ship with. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ " +
+           "and start the app again."
+
+fn appdata_dir() -> str:
+    let base = env.get("APPDATA")
+    if base.len() > 0:
+        return base
+    return fs.temp_dir()
+
+// A starter page that uses the bridge: a button calls the `ping` command and
+// shows every event the program emits.
+pub fn default_page(title: str) -> str:
+    return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>" + title +
+        "</title>\n<style>body{{font-family:Segoe UI,sans-serif;margin:2rem;}}</style>" +
+        "</head>\n<body><h1>" + title + "</h1>\n" +
+        "<p id=\"status\">connecting...</p>\n" +
+        "<button id=\"ping\">Call mkod.invoke(\"ping\")</button>\n" +
+        "<pre id=\"log\"></pre>\n" +
+        "<script>\n" +
+        "  var log = document.getElementById(\"log\");\n" +
+        "  var status = document.getElementById(\"status\");\n" +
+        "  function line(text) {{ log.textContent = text + \"\\n\" + log.textContent; }}\n" +
+        "  mkod.on(\"status\", function (text) {{ status.textContent = text; }});\n" +
+        "  document.getElementById(\"ping\").addEventListener(\"click\", function () {{\n" +
+        "    mkod.invoke(\"ping\", \"hello\").then(function (result) {{ line(\"ping -> \" + result); }},\n" +
+        "                                        function (error) {{ line(\"ping failed: \" + error.message); }});\n" +
+        "  }});\n" +
+        "  if (window.mkod && window.mkod.emit) {{ mkod.emit(\"ready\", \"page\"); }}\n" +
+        "</script>\n</body></html>\n"
+
+// The app: a WebView2 window, the commands the page may call, the events it
+// sends, the settings file and the embedded resources.
+pub struct App:
+    view: wv.WebView
+    name: str
+    title: str
+    permissions: [str]
+    commands: [Command]
+    events: [Event]
+    settings: json.Json
+    settings_file: str
+    resources: [Resource]
+    closed: bool
+    tray: tray.Tray
+
+    // A window with the starter page.
+    pub fn create(name: str, title: str, width: i32, height: i32) -> App:
+        return App.create_page(name, title, default_page(title), width, height, false)
+
+    // A window that shows `html`; `hidden` keeps it out of sight (for tests).
+    pub fn create_page(name: str, title: str, html: str, width: i32, height: i32,
+                       hidden: bool) -> App:
+        let profile = path.join(path.join(appdata_dir(), "MKOD"), name)
+        fs.mkdir(profile)
+        let empty_view = wv.WebView{handle = null}
+        let empty_tray = tray.Tray{active = false}
+        let settings_file = path.join(profile, "settings.json")
+        var no_permissions: [str]
+        var no_commands: [Command]
+        var no_events: [Event]
+        var no_resources: [Resource]
+        var application = App{view = empty_view, name = name, title = title, permissions = no_permissions, commands = no_commands, events = no_events, settings = json.Json.object(), settings_file = settings_file, resources = no_resources, closed = false, tray = empty_tray}
+        application.load()
+        application.view = wv.WebView.open_with("", title, profile, bridge_script(), "", width,
+                                                height)
+        if application.view.valid():
+            application.view.show_html(html)
+            if hidden:
+                application.view.hide()
+        return application
+
+    // True when the window and its WebView2 controller exist.
+    pub fn valid(self) -> bool:
+        return self.view.valid()
+
+    pub fn last_error(self) -> str:
+        return self.view.last_error()
+
+    pub fn profile_dir(self) -> str:
+        return self.view.profile_dir()
+
+    // --- permissions ---
+
+    // Allows one command. Nothing runs until it is allowed.
+    pub fn allow(self, command: str) -> void:
+        self.permissions.push(command)
+
+    // Allows every command (a trusted local page).
+    pub fn allow_all(self) -> void:
+        self.permissions.push("*")
+
+    pub fn allowed(self, command: str) -> bool:
+        var index = 0
+        while index < self.permissions.len():
+            if self.permissions[index] == "*" or self.permissions[index] == command:
+                return true
+            index += 1
+        return false
+
+    // --- commands: page -> MKOD ---
+
+    pub fn command(self, name: str, handler: fn(payload: str) -> str) -> void:
+        self.commands.push(Command{name = name, handler = handler})
+
+    // --- resources ---
+
+    // Registers text the program embedded with `include_text`; the page reads
+    // it with `mkod.invoke("resource", "<name>")` when `resource` is allowed.
+    pub fn add_resource(self, name: str, text: str) -> void:
+        self.resources.push(Resource{name = name, text = text})
+
+    pub fn resource(self, name: str) -> str:
+        var found = ""
+        var index = 0
+        while index < self.resources.len():
+            if self.resources[index].name == name:
+                found = self.resources[index].text
+            index += 1
+        return found
+
+    // --- settings: a JSON file per app under %APPDATA%\MKOD\<name> ---
+
+    pub fn settings_path(self) -> str:
+        return self.settings_file
+
+    // Reads the settings file; a missing or broken file leaves the settings
+    // empty instead of failing.
+    pub fn load(self) -> bool:
+        if !fs.is_file(self.settings_file):
+            return false
+        let text = fs.read_text(self.settings_file)
+        let parsed = json.Json.parse(text)
+        if !parsed.valid():
+            return false
+        self.settings = parsed
+        return true
+
+    pub fn save(self) -> bool:
+        let folder = path.parent(self.settings_file)
+        if folder.len() > 0:
+            fs.mkdir(folder)
+        return fs.write_text(self.settings_file, self.settings.to_pretty())
+
+    pub fn setting(self, key: str) -> str:
+        return self.settings.get_str(key)
+
+    pub fn set_setting(self, key: str, value: str) -> bool:
+        return self.settings.set_str(key, value)
+
+    pub fn setting_i32(self, key: str, fallback: i32) -> i32:
+        if self.settings.has(key):
+            return self.settings.get_i32(key)
+        return fallback
+
+    pub fn set_setting_i32(self, key: str, value: i32) -> bool:
+        return self.settings.set_int(key, value)
+
+    pub fn settings_text(self) -> str:
+        return self.settings.to_text()
+
+    // --- events: MKOD -> page ---
+
+    // Sends an event to the page; `mkod.on(name, handler)` receives the payload.
+    pub fn emit(self, event: str, payload: str) -> bool:
+        if !self.view.valid():
+            return false
+        return self.view.eval("window.mkodApp && window.mkodApp._event(" + js_quote(event) + ", " +
+                              js_quote(payload) + ")")
+
+    // --- events: page -> MKOD ---
+
+    // The next event the page sent, or an empty event when none arrived within
+    // `timeout_ms`.
+    pub fn next_event(self, timeout_ms: i32) -> Event:
+        if self.events.len() == 0:
+            self.pump(timeout_ms)
+        if self.events.len() == 0:
+            return Event{kind = "", payload = ""}
+        let event = self.events[0]
+        self.events.remove_at(0)
+        return event
+
+    // Serves the page messages (command calls and events) and pumps the window
+    // for up to `timeout_ms`; returns the number of messages handled.
+    pub fn pump(self, timeout_ms: i32) -> i32:
+        if !self.view.valid():
+            self.closed = true
+            return 0
+        var handled = 0
+        var text = self.view.poll(timeout_ms)
+        while text.len() > 0:
+            handled += 1
+            self.handle_message(text)
+            text = self.view.poll(0)
+        return handled
+
+    fn handle_message(self, text: str) -> void:
+        let message = json.Json.parse(text)
+        if !message.valid():
+            return
+        let kind = message.get_str("kind")
+        if kind == "call":
+            let id = message.get_i32("id")
+            let command = message.get_str("cmd")
+            let payload = message.get_str("payload")
+            let id_text = "{id}"
+            if !self.allowed(command):
+                self.answer(id_text, false, "permission denied: " + command)
+                return
+            if command == "resource":
+                let text_out = self.resource(payload)
+                if text_out.len() > 0:
+                    self.answer(id_text, true, text_out)
+                else:
+                    self.answer(id_text, false, "unknown resource: " + payload)
+                return
+            var found = false
+            var result = ""
+            var index = 0
+            while index < self.commands.len():
+                if self.commands[index].name == command:
+                    let handler = self.commands[index].handler
+                    result = handler(payload)
+                    found = true
+                index += 1
+            if found:
+                self.answer(id_text, true, result)
+            else:
+                self.answer(id_text, false, "unknown command: " + command)
+        elif kind == "emit":
+            let event_kind = message.get_str("event")
+            let event_payload = message.get_str("payload")
+            self.events.push(Event{kind = event_kind, payload = event_payload})
+
+    fn answer(self, id_text: str, ok: bool, payload: str) -> void:
+        if ok:
+            self.view.eval("window.mkodApp && window.mkodApp._result(" + id_text + ", true, " +
+                           js_quote(payload) + ")")
+        else:
+            self.view.eval("window.mkodApp && window.mkodApp._result(" + id_text + ", false, " +
+                           js_quote(payload) + ")")
+
+    // --- window, tray and notifications ---
+
+    pub fn set_title(self, title: str) -> bool:
+        self.title = title
+        return self.view.set_title(title)
+
+    // Hides the window and keeps the app in the notification area; the tray
+    // icon is created on the first call.
+    pub fn minimise_to_tray(self, tooltip: str, icon_path: str) -> bool:
+        if !self.tray.valid():
+            self.tray = tray.Tray.create(tooltip, icon_path)
+        if !self.tray.valid():
+            return false
+        return self.view.hide()
+
+    pub fn restore_from_tray(self) -> bool:
+        return self.view.show()
+
+    pub fn in_tray(self) -> bool:
+        return self.tray.valid()
+
+    // A Windows 10/11 notification through the tray icon (create the tray
+    // first with `minimise_to_tray`).
+    pub fn notify(self, title: str, text: str) -> bool:
+        if !self.tray.valid():
+            return false
+        return self.tray.notify(title, text)
+
+    // Pumps the tray and returns its next event (see std.tray).
+    pub fn poll_tray(self) -> i32:
+        if !self.tray.valid():
+            return 0
+        return self.tray.poll()
+
+    pub fn is_closed(self) -> bool:
+        return self.closed
+
+    // --- the loop ---
+
+    // Pumps the window and serves the page. Returns 1 while the app is running
+    // and 0 once the window is closed (or could not be opened at all).
+    pub fn run(self, timeout_ms: i32) -> i32:
+        if !self.view.valid():
+            self.closed = true
+            return 0
+        self.pump(timeout_ms)
+        // The window's own events (navigating, navigated, title, script, ...) are
+        // informational; they are drained here so `next_event` only ever hands
+        // back what the page sent. `next_event` pumps the window as well, so a
+        // page message can arrive while the queue is drained: it is served here
+        // (MKOD 1.0.7) instead of being dropped with the informational events.
+        var event = self.view.next_event(0)
+        while event.kind.len() > 0:
+            if event.kind == "closed":
+                self.closed = true
+            elif event.kind == "message":
+                self.handle_message(event.text)
+            event = self.view.next_event(0)
+        if self.closed:
+            return 0
+        return 1
+
+    pub fn close(self) -> void:
+        if self.tray.valid():
+            self.tray.close()
+        self.view.close()
+        self.closed = true

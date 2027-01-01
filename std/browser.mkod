@@ -1,0 +1,110 @@
+// std/browser.mkod - MKOD standard library: browser engine discovery and
+// chromeless Edge windows.
+//
+// `webview2_version()` reports the installed WebView2 Evergreen runtime (the
+// engine embedded in native apps); `Browser.launch` starts a real Edge window
+// without browser chrome (`msedge.exe --app=<url>`), which a program can track,
+// wait for and close. `open_external` hands a URL or file to the default handler.
+
+extern "C":
+    link "shell32"
+    fn mk_browser_webview_version(out: ptr) -> i32
+    fn mk_browser_edge_path(out: ptr) -> i32
+    fn mk_browser_launch(url: ptr u8, width: i32, height: i32) -> ptr
+    fn mk_browser_running(handle: ptr) -> i32
+    fn mk_browser_wait(handle: ptr, milliseconds: i32) -> i32
+    fn mk_browser_close(handle: ptr) -> void
+    fn mk_browser_free(handle: ptr) -> void
+    fn mk_browser_open_external(url: ptr u8) -> i32
+
+// True when the WebView2 Evergreen runtime is installed.
+pub fn webview2_installed() -> bool:
+    var version: str = ""
+    return mk_browser_webview_version(&version) == 1
+
+// Installed WebView2 runtime version, or "" when it is absent.
+pub fn webview2_version() -> str:
+    var version: str = ""
+    if mk_browser_webview_version(&version) != 1:
+        return ""
+    return version
+
+// Full path of msedge.exe, or "" when Edge is not installed.
+pub fn edge_path() -> str:
+    var path: str = ""
+    if mk_browser_edge_path(&path) != 1:
+        return ""
+    return path
+
+pub fn edge_available() -> bool:
+    var path: str = ""
+    return mk_browser_edge_path(&path) == 1
+
+// Opens a URL or file with the user's default handler.
+pub fn open_external(url: str) -> bool:
+    return mk_browser_open_external(url) == 1
+
+// True when the text starts with a scheme `open_url` is willing to hand to
+// the shell: http://, https://, mailto: or file://.
+pub fn is_web_url(url: str) -> bool:
+    let lower = url.trim().lower()
+    if lower.starts_with("http://") || lower.starts_with("https://"):
+        return true
+    if lower.starts_with("mailto:") || lower.starts_with("file://"):
+        return true
+    return false
+
+// Opens a web URL (http://, https://, mailto:, file://) in the user's default
+// browser or mail client (MKOD 1.0.4). An empty string, a bare file name or an
+// unsupported scheme (javascript:, data:, cmd:, ...) is rejected without
+// launching anything, so untrusted text can be passed in safely.
+pub fn open_url(url: str) -> bool:
+    let target = url.trim()
+    if !is_web_url(target):
+        return false
+    return open_external(target)
+
+// A chromeless browser window driven by the system's Edge installation.
+pub struct Browser:
+    handle: ptr
+
+    pub fn launch(url: str, width: i32, height: i32) -> Browser:
+        return Browser{handle = mk_browser_launch(url, width, height)}
+
+    pub fn launch_url(url: str) -> Browser:
+        return Browser{handle = mk_browser_launch(url, 1024, 768)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    pub fn running(self) -> bool:
+        return mk_browser_running(self.handle) == 1
+
+    // Waits up to `milliseconds` for the window to be closed by the user.
+    pub fn wait(self, milliseconds: i32) -> bool:
+        return mk_browser_wait(self.handle, milliseconds) == 1
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_browser_close(self.handle)
+            mk_browser_free(self.handle)
+            self.handle = null
+
+// Diagnostics line for logs and about-boxes.
+pub fn report() -> str:
+    var text: str = "browser engine:\n"
+    let version = webview2_version()
+    if version.len() > 0:
+        text += "  webview2: installed "
+        text += version
+        text += "\n"
+    else:
+        text += "  webview2: not installed\n"
+    let edge = edge_path()
+    if edge.len() > 0:
+        text += "  edge: "
+        text += edge
+        text += "\n"
+    else:
+        text += "  edge: not installed\n"
+    return text

@@ -1,0 +1,106 @@
+// std/xml.mkod - MKOD standard library: small XML DOM parser and escaping
+// helpers. Supports elements, attributes, text, CDATA, comments, processing
+// instructions and the five predefined entities plus numeric character refs.
+
+extern "C":
+    fn mk_xml_parse(text: ptr u8, length: i64) -> ptr
+    fn mk_xml_free(node: ptr) -> void
+    fn mk_xml_valid(node: ptr) -> i32
+    fn mk_xml_tag(node: ptr, out: ptr) -> void
+    fn mk_xml_text(node: ptr, out: ptr) -> void
+    fn mk_xml_child_count(node: ptr) -> i32
+    fn mk_xml_child(node: ptr, index: i32) -> ptr
+    fn mk_xml_attr_count(node: ptr) -> i32
+    fn mk_xml_attr_name(node: ptr, index: i32, out: ptr) -> void
+    fn mk_xml_attr_value(node: ptr, index: i32, out: ptr) -> void
+    fn mk_xml_attr(node: ptr, name: ptr u8, out: ptr) -> i32
+    fn mk_xml_find(node: ptr, name: ptr u8) -> ptr
+
+// A parsed XML document or element. `free()` releases the whole tree; only
+// call it on a document returned by `parse` or `XmlDoc.parse`.
+pub struct XmlDoc:
+    root: ptr
+
+    pub fn parse(text: str) -> XmlDoc:
+        return XmlDoc{root = mk_xml_parse(text, text.len() as i64)}
+
+    pub fn valid(self) -> bool:
+        return mk_xml_valid(self.root) == 1
+
+    pub fn tag(self) -> str:
+        var text: str = ""
+        mk_xml_tag(self.root, &text)
+        return text
+
+    pub fn text(self) -> str:
+        var text: str = ""
+        mk_xml_text(self.root, &text)
+        return text
+
+    pub fn child_count(self) -> i32:
+        return mk_xml_child_count(self.root)
+
+    pub fn child(self, index: i32) -> XmlDoc:
+        return XmlDoc{root = mk_xml_child(self.root, index)}
+
+    pub fn attr_count(self) -> i32:
+        return mk_xml_attr_count(self.root)
+
+    pub fn attr_name(self, index: i32) -> str:
+        var text: str = ""
+        mk_xml_attr_name(self.root, index, &text)
+        return text
+
+    pub fn attr_value(self, index: i32) -> str:
+        var text: str = ""
+        mk_xml_attr_value(self.root, index, &text)
+        return text
+
+    pub fn attr(self, name: str) -> str:
+        var text: str = ""
+        if mk_xml_attr(self.root, name, &text) != 1:
+            return ""
+        return text
+
+    pub fn has_attr(self, name: str) -> bool:
+        var text: str = ""
+        return mk_xml_attr(self.root, name, &text) == 1
+
+    pub fn find(self, name: str) -> XmlDoc:
+        return XmlDoc{root = mk_xml_find(self.root, name)}
+
+    pub fn has_child(self, name: str) -> bool:
+        return mk_xml_find(self.root, name) != null
+
+    pub fn free(self) -> void:
+        if self.root != null:
+            mk_xml_free(self.root)
+            self.root = null
+
+// Convenience constructor: `var doc = xml.parse(text)`.
+pub fn parse(text: str) -> XmlDoc:
+    return XmlDoc.parse(text)
+
+// Escapes the five XML special characters.
+pub fn escape(text: str) -> str:
+    var out = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out = out.replace("\"", "&quot;").replace("'", "&apos;")
+    return out
+
+// Decodes the five predefined XML entities.
+pub fn unescape(text: str) -> str:
+    var out = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+    out = out.replace("&apos;", "'").replace("&amp;", "&")
+    return out
+
+// Builds "&lt;tag&gt;content&lt;/tag&gt;" with escaped content.
+pub fn element(tag: str, content: str) -> str:
+    return "<" + tag + ">" + escape(content) + "</" + tag + ">"
+
+// Builds an XML attribute fragment: ` name="value"`.
+pub fn attribute(name: str, value: str) -> str:
+    return " " + name + "=\"" + escape(value) + "\""
+
+// Builds an empty self-closing element: `<tag/>`.
+pub fn self_closing(tag: str) -> str:
+    return "<" + tag + "/>"

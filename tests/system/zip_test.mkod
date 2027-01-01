@@ -1,0 +1,186 @@
+// zip_test.mkod - std.zip tests (MKOD 1.0.3): method 0/8 round trips, levels,
+// Zip64 (many entries), comments, DOS time, duplicate names, path safety and
+// zip-bomb limits. Ends with `zip_ok=true`.
+import std.io
+import std.zip as zip
+import std.fs as fs
+import std.path as path
+import std.encoding as encoding
+
+fn main() -> i32:
+    var ok = true
+    let dir = path.join(fs.temp_dir(), "mkod_zip_test_103")
+    fs.remove_tree(dir)
+    ok = ok && fs.mkdir(dir)
+
+    // --- 1. basic writer/reader, method 0 and 8 ----------------------------
+    let archive = path.join(dir, "basic.zip")
+    var w = zip.ZipWriter.create(archive)
+    ok = ok && w.valid()
+    let big = "mkod zip payload text line. ".repeat(500)
+    ok = ok && w.add_text("plain.txt", "hello zip")
+    ok = ok && w.add_text_deflated("big.txt", big)
+    ok = ok && w.add_text_level("level1.txt", big, 1)
+    ok = ok && w.add_text_level("level9.txt", big, 9)
+    ok = ok && w.add_text_level("stored.txt", big, 0)
+    ok = ok && w.add_bytes("bin.dat", encoding.bytes_of_hex("000102ff"))
+    ok = ok && w.add_bytes_level("bin8.dat", encoding.bytes_of_hex("00112233445566778899aabbccddeeff"), 6)
+    ok = ok && w.set_comment("mkod archive comment")
+    ok = ok && w.finish()
+    ok = ok && zip.entry_count(archive) == 7
+    ok = ok && zip.read_text(archive, "plain.txt") == "hello zip"
+    ok = ok && zip.read_text(archive, "big.txt") == big
+    ok = ok && zip.read_text(archive, "level1.txt") == big
+    ok = ok && zip.read_text(archive, "level9.txt") == big
+    ok = ok && zip.read_text(archive, "stored.txt") == big
+    ok = ok && zip.entry_method(archive, "plain.txt") == 0
+    ok = ok && zip.entry_method(archive, "big.txt") == 8
+    ok = ok && zip.entry_method(archive, "stored.txt") == 0
+    ok = ok && zip.entry_size(archive, "big.txt") == big.len() as i64
+    ok = ok && zip.entry_compressed_size(archive, "big.txt") < big.len() as i64
+    ok = ok && zip.entry_compressed_size(archive, "stored.txt") == big.len() as i64
+    ok = ok && zip.archive_comment(archive) == "mkod archive comment"
+    ok = ok && !zip.is_zip64(archive)
+    let bin = zip.read_bytes(archive, "bin.dat")
+    ok = ok && encoding.hex_of_bytes(bin) == "000102ff"
+    let bin8 = zip.read_bytes(archive, "bin8.dat")
+    ok = ok && encoding.hex_of_bytes(bin8) == "00112233445566778899aabbccddeeff"
+    let when = zip.entry_time(archive, "big.txt")
+    ok = ok && when.len() == 19 && when.substr(4, 1) == "-" && when.substr(13, 1) == ":"
+    ok = ok && zip.entry_time(archive, "missing.txt") == ""
+    ok = ok && zip.entry_size(archive, "missing.txt") == -1
+    ok = ok && zip.entry_method(archive, "missing.txt") == -1
+    print_line("basic={ok}")
+
+    // --- 2. add_file from disk (streamed stored + compressed) --------------
+    let disk_file = path.join(dir, "source.bin")
+    let disk_text = "file content for the archive. ".repeat(300)
+    ok = ok && fs.write_bytes(disk_file, encoding.bytes_of_hex(encoding.hex_encode(disk_text)))
+    let archive2 = path.join(dir, "fromdisk.zip")
+    var w2 = zip.ZipWriter.create(archive2)
+    ok = ok && w2.add_file("stored.bin", disk_file, 0)
+    ok = ok && w2.add_file("packed.bin", disk_file, 6)
+    ok = ok && w2.finish()
+    ok = ok && zip.read_text(archive2, "stored.bin") == disk_text
+    ok = ok && zip.read_text(archive2, "packed.bin") == disk_text
+    ok = ok && zip.entry_method(archive2, "stored.bin") == 0
+    ok = ok && zip.entry_method(archive2, "packed.bin") == 8
+    print_line("addfile={ok}")
+
+    // --- 3. duplicate names ------------------------------------------------
+    let dup = path.join(dir, "dup.zip")
+    var w3 = zip.ZipWriter.create(dup)
+    ok = ok && w3.add_text("same.txt", "first")
+    ok = ok && w3.add_text("same.txt", "second")
+    ok = ok && w3.finish()
+    ok = ok && zip.entry_count(dup) == 2
+    ok = ok && zip.name_count(dup, "same.txt") == 2
+    ok = ok && zip.read_text(dup, "same.txt") == "second"
+    print_line("duplicate={ok}")
+
+    // --- 4. extract_all and CRC verification -------------------------------
+    let out = path.join(dir, "out")
+    ok = ok && zip.extract_all(archive, out)
+    ok = ok && fs.read_text(path.join(out, "big.txt")) == big
+    ok = ok && fs.read_text(path.join(out, "plain.txt")) == "hello zip"
+    ok = ok && zip.extract_file(archive, "level9.txt", path.join(out, "one.txt"))
+    ok = ok && fs.read_text(path.join(out, "one.txt")) == big
+    print_line("extract={ok}")
+
+    // --- 5. CRC check rejects a corrupted entry ----------------------------
+    let crc_bad = path.join(dir, "crc_bad.zip")
+    var raw = fs.read_bytes(archive)
+    // Flip one byte inside the stored payload of plain.txt ("hello zip").
+    var flipped = false
+    var i = 0
+    while i + 9 <= raw.len():
+        if raw[i] == 104 && raw[i + 1] == 101 && raw[i + 2] == 108 && raw[i + 3] == 108 && raw[i + 4] == 111 && raw[i + 5] == 32 && raw[i + 6] == 122 && raw[i + 7] == 105 && raw[i + 8] == 112:
+            raw[i + 8] = 113
+            flipped = true
+            break
+        i += 1
+    ok = ok && flipped
+    ok = ok && fs.write_bytes(crc_bad, raw)
+    ok = ok && zip.read_text(crc_bad, "plain.txt") == ""
+    ok = ok && zip.last_error().contains("CRC")
+    print_line("crc={ok}")
+
+
+    // --- 6. path safety ----------------------------------------------------
+    let evil = path.join(dir, "evil.zip")
+    var w4 = zip.ZipWriter.create(evil)
+    ok = ok && w4.add_text("../escape.txt", "x")
+    ok = ok && w4.add_text("ok.txt", "fine")
+    ok = ok && w4.finish()
+    let evil_out = path.join(dir, "evil_out")
+    ok = ok && !zip.extract_all(evil, evil_out)
+    ok = ok && zip.last_error().contains("..")
+    let evil2 = path.join(dir, "evil2.zip")
+    var w5 = zip.ZipWriter.create(evil2)
+    ok = ok && w5.add_text("CON.txt", "x")
+    ok = ok && w5.finish()
+    ok = ok && !zip.extract_all(evil2, path.join(dir, "evil_out2"))
+    ok = ok && zip.last_error().contains("reserved")
+    print_line("pathsafe={ok}")
+
+    // --- 7. zip-bomb limits ------------------------------------------------
+    let bomb = path.join(dir, "bomb.zip")
+    var w6 = zip.ZipWriter.create(bomb)
+    let a6 = w6.add_text_deflated("bomb.txt", "a".repeat(200000))
+    let a7 = w6.finish()
+    var l = true
+    l = l && a6 && a7
+    // Each call is evaluated even when an earlier check failed, so one
+    // failure does not hide the others.
+    let s1 = zip.set_limits(1000, 0)
+    let r1 = zip.read_text(bomb, "bomb.txt")
+    let e1 = zip.last_error()
+    l = l && s1 && r1 == "" && e1.contains("size limit")
+    let s2 = zip.set_limits(67108864, 5)
+    let r2 = zip.read_text(bomb, "bomb.txt")
+    let e2 = zip.last_error()
+    l = l && s2 && r2 == "" && e2.contains("ratio")
+    // The default 200:1 limit rejects this extreme payload; a generous limit
+    // (1000:1) lets it through, and reset_limits restores the default.
+    let s3 = zip.set_limits(0, 1000)
+    let r3 = zip.read_text(bomb, "bomb.txt")
+    l = l && s3 && r3.len() == 200000
+    let s4 = zip.reset_limits()
+    let r4 = zip.read_text(bomb, "bomb.txt")
+    l = l && s4 && r4 == ""
+    ok = ok && l
+    print_line("limits={l}")
+
+    // --- 8. missing archive errors -----------------------------------------
+    let missing_list = zip.list(path.join(dir, "does_not_exist.zip"))
+    let missing_read = zip.read_text(path.join(dir, "does_not_exist.zip"), "a")
+    let missing_err = zip.last_error()
+    let e_ok = missing_list.len() == 0 && missing_read == "" && missing_err.len() > 0
+    ok = ok && e_ok
+    print_line("errors={e_ok}")
+
+    // --- 9. many entries (Zip64 end records above 65535 entries) -----------
+    let many = path.join(dir, "many.zip")
+    var w7 = zip.ZipWriter.create(many)
+    var n = 0
+    var many_ok = true
+    while n < 66000:
+        if !w7.add_text("e{n}.txt", "v{n}"):
+            many_ok = false
+            break
+        n += 1
+    let many_finish = w7.finish()
+    let many_count = zip.entry_count(many)
+    let many_z64 = zip.is_zip64(many)
+    let many_first = zip.read_text(many, "e0.txt")
+    let many_last = zip.read_text(many, "e65999.txt")
+    let m_ok = many_ok && many_finish && many_count == 66000 && many_z64 && many_first == "v0" && many_last == "v65999"
+    ok = ok && m_ok
+    print_line("many={m_ok} entries={many_count}")
+
+    fs.remove_tree(dir)
+    print_line("zip_ok={ok}")
+    if ok:
+        return 0
+    return 1
+

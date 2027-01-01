@@ -1,0 +1,91 @@
+// physics_demo.mkod - MKOD 1.0.7: std.physics in action.
+//
+//   markk run examples\physics_demo.mkod
+//
+// Builds a small world (a floor, a wall, a pile of crates, two balls), lets it
+// settle, prints where everything came to rest, fires a raycast to find the
+// floor under a point and walks a character into the wall. No window, so it
+// runs in a second and its output can be diffed.
+import std.io
+import std.physics as physics
+
+fn main() -> i32:
+    var world = physics.World.create()
+    let floor = world.add_solid(0.0, -0.5, 0.0, 20.0, 0.5, 20.0, 0.0)
+    let wall = world.add_solid(3.0, 1.0, 0.0, 0.25, 1.0, 5.0, 0.0)
+    print_line("world: gravity={world.gravity_y()} bodies={world.body_count()}")
+
+    // Three crates dropped from different heights, and two balls.
+    let crate_a = world.add_box(0.0, 6.0, 0.0, 0.5, 0.5, 0.5, 2.0, 0.1, 0.6, false)
+    let crate_b = world.add_box(0.2, 9.0, 0.1, 0.5, 0.5, 0.5, 2.0, 0.1, 0.6, false)
+    let crate_c = world.add_box(-2.0, 2.0, 0.0, 0.5, 0.5, 0.5, 1.5, 0.1, 0.6, false)
+    let ball_a = world.add_sphere(1.5, 5.0, 0.0, 0.4, 1.0, 0.5, 0.4, false)
+    let ball_b = world.add_sphere(-1.0, 8.0, 1.0, 0.4, 1.0, 0.5, 0.4, false)
+
+    var step = 0
+    while step < 300:
+        world.step(1.0 / 60.0)
+        step += 1
+    print_line("after {step} steps (5 s):")
+    print_line("  crate A y={world.y(crate_a)} grounded={world.grounded(crate_a)}")
+    print_line("  crate B y={world.y(crate_b)} grounded={world.grounded(crate_b)}")
+    print_line("  crate C y={world.y(crate_c)} grounded={world.grounded(crate_c)}")
+    print_line("  ball A  y={world.y(ball_a)}  ball B y={world.y(ball_b)}")
+
+    // Something to push around: an impulse of 30 kg*m/s on a 2 kg crate.
+    world.apply_impulse(crate_c, 30.0, 0.0, 0.0)
+    print_line("  impulse on crate C: vx={world.velocity_x(crate_c)}")
+    var settle = 0
+    while settle < 120:
+        world.step(1.0 / 60.0)
+        settle += 1
+    print_line("  crate C slid to x={world.x(crate_c)}")
+
+    // A raycast straight down at (6, 4, 0): the floor is the only thing there.
+    let hit = world.raycast(6.0, 4.0, 0.0, 0.0, -1.0, 0.0, 50.0)
+    print_line("raycast: body={hit.body} distance={hit.distance} normal=({hit.nx}, {hit.ny}, {hit.nz})")
+
+    // A trigger volume and the bodies inside it.
+    let gate = world.add_box(6.0, 0.4, 0.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0, true)
+    let probe = world.add_box(6.0, 0.4, 0.0, 0.2, 0.2, 0.2, 1.0, 0.0, 0.0, false)
+    world.step(1.0 / 60.0)
+    print_line("trigger overlaps: {world.overlap_count(gate)} bodies, is_trigger={world.is_trigger(gate)}")
+    print_line("  probe inside: {world.overlaps_any(probe)}")
+
+    // Walk a character into the wall at x = 2.75 (its face).
+    let walker = world.add_box(0.0, 0.5, 4.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0, false)
+    let flags = world.move_character(walker, 10.0, 0.0, 0.0)
+    print_line("character: hit={flags & physics.HIT_SOMETHING} x={world.x(walker)}")
+    let drop = world.move_character(walker, 0.0, -3.0, 0.0)
+    print_line("character falls: ground={drop & physics.HIT_GROUND} y={world.y(walker)}")
+
+    // Shapes beyond the box and the sphere: a capsule and a convex hull (an
+    // octahedron) dropped from a height, and a triangle mesh shelf.
+    let pill = world.add_capsule(-4.0, 3.0, 3.0, 0.5, 0.3, 1.0, 0.1, 0.5, false)
+    let octa: [f64] = [0.5, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.5,
+                       0.0, 0.0, -0.5]
+    let gem = world.add_hull(octa, -1.0, 6.0, 3.0, 1.0, 0.1, 0.6, false)
+    let quad: [f64] = [-2.0, 0.0, -2.0, 2.0, 0.0, -2.0, 2.0, 0.0, 2.0, -2.0, 0.0, 2.0]
+    let quad_indices: [i32] = [0, 2, 1, 0, 3, 2]
+    let shelf = world.add_mesh(quad, quad_indices, -8.0, 1.0, 3.0, 0.6)
+    let pebble = world.add_box(-8.0, 3.0, 3.0, 0.3, 0.3, 0.3, 1.0, 0.1, 0.6, false)
+    var settle_shapes = 0
+    while settle_shapes < 240:
+        world.step(1.0 / 60.0)
+        settle_shapes += 1
+    print_line("capsule y={world.y(pill)}  hull y={world.y(gem)}  mesh shelf={shelf} pebble y={world.y(pebble)}")
+    print_line("hull rotation: ({world.rotation_x(gem)}, {world.rotation_y(gem)}, {world.rotation_z(gem)})")
+
+    // A hinged pendulum: a static pivot and a bob one metre away, joined by a
+    // hinge around Z. It swings down to hang under the pivot.
+    let pivot = world.add_solid(-12.0, 8.0, 0.0, 0.25, 0.25, 0.25, 0.0)
+    let bob = world.add_box(-11.0, 8.0, 0.0, 0.25, 0.25, 0.25, 1.0, 0.1, 0.5, false)
+    let hinge = world.add_hinge_joint(pivot, bob, -12.0, 8.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    var swing = 0
+    while swing < 180:
+        world.step(1.0 / 60.0)
+        swing += 1
+    print_line("pendulum: hinge={hinge} joints={world.joint_count()} bob=({world.x(bob)}, {world.y(bob)})")
+
+    world.close()
+    return 0

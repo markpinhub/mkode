@@ -1,0 +1,873 @@
+// std/engine.mkod - MKOD standard library: a small game engine (MKOD 1.0.7).
+//
+// The pieces a 3D game needs on top of `std.gfx3d`, `std.physics`, `std.assets`
+// and `std.audio`, written in MKOD itself so a game can read and change every
+// line of it:
+//
+//   * `Transform` - position, rotation (degrees) and scale of an object;
+//   * `Object` and `Scene` - named objects with a mesh, a texture, a tag, a
+//     physics body index and a parent (`set_parent`); the world matrix of an
+//     object multiplies the transforms of its ancestors, so a child follows its
+//     parent. One `draw(device)` renders the whole scene, and `save(path)` /
+//     `Scene.load(path)` write and read it as JSON;
+//   * `Component` - a named bag of numbers attached to an object ("health" with
+//     100, "spin" with 90): `add_component`, `set_value`, `value`. Components
+//     are saved with the scene and travel inside a prefab;
+//   * prefabs - `save_prefab(index, path)` writes an object with its children
+//     and their components, `spawn_prefab(path, x, y, z)` stamps a copy into the
+//     scene as many times as a game wants;
+//   * `Camera` - eye, target, field of view and the near/far planes;
+//   * `InputMap` - actions bound to keys, mouse buttons and gamepad buttons
+//     (`pressed`, `down`), the movement axes from WASD / the left stick, the
+//     right stick and the triggers, plus `rumble`;
+//   * `FixedStep` - a fixed-timestep accumulator for the simulation loop.
+//
+//   import std.engine as engine
+//
+//   var scene = engine.Scene.create()
+//   var crate = scene.add("crate")
+//   scene.set_position(crate, 0.0, 1.0, 0.0)
+//   var input = engine.InputMap.create()
+//   input.bind_key("jump", 32)                 // space
+//   input.bind_gamepad("jump", 0)              // A
+//   var clock = engine.FixedStep.create(60)
+//   while !device.closed():
+//       device.pump()
+//       if input.pressed(device, "jump"):
+//           ... jump ...
+//       scene.draw(device)
+//       device.end()
+import std.gfx3d as g3d
+import std.json as json
+import std.fs
+import std.math as math
+import std.devices as devices
+import std.physics as physics
+
+// Position, rotation (degrees, around X, then Y, then Z) and scale.
+pub struct Transform:
+    x: f64
+    y: f64
+    z: f64
+    rx: f64
+    ry: f64
+    rz: f64
+    sx: f64
+    sy: f64
+    sz: f64
+
+    pub fn create() -> Transform:
+        return Transform{x = 0.0, y = 0.0, z = 0.0, rx = 0.0, ry = 0.0, rz = 0.0,
+                         sx = 1.0, sy = 1.0, sz = 1.0}
+
+    // The model matrix of the transform as 16 row-major values (translation in
+    // row 3), the layout `gfx3d.Device.model_row` and `gfx3d.Batch.add_matrix`
+    // take: scale, then rotate around Z, Y and X, then translate.
+    pub fn matrix(self) -> [f64]:
+        let ax = self.rx * 3.141592653589793 / 180.0
+        let ay = self.ry * 3.141592653589793 / 180.0
+        let az = self.rz * 3.141592653589793 / 180.0
+        let cx = math.cos(ax)
+        let sx = math.sin(ax)
+        let cy = math.cos(ay)
+        let sy = math.sin(ay)
+        let cz = math.cos(az)
+        let sz = math.sin(az)
+        // Row-vector rotation matrices (the transpose of the column-vector
+        // ones); R = Rz * Ry * Rx means: X first, then Y, then Z.
+        let m00 = cy * cz
+        let m01 = cy * sz
+        let m02 = -sy
+        let m10 = sx * sy * cz - cx * sz
+        let m11 = sx * sy * sz + cx * cz
+        let m12 = sx * cy
+        let m20 = cx * sy * cz + sx * sz
+        let m21 = cx * sy * sz - sx * cz
+        let m22 = cx * cy
+        return [m00 * self.sx, m01 * self.sx, m02 * self.sx, 0.0,
+                m10 * self.sy, m11 * self.sy, m12 * self.sy, 0.0,
+                m20 * self.sz, m21 * self.sz, m22 * self.sz, 0.0,
+                self.x, self.y, self.z, 1.0]
+
+    // Loads the matrix into the model matrix of `device`.
+    pub fn apply(self, device: g3d.Device) -> void:
+        let m = self.matrix()
+        device.model_row(0, m[0], m[1], m[2], m[3])
+        device.model_row(1, m[4], m[5], m[6], m[7])
+        device.model_row(2, m[8], m[9], m[10], m[11])
+        device.model_row(3, m[12], m[13], m[14], m[15])
+
+// One object of a scene. The mesh and the texture are `std.gfx3d` handles; the
+// game owns the resources it loaded, a scene only points at them. `parent` is
+// the index of the object this one hangs from, -1 for a root.
+pub struct Object:
+    name: str
+    tag: str
+    transform: Transform
+    mesh: g3d.Mesh
+    texture: g3d.Texture
+    has_mesh: bool
+    has_texture: bool
+    visible: bool
+    body: i32          // the body index in a std.physics world, -1 when none
+    parent: i32        // the index of the parent object, -1 for a root
+
+// A component of an object: a kind ("spin", "health") and named numbers a game
+// hangs on the object. A scene keeps them, saves them and a prefab carries them.
+pub struct Component:
+    kind: str
+    owner: i32
+    names: [str]
+    values: [f64]
+
+// The product of two 4x4 row-major matrices (row-vector convention, the layout
+// `Transform.matrix` returns).
+fn mat_mul(a: [f64], b: [f64]) -> [f64]:
+    var out: [f64]
+    var row = 0
+    while row < 4:
+        var col = 0
+        while col < 4:
+            var sum = 0.0
+            var k = 0
+            while k < 4:
+                sum += a[row * 4 + k] * b[k * 4 + col]
+                k += 1
+            out.push(sum)
+            col += 1
+        row += 1
+    return out
+
+// Loads a 16-value row-major matrix into the model matrix of `device`.
+fn apply_matrix(device: g3d.Device, m: [f64]) -> void:
+    device.model_row(0, m[0], m[1], m[2], m[3])
+    device.model_row(1, m[4], m[5], m[6], m[7])
+    device.model_row(2, m[8], m[9], m[10], m[11])
+    device.model_row(3, m[12], m[13], m[14], m[15])
+
+// The position of `index` inside `members`, or -1 when it is not there.
+fn member_of(members: [i32], index: i32) -> i32:
+    var i = 0
+    while i < members.len():
+        if members[i] == index:
+            return i
+        i += 1
+    return -1
+
+// A list of objects, their components and a draw call, with JSON save/load.
+pub struct Scene:
+    objects: [Object]
+    components: [Component]
+    gravity: f64
+
+    pub fn create() -> Scene:
+        var none: [Object]
+        var no_components: [Component]
+        return Scene{objects = none, components = no_components, gravity = 9.81}
+
+    // Adds an object and returns its index. It has a transform at the origin
+    // and no mesh yet - `set_mesh` / `set_texture` give it one.
+    pub fn add(self, name: str) -> i32:
+        var object = Object{name = name, tag = "", transform = Transform.create(),
+                            mesh = g3d.Mesh{device = null, handle = null},
+                            texture = g3d.Texture{device = null, handle = null},
+                            has_mesh = false, has_texture = false, visible = true, body = -1,
+                            parent = -1}
+        self.objects.push(object)
+        return self.objects.len() - 1
+
+    pub fn count(self) -> i32:
+        return self.objects.len()
+
+    // The index of the first object with this name, or -1.
+    pub fn find(self, name: str) -> i32:
+        for i in 0..self.objects.len() - 1:
+            if self.objects[i].name == name:
+                return i
+        return -1
+
+    // The first object with this tag, or -1.
+    pub fn find_tag(self, tag: str) -> i32:
+        for i in 0..self.objects.len() - 1:
+            if self.objects[i].tag == tag:
+                return i
+        return -1
+
+    pub fn set_mesh(self, index: i32, mesh: g3d.Mesh) -> void:
+        self.objects[index].mesh = mesh
+        self.objects[index].has_mesh = true
+
+    pub fn set_texture(self, index: i32, texture: g3d.Texture) -> void:
+        self.objects[index].texture = texture
+        self.objects[index].has_texture = true
+
+    pub fn set_tag(self, index: i32, tag: str) -> void:
+        self.objects[index].tag = tag
+
+    pub fn set_visible(self, index: i32, visible: bool) -> void:
+        self.objects[index].visible = visible
+
+    pub fn set_position(self, index: i32, x: f64, y: f64, z: f64) -> void:
+        self.objects[index].transform.x = x
+        self.objects[index].transform.y = y
+        self.objects[index].transform.z = z
+
+    pub fn set_rotation(self, index: i32, rx: f64, ry: f64, rz: f64) -> void:
+        self.objects[index].transform.rx = rx
+        self.objects[index].transform.ry = ry
+        self.objects[index].transform.rz = rz
+
+    pub fn set_scale(self, index: i32, sx: f64, sy: f64, sz: f64) -> void:
+        self.objects[index].transform.sx = sx
+        self.objects[index].transform.sy = sy
+        self.objects[index].transform.sz = sz
+
+    // Binds the object to a body of a `std.physics.World`.
+    pub fn set_body(self, index: i32, body: i32) -> void:
+        self.objects[index].body = body
+
+    pub fn body(self, index: i32) -> i32:
+        return self.objects[index].body
+
+    pub fn position(self, index: i32) -> [f64]:
+        let t = self.objects[index].transform
+        return [t.x, t.y, t.z]
+
+    // --- hierarchy ----------------------------------------------------------
+    // Makes `parent` the parent of `index`; -1 detaches the object. False when
+    // an index is out of range, when the object would become its own ancestor
+    // or when `index` is the root of the scene (index 0 stays a root).
+    pub fn set_parent(self, index: i32, parent: i32) -> bool:
+        if index <= 0 || index >= self.objects.len():
+            return false
+        if parent < -1 || parent >= self.objects.len() || parent == index:
+            return false
+        // Walk up from the new parent: reaching `index` would be a cycle.
+        var walk = parent
+        var guard = 0
+        while walk >= 0 && guard < 64:
+            if walk == index:
+                return false
+            walk = self.objects[walk].parent
+            guard += 1
+        self.objects[index].parent = parent
+        return true
+
+    pub fn parent_of(self, index: i32) -> i32:
+        if index < 0 || index >= self.objects.len():
+            return -1
+        return self.objects[index].parent
+
+    // The indices of the objects that hang directly from `index`.
+    pub fn children_of(self, index: i32) -> [i32]:
+        var out: [i32]
+        var i = 0
+        while i < self.objects.len():
+            if self.objects[i].parent == index:
+                out.push(i)
+            i += 1
+        return out
+
+    // The world matrix of an object: its own matrix times the matrices of its
+    // ancestors, the layout `Transform.matrix` returns.
+    pub fn world_matrix(self, index: i32) -> [f64]:
+        if index < 0 || index >= self.objects.len():
+            var identity: [f64] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0]
+            return identity
+        var m = self.objects[index].transform.matrix()
+        var parent = self.objects[index].parent
+        var guard = 0
+        while parent >= 0 && parent < self.objects.len() && guard < 64:
+            m = mat_mul(m, self.objects[parent].transform.matrix())
+            parent = self.objects[parent].parent
+            guard += 1
+        return m
+
+    // Where an object ends up in the world once its parents are applied.
+    pub fn world_position(self, index: i32) -> [f64]:
+        let m = self.world_matrix(index)
+        return [m[12], m[13], m[14]]
+
+    // --- components ---------------------------------------------------------
+    // Attaches a component of `kind` to an object and returns its index (-1 when
+    // the object does not exist).
+    pub fn add_component(self, index: i32, kind: str) -> i32:
+        if index < 0 || index >= self.objects.len():
+            return -1
+        var names: [str]
+        var values: [f64]
+        self.components.push(Component{kind = kind, owner = index, names = names,
+                                       values = values})
+        return self.components.len() - 1
+
+    pub fn component_count(self) -> i32:
+        return self.components.len()
+
+    // The component of that kind on an object, or -1.
+    pub fn component_of(self, index: i32, kind: str) -> i32:
+        var i = 0
+        while i < self.components.len():
+            if self.components[i].owner == index && self.components[i].kind == kind:
+                return i
+            i += 1
+        return -1
+
+    pub fn has_component(self, index: i32, kind: str) -> bool:
+        return self.component_of(index, kind) >= 0
+
+    pub fn component_kind(self, component: i32) -> str:
+        if component < 0 || component >= self.components.len():
+            return ""
+        return self.components[component].kind
+
+    // Sets a field of a component; a field that is not there yet is added.
+    pub fn set_value(self, component: i32, name: str, value: f64) -> void:
+        if component < 0 || component >= self.components.len():
+            return
+        var i = 0
+        while i < self.components[component].names.len():
+            if self.components[component].names[i] == name:
+                self.components[component].values[i] = value
+                return
+            i += 1
+        self.components[component].names.push(name)
+        self.components[component].values.push(value)
+
+    // The field of a component, 0.0 when the field or the component is missing.
+    pub fn value(self, component: i32, name: str) -> f64:
+        if component < 0 || component >= self.components.len():
+            return 0.0
+        var i = 0
+        while i < self.components[component].names.len():
+            if self.components[component].names[i] == name:
+                return self.components[component].values[i]
+            i += 1
+        return 0.0
+
+    // Copies the position and the rotation of the physics body into the
+    // transform (call it after `world.step`). The rotation is the Euler angle
+    // triple `std.physics` reports in the same order a Transform composes.
+    pub fn sync_from_physics(self, index: i32, world: physics.World) -> void:
+        let body = self.objects[index].body
+        if body < 0:
+            return
+        self.objects[index].transform.x = world.x(body)
+        self.objects[index].transform.y = world.y(body)
+        self.objects[index].transform.z = world.z(body)
+        self.objects[index].transform.rx = world.rotation_x(body)
+        self.objects[index].transform.ry = world.rotation_y(body)
+        self.objects[index].transform.rz = world.rotation_z(body)
+
+    // Draws every visible object that has a mesh, each with its world matrix
+    // (its own transform times the transforms of its parents); returns how many
+    // were drawn.
+    pub fn draw(self, device: g3d.Device) -> i32:
+        var drawn = 0
+        for i in 0..self.objects.len() - 1:
+            if !self.objects[i].visible || !self.objects[i].has_mesh:
+                continue
+            apply_matrix(device, self.world_matrix(i))
+            if self.objects[i].has_texture:
+                device.draw(self.objects[i].mesh, self.objects[i].texture)
+            else:
+                device.draw_solid(self.objects[i].mesh)
+            drawn += 1
+        return drawn
+
+
+    // Writes the scene as JSON: the gravity, every object with its name, tag,
+    // visibility, physics body index, parent and transform, and the components.
+    // Meshes and textures are resources of the game, so they are not in the
+    // file.
+    pub fn save(self, path: str) -> bool:
+        var root = json.Json.object()
+        root.set_num("gravity", self.gravity)
+        var list = root.set_array("objects")
+        for i in 0..self.objects.len() - 1:
+            var entry = list.push_object()
+            entry.set_str("name", self.objects[i].name)
+            entry.set_str("tag", self.objects[i].tag)
+            entry.set_bool("visible", self.objects[i].visible)
+            entry.set_int("body", self.objects[i].body)
+            entry.set_int("parent", self.objects[i].parent)
+            let t = self.objects[i].transform
+            entry.set_num("x", t.x)
+            entry.set_num("y", t.y)
+            entry.set_num("z", t.z)
+            entry.set_num("rx", t.rx)
+            entry.set_num("ry", t.ry)
+            entry.set_num("rz", t.rz)
+            entry.set_num("sx", t.sx)
+            entry.set_num("sy", t.sy)
+            entry.set_num("sz", t.sz)
+        var comps = root.set_array("components")
+        var c = 0
+        while c < self.components.len():
+            var entry = comps.push_object()
+            entry.set_str("kind", self.components[c].kind)
+            entry.set_int("owner", self.components[c].owner)
+            var fields = entry.set_object("fields")
+            var f = 0
+            while f < self.components[c].names.len():
+                fields.set_num(self.components[c].names[f], self.components[c].values[f])
+                f += 1
+            c += 1
+        return fs.write_text(path, root.to_pretty())
+
+    // Reads a scene written by `save`. An empty scene when the file cannot be
+    // read or is not a scene.
+    pub fn load(path: str) -> Scene:
+        var scene = Scene.create()
+        let text = fs.read_text(path)
+        if text.len() == 0:
+            return scene
+        let root = json.Json.parse(text)
+        if !root.valid():
+            return scene
+        scene.gravity = root.get_f64("gravity")
+        let list = root.get("objects")
+        for i in 0..list.count() - 1:
+            let entry = list.at(i)
+            var parent = -1
+            if entry.has("parent"):
+                parent = entry.get_i32("parent")
+            var object = Object{name = entry.get_str("name"), tag = entry.get_str("tag"),
+                                transform = Transform.create(),
+                                mesh = g3d.Mesh{device = null, handle = null},
+                                texture = g3d.Texture{device = null, handle = null},
+                                has_mesh = false, has_texture = false,
+                                visible = entry.get_bool("visible"), body = entry.get_i32("body"),
+                                parent = parent}
+            object.transform.x = entry.get_f64("x")
+            object.transform.y = entry.get_f64("y")
+            object.transform.z = entry.get_f64("z")
+            object.transform.rx = entry.get_f64("rx")
+            object.transform.ry = entry.get_f64("ry")
+            object.transform.rz = entry.get_f64("rz")
+            object.transform.sx = entry.get_f64("sx")
+            object.transform.sy = entry.get_f64("sy")
+            object.transform.sz = entry.get_f64("sz")
+            scene.objects.push(object)
+        let comps = root.get("components")
+        var c = 0
+        while c < comps.count():
+            let entry = comps.at(c)
+            var names: [str]
+            var values: [f64]
+            let fields = entry.get("fields")
+            let keys = fields.keys()
+            var k = 0
+            while k < keys.len():
+                names.push(keys[k])
+                values.push(fields.get_f64(keys[k]))
+                k += 1
+            scene.components.push(Component{kind = entry.get_str("kind"),
+                                            owner = entry.get_i32("owner"), names = names,
+                                            values = values})
+            c += 1
+        return scene
+
+    // --- prefabs ------------------------------------------------------------
+    // Writes the object, everything that hangs from it and their components as a
+    // prefab file: a small scene a game stamps into the world as many times as
+    // it wants. False when the object does not exist or the file cannot be
+    // written.
+    pub fn save_prefab(self, index: i32, path: str) -> bool:
+        if index < 0 || index >= self.objects.len():
+            return false
+        var members: [i32]
+        members.push(index)
+        var i = 0
+        while i < members.len():
+            let current = members[i]
+            var j = 0
+            while j < self.objects.len():
+                if self.objects[j].parent == current && member_of(members, j) < 0:
+                    members.push(j)
+                j += 1
+            i += 1
+        var root = json.Json.object()
+        root.set_str("prefab", "mkod.prefab")
+        var list = root.set_array("objects")
+        var local = 0
+        while local < members.len():
+            let object = self.objects[members[local]]
+            var entry = list.push_object()
+            entry.set_str("name", object.name)
+            entry.set_str("tag", object.tag)
+            entry.set_bool("visible", object.visible)
+            entry.set_int("parent", member_of(members, object.parent))
+            entry.set_num("x", object.transform.x)
+            entry.set_num("y", object.transform.y)
+            entry.set_num("z", object.transform.z)
+            entry.set_num("rx", object.transform.rx)
+            entry.set_num("ry", object.transform.ry)
+            entry.set_num("rz", object.transform.rz)
+            entry.set_num("sx", object.transform.sx)
+            entry.set_num("sy", object.transform.sy)
+            entry.set_num("sz", object.transform.sz)
+            local += 1
+        var comps = root.set_array("components")
+        var c = 0
+        while c < self.components.len():
+            let owner = member_of(members, self.components[c].owner)
+            if owner >= 0:
+                var entry = comps.push_object()
+                entry.set_str("kind", self.components[c].kind)
+                entry.set_int("owner", owner)
+                var fields = entry.set_object("fields")
+                var f = 0
+                while f < self.components[c].names.len():
+                    fields.set_num(self.components[c].names[f], self.components[c].values[f])
+                    f += 1
+            c += 1
+        return fs.write_text(path, root.to_pretty())
+
+    // Reads a prefab written by `save_prefab` and adds a copy at (x, y, z): the
+    // children keep their offsets relative to the root. Returns the index of the
+    // new root, or -1 when the file cannot be read.
+    pub fn spawn_prefab(self, path: str, x: f64, y: f64, z: f64) -> i32:
+        let text = fs.read_text(path)
+        if text.len() == 0:
+            return -1
+        let root = json.Json.parse(text)
+        if !root.valid():
+            return -1
+        let list = root.get("objects")
+        if list.count() <= 0:
+            return -1
+        var added: [i32]
+        var i = 0
+        while i < list.count():
+            let entry = list.at(i)
+            var object = Object{name = entry.get_str("name"), tag = entry.get_str("tag"),
+                                transform = Transform.create(),
+                                mesh = g3d.Mesh{device = null, handle = null},
+                                texture = g3d.Texture{device = null, handle = null},
+                                has_mesh = false, has_texture = false,
+                                visible = entry.get_bool("visible"), body = -1, parent = -1}
+            object.transform.x = entry.get_f64("x")
+            object.transform.y = entry.get_f64("y")
+            object.transform.z = entry.get_f64("z")
+            object.transform.rx = entry.get_f64("rx")
+            object.transform.ry = entry.get_f64("ry")
+            object.transform.rz = entry.get_f64("rz")
+            object.transform.sx = entry.get_f64("sx")
+            object.transform.sy = entry.get_f64("sy")
+            object.transform.sz = entry.get_f64("sz")
+            if i == 0:
+                object.transform.x += x
+                object.transform.y += y
+                object.transform.z += z
+            else:
+                let parent_local = entry.get_i32("parent")
+                if parent_local >= 0 && parent_local < added.len():
+                    object.parent = added[parent_local]
+            self.objects.push(object)
+            added.push(self.objects.len() - 1)
+            i += 1
+        let comps = root.get("components")
+        var c = 0
+        while c < comps.count():
+            let entry = comps.at(c)
+            let owner_local = entry.get_i32("owner")
+            if owner_local >= 0 && owner_local < added.len():
+                var names: [str]
+                var values: [f64]
+                let fields = entry.get("fields")
+                let keys = fields.keys()
+                var k = 0
+                while k < keys.len():
+                    names.push(keys[k])
+                    values.push(fields.get_f64(keys[k]))
+                    k += 1
+                self.components.push(Component{kind = entry.get_str("kind"),
+                                               owner = added[owner_local], names = names,
+                                               values = values})
+            c += 1
+        return added[0]
+
+// A camera: where the eye is, what it looks at and the lens.
+pub struct Camera:
+    eye_x: f64
+    eye_y: f64
+    eye_z: f64
+    target_x: f64
+    target_y: f64
+    target_z: f64
+    fov: f64
+    near_z: f64
+    far_z: f64
+    aspect: f64
+
+    // A 60 degree camera at (0, 1.5, 4) looking at the origin.
+    pub fn create() -> Camera:
+        return Camera{eye_x = 0.0, eye_y = 1.5, eye_z = 4.0, target_x = 0.0, target_y = 0.0,
+                      target_z = 0.0, fov = 60.0, near_z = 0.1, far_z = 100.0, aspect = 0.0}
+
+    // Puts the eye at (ex, ey, ez), looking at (tx, ty, tz).
+    pub fn look_from(self, ex: f64, ey: f64, ez: f64, tx: f64, ty: f64, tz: f64) -> void:
+        self.eye_x = ex
+        self.eye_y = ey
+        self.eye_z = ez
+        self.target_x = tx
+        self.target_y = ty
+        self.target_z = tz
+
+    // Orbits the eye around a target: `yaw` around the Y axis, `pitch` above
+    // the horizon, both in degrees, at `distance`.
+    pub fn orbit(self, target_x: f64, target_y: f64, target_z: f64, distance: f64,
+                 yaw_degrees: f64, pitch_degrees: f64) -> void:
+        let yaw = yaw_degrees * 3.141592653589793 / 180.0
+        let pitch = pitch_degrees * 3.141592653589793 / 180.0
+        self.target_x = target_x
+        self.target_y = target_y
+        self.target_z = target_z
+        self.eye_x = target_x + math.cos(pitch) * math.sin(yaw) * distance
+        self.eye_y = target_y + math.sin(pitch) * distance
+        self.eye_z = target_z + math.cos(pitch) * math.cos(yaw) * distance
+
+    // Hands the camera to the device; true on success.
+    pub fn apply(self, device: g3d.Device) -> bool:
+        return device.camera(self.eye_x, self.eye_y, self.eye_z, self.target_x, self.target_y,
+                             self.target_z, self.fov, self.aspect, self.near_z, self.far_z)
+
+
+// An action map: the input of a game in terms of what the player wants to do
+// ("jump", "fire", "move") instead of keys. Actions are bound to keys (Windows
+// virtual-key codes), mouse buttons (0 left, 1 right, 2 middle) and gamepad
+// buttons (`std.devices.BUTTON_A` and friends).
+//
+// Call `poll()` once per frame - it reads the gamepad and remembers the
+// buttons of the previous frame, which is what makes `pressed()` an edge.
+pub struct InputMap:
+    keys: [i32]
+    keys_action: [str]
+    mouse: [i32]
+    mouse_action: [str]
+    pads: [i32]
+    pads_action: [str]
+    pad: i32
+    pad_buttons: i32
+    pad_prev: i32
+    pad_left_x: i32
+    pad_left_y: i32
+    pad_right_x: i32
+    pad_right_y: i32
+    pad_left_trigger: i32
+    pad_right_trigger: i32
+    pad_connected: bool
+
+    pub fn create() -> InputMap:
+        var no_i: [i32]
+        var no_s: [str]
+        return InputMap{keys = no_i, keys_action = no_s, mouse = no_i, mouse_action = no_s,
+                        pads = no_i, pads_action = no_s, pad = 0, pad_buttons = 0,
+                        pad_prev = 0, pad_left_x = 0, pad_left_y = 0, pad_right_x = 0,
+                        pad_right_y = 0, pad_left_trigger = 0, pad_right_trigger = 0,
+                        pad_connected = false}
+
+    // Uses another gamepad (0 .. 3).
+    pub fn set_gamepad(self, index: i32) -> void:
+        self.pad = index
+
+    pub fn bind_key(self, action: str, vk: i32) -> void:
+        self.keys.push(vk)
+        self.keys_action.push(action)
+
+    pub fn bind_mouse(self, action: str, button: i32) -> void:
+        self.mouse.push(button)
+        self.mouse_action.push(action)
+
+    pub fn bind_gamepad(self, action: str, mask: i32) -> void:
+        self.pads.push(mask)
+        self.pads_action.push(action)
+
+    // Reads the gamepad and keeps the previous snapshot for `pressed`.
+    pub fn poll(self) -> void:
+        if !devices.xinput_available():
+            self.pad_connected = false
+            self.pad_prev = self.pad_buttons
+            self.pad_buttons = 0
+            self.pad_left_x = 0
+            self.pad_left_y = 0
+            self.pad_right_x = 0
+            self.pad_right_y = 0
+            self.pad_left_trigger = 0
+            self.pad_right_trigger = 0
+            return
+        let state = devices.gamepad_state(self.pad)
+        self.pad_connected = state.connected
+        self.pad_prev = self.pad_buttons
+        self.pad_buttons = state.buttons
+        self.pad_left_x = state.left_x
+        self.pad_left_y = state.left_y
+        self.pad_right_x = state.right_x
+        self.pad_right_y = state.right_y
+        self.pad_left_trigger = state.left_trigger
+        self.pad_right_trigger = state.right_trigger
+
+    // True when the gamepad of this map is plugged in (after `poll`).
+    pub fn gamepad_connected(self) -> bool:
+        return self.pad_connected
+
+    // The horizontal axis of the right stick: -1 left, +1 right.
+    pub fn axis_right_x(self) -> f64:
+        if !self.pad_connected:
+            return 0.0
+        let stick = devices.apply_deadzone(self.pad_right_x, devices.STICK_DEADZONE) as f64
+        return stick / 32767.0
+
+    // The vertical axis of the right stick: -1 down, +1 up (the hardware
+    // reports Y downwards, the map flips it).
+    pub fn axis_right_y(self) -> f64:
+        if !self.pad_connected:
+            return 0.0
+        let stick = devices.apply_deadzone(self.pad_right_y, devices.STICK_DEADZONE) as f64
+        return -stick / 32767.0
+
+    // The left trigger as 0.0 .. 1.0 (the hardware reports 0 .. 255).
+    pub fn trigger_left(self) -> f64:
+        if !self.pad_connected:
+            return 0.0
+        if self.pad_left_trigger <= devices.TRIGGER_DEADZONE:
+            return 0.0
+        return self.pad_left_trigger as f64 / devices.TRIGGER_MAX as f64
+
+    // The right trigger as 0.0 .. 1.0.
+    pub fn trigger_right(self) -> f64:
+        if !self.pad_connected:
+            return 0.0
+        if self.pad_right_trigger <= devices.TRIGGER_DEADZONE:
+            return 0.0
+        return self.pad_right_trigger as f64 / devices.TRIGGER_MAX as f64
+
+    // Spins the two motors of the gamepad: 0 .. 65535 each. Returns true when
+    // the rumble was handed to the driver.
+    pub fn rumble(self, left: i32, right: i32) -> bool:
+        if !self.pad_connected:
+            return false
+        return devices.gamepad_vibrate(self.pad, left, right)
+
+    // True while any binding of the action is held.
+    pub fn down(self, device: g3d.Device, action: str) -> bool:
+        for i in 0..self.keys.len() - 1:
+            if self.keys_action[i] == action && device.key_down(self.keys[i]):
+                return true
+        for i in 0..self.mouse.len() - 1:
+            if self.mouse_action[i] == action && device.mouse_down(self.mouse[i]):
+                return true
+        for i in 0..self.pads.len() - 1:
+            if self.pads_action[i] == action && (self.pad_buttons & self.pads[i]) != 0:
+                return true
+        return false
+
+    // True during the frame after any binding of the action went down.
+    pub fn pressed(self, device: g3d.Device, action: str) -> bool:
+        for i in 0..self.keys.len() - 1:
+            if self.keys_action[i] == action && device.key_pressed(self.keys[i]):
+                return true
+        for i in 0..self.mouse.len() - 1:
+            if self.mouse_action[i] == action && device.mouse_pressed(self.mouse[i]):
+                return true
+        for i in 0..self.pads.len() - 1:
+            if self.pads_action[i] != action:
+                continue
+            let mask = self.pads[i]
+            if (self.pad_buttons & mask) != 0 && (self.pad_prev & mask) == 0:
+                return true
+        return false
+
+
+    // The horizontal movement axis: -1 for A / left, +1 for D / right, plus the
+    // left stick of the gamepad.
+    pub fn axis_x(self, device: g3d.Device) -> f64:
+        var value = 0.0
+        if device.key_down(65) || device.key_down(37):
+            value -= 1.0
+        if device.key_down(68) || device.key_down(39):
+            value += 1.0
+        if self.pad_connected:
+            let stick = devices.apply_deadzone(self.pad_left_x, devices.STICK_DEADZONE) as f64
+            value += stick / 32767.0
+        if value > 1.0:
+            return 1.0
+        if value < -1.0:
+            return -1.0
+        return value
+
+    // The vertical movement axis: +1 for W / up (forward), -1 for S / down.
+    pub fn axis_y(self, device: g3d.Device) -> f64:
+        var value = 0.0
+        if device.key_down(87) || device.key_down(38):
+            value += 1.0
+        if device.key_down(83) || device.key_down(40):
+            value -= 1.0
+        if self.pad_connected:
+            let stick = devices.apply_deadzone(self.pad_left_y, devices.STICK_DEADZONE) as f64
+            value -= stick / 32767.0      // the hardware reports Y downwards
+        if value > 1.0:
+            return 1.0
+        if value < -1.0:
+            return -1.0
+        return value
+
+// A fixed-timestep accumulator: the simulation runs in steps of 1/hz seconds
+// whatever the frame rate is, and `alpha()` is how far the frame is between
+// two steps (for interpolation).
+//
+//   var clock = engine.FixedStep.create(60)
+//   while !device.closed():
+//       let steps = clock.advance(frame_seconds)
+//       var i = 0
+//       while i < steps: world.step(clock.step_seconds()); i += 1
+pub struct FixedStep:
+    hz: i32
+    accumulator: f64
+    steps: i32
+    max_steps: i32
+
+    pub fn create(hz: i32) -> FixedStep:
+        if hz <= 0:
+            return FixedStep{hz = 60, accumulator = 0.0, steps = 0, max_steps = 8}
+        return FixedStep{hz = hz, accumulator = 0.0, steps = 0, max_steps = 8}
+
+    // How many fixed steps to run for a frame of `delta_seconds`. A long frame
+    // (a breakpoint, a stalled disk) is clamped to `max_steps` so the game does
+    // not spiral.
+    pub fn advance(self, delta_seconds: f64) -> i32:
+        if delta_seconds > 0.0:
+            self.accumulator += delta_seconds
+        let step = self.step_seconds()
+        self.steps = 0
+        while self.accumulator >= step && self.steps < self.max_steps:
+            self.accumulator -= step
+            self.steps += 1
+        if self.steps >= self.max_steps:
+            self.accumulator = 0.0
+        return self.steps
+
+    // The length of one step in seconds.
+    pub fn step_seconds(self) -> f64:
+        return 1.0 / self.hz as f64
+
+    // How far the frame is into the next step (0.0 .. 1.0).
+    pub fn alpha(self) -> f64:
+        let step = self.step_seconds()
+        if step <= 0.0:
+            return 0.0
+        let value = self.accumulator / step
+        if value < 0.0:
+            return 0.0
+        if value > 1.0:
+            return 1.0
+        return value
+
+    pub fn steps_taken(self) -> i32:
+        return self.steps
+
+    pub fn reset(self) -> void:
+        self.accumulator = 0.0
+        self.steps = 0
+

@@ -1,0 +1,77 @@
+// tray_test.mkod - std.tray: the single-instance lock (checked with a second
+// copy of this program), autostart through the per-user Run key and the tray
+// icon with its menu and notification.
+//
+// The tray icon is created for a moment and removed again; when the session has
+// no notification area (a service, a CI agent) the icon part is reported and
+// skipped while the rest of the test still runs.
+//
+// Expected output: tray_ok=true
+
+import std.io
+import std.args
+import std.fs
+import std.process
+import std.tray
+
+fn main() -> i32:
+    // The second copy: it only reports whether the lock is already taken.
+    if args.has_flag("--probe"):
+        if tray.single_instance("mkod_tray_test"):
+            print_line("probe=free")
+            return 0
+        print_line("probe=busy")
+        return 7
+
+    var failures = 0
+
+    // --- single instance ---
+    let first = tray.single_instance("mkod_tray_test")
+    if !first:
+        print_line("single_instance: the first acquire failed")
+        failures += 1
+    let command = "\"" + fs.exe_path() + "\" --probe"
+    let code = process.run(command)
+    print_line("second_instance_exit={code}")
+    if code != 7:
+        print_line("single_instance: the second copy did not report busy")
+        failures += 1
+    tray.release_instance()
+    let again = tray.single_instance("mkod_tray_test")
+    if !again:
+        print_line("single_instance: the lock was not free after release")
+        failures += 1
+    tray.release_instance()
+
+    // --- autostart ---
+    let name = "MKODTrayTest"
+    let notepad = "\"C:\\Windows\\notepad.exe\""
+    let enabled = tray.autostart_enable(name, notepad)
+    let queried = tray.autostart_enabled(name)
+    let disabled = tray.autostart_disable(name)
+    let after = tray.autostart_enabled(name)
+    print_line("autostart enable={enabled} query={queried} disable={disabled} after={after}")
+    if !enabled || !queried || !disabled || after:
+        print_line("autostart: the Run key round trip failed")
+        failures += 1
+
+    // --- tray icon ---
+    let icon = tray.Tray.create("MKOD tray test", "")
+    print_line("tray_created={icon.valid()}")
+    if icon.valid():
+        let tip = icon.set_tooltip("MKOD tray test (updated)")
+        let item = icon.add_item(1, "Show")
+        let separator = icon.add_separator()
+        let item2 = icon.add_item(2, "Quit")
+        let note = icon.notify("MKOD", "The tray icon works")
+        let idle = icon.poll()
+        print_line("tray tooltip={tip} menu={item}/{separator}/{item2} notify={note} idle={idle}")
+        if !tip || !item || !separator || !item2 || idle != 0:
+            print_line("tray: the icon calls failed")
+            failures += 1
+        icon.close()
+    else:
+        print_line("tray_skipped=true (no notification area in this session)")
+
+    print_line("tray_ok={failures == 0}")
+    return failures

@@ -1,0 +1,41 @@
+// name_shadow_test.mkod - a program keeps calling its own functions when it
+// defines a function whose name also exists in an imported std module.
+//
+// MKOD 1.0.4 added `input`, `read_line`, ... to std.io and `read_key` to
+// std.term. Existing 1.0.x programs may already define functions with these
+// names; their own definition must win and the program must still build.
+//
+// Expected output ends with name_shadow_ok=true.
+import std.io
+import std.term as term
+
+// Local functions with the same names as functions in the imported modules.
+fn input(prompt: str) -> str:
+    return "own-input:" + prompt
+
+fn read_line() -> str:
+    return "own-read-line"
+
+fn print(value: i32) -> void:
+    io.print_line("own-print:{value}")
+
+fn println(text: str) -> void:
+    io.print_line("own-println:" + text)
+
+fn read_key() -> i32:
+    return 4242
+
+fn main() -> i32:
+    var ok = true
+    ok = ok && input("q") == "own-input:q"
+    ok = ok && read_line() == "own-read-line"
+    ok = ok && read_key() == 4242
+    print(7)
+    println("z")
+    // The imported std functions that are NOT shadowed still work.
+    ok = ok && term.cols() > 0
+    if ok:
+        io.print_line("name_shadow_ok=true")
+    else:
+        io.print_line("name_shadow_ok=false")
+    return 0

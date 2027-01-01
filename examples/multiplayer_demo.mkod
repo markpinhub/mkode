@@ -1,0 +1,142 @@
+// multiplayer_demo.mkod - MKOD 1.0.7: std.multiplayer in action.
+//
+// Two terminals, the server first:
+//
+//   markk run examples\multiplayer_demo.mkod --role host
+//   markk run examples\multiplayer_demo.mkod --role join --name Bob
+//
+// The host is a headless dedicated server for two players: it owns a ball that
+// slides along X, takes the input of every client, stamps a snapshot 30 times a
+// second and beacons on the LAN lobby. A client looks the game up in the lobby,
+// connects, walks its own crate with the arrow keys (A / D work too), predicts
+// the movement at once and prints what it sees of the other objects. Both sides
+// print a summary at the end, so the run can be diffed.
+import std.io
+import std.args
+import std.time as time
+import std.multiplayer as mp
+
+fn int_option(name: str, fallback: i32) -> i32:
+    let text = args.option(name)
+    if text.len() == 0 || !text.is_int():
+        return fallback
+    return text.to_i32()
+
+// The world both sides share: player 1's crate, player 2's crate and the ball
+// the server moves.
+fn build_world(server: bool, max_players: i32) -> mp.NetWorld:
+    var world = mp.NetWorld.create_client()
+    if server:
+        world = mp.NetWorld.create_server(max_players)
+    world.add(1, -2.0, 0.5, 0.0, 0.0, 1)
+    world.add(2, 2.0, 0.5, 0.0, 0.0, 2)
+    world.add(3, 0.0, 0.5, 2.0, 0.0, 0)
+    return world
+
+fn run_host(port: i32, seconds: i32) -> i32:
+    var host = mp.Host.create_server(port, 2)
+    if !host.valid():
+        print_line("could not open the port {port}: {mp.last_error()}")
+        return 1
+    var world = build_world(true, 2)
+    var lobby = mp.Lobby.create("MKOD multiplayer demo", host.port(), 2)
+    print_line("host: listening on port {host.port()}, beaconing on the lobby")
+    var tick = 0
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < seconds as i64 * 1000:
+        var event = host.service(5)
+        while event.kind != mp.EVENT_NONE:
+            if event.kind == mp.EVENT_CONNECT:
+                print_line("host: a client connected (peer {event.peer})")
+            if event.kind == mp.EVENT_DISCONNECT:
+                print_line("host: a client left (peer {event.peer})")
+            world.handle(host, event)
+            event = host.service(0)
+        let rpcs = world.take_rpcs()
+        var r = 0
+        while r < rpcs.len():
+            print_line("host: rpc {rpcs[r].name} from player {rpcs[r].sender}: {rpcs[r].args}")
+            world.broadcast_rpc(host, rpcs[r].name, rpcs[r].args)
+            r += 1
+        // The ball slides back and forth: something moves that no player drives.
+        let phase = (tick % 120) as f64 / 120.0
+        world.set(3, -3.0 + phase * 6.0, 0.5, 2.0, 0.0)
+        tick += 1
+        if tick % 2 == 0:
+            world.send_snapshot(host)
+        lobby.beacon(time.now_ms())
+    print_line("host: {tick} ticks, {world.snapshots_sent} snapshots, {world.inputs_received} inputs, {world.packets_rejected} rejected packets")
+    lobby.close()
+    host.close()
+    return 0
+
+fn run_join(port: i32, name: str, seconds: i32) -> i32:
+    let found = mp.discover(1200)
+    if found.len() > 0:
+        print_line("join: the lobby heard '{found[0].name}' on port {found[0].port} ({found[0].players}/{found[0].max_players} players)")
+    else:
+        print_line("join: no beacon heard, trying port {port} directly")
+    var host = mp.Host.create_client()
+    if !host.valid():
+        print_line("could not start the client: {mp.last_error()}")
+        return 1
+    var world = build_world(false, 0)
+    let peer = host.connect("127.0.0.1", port)
+    if peer < 0:
+        print_line("could not connect: {mp.last_error()}")
+        return 1
+    print_line("join: connecting to 127.0.0.1:{port} as {name}")
+    var tick = 0
+    var announced = false
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < seconds as i64 * 1000:
+        var event = host.service(5)
+        while event.kind != mp.EVENT_NONE:
+            if event.kind == mp.EVENT_CONNECT:
+                print_line("join: connected")
+            if event.kind == mp.EVENT_DISCONNECT:
+                print_line("join: the server closed the connection")
+            world.handle(host, event)
+            event = host.service(0)
+        if world.local_player > 0 && world.local_object < 0:
+            world.bind_local()
+            print_line("join: welcomed as player {world.local_player} of {world.max_players}, my crate is object {world.local_object}")
+        if !announced && world.local_player > 0:
+            announced = true
+            world.send_rpc(host, peer, "hello", name)
+        if world.local_object >= 0:
+            // Walk to the right, a little every tick (a real game would read the
+            // keyboard here; the demo keeps it deterministic).
+            world.send_input(host, peer, tick, 0.02, 0.0, 0.0, 30.0)
+        let rpcs = world.take_rpcs()
+        var r = 0
+        while r < rpcs.len():
+            print_line("join: rpc {rpcs[r].name} from player {rpcs[r].sender}: {rpcs[r].args}")
+            r += 1
+        world.interpolate(0.5)
+        tick += 1
+        time.sleep_ms(10)
+    var my_x = 0.0
+    if world.local_object >= 0:
+        my_x = world.objects[world.local_object].x
+    let ball = world.index_of(3)
+    var ball_x = 0.0
+    if ball >= 0:
+        ball_x = world.objects[ball].x
+    print_line("join: {tick} ticks, {world.snapshots_received} snapshots, {world.corrections} corrections, {world.packets_rejected} rejected packets")
+    print_line("join: my crate is at x={my_x}, the server's ball at x={ball_x}")
+    host.close()
+    return 0
+
+fn main() -> i32:
+    var role = args.option("--role")
+    if role.len() == 0:
+        role = "host"
+    let port = int_option("--port", 7788)
+    let seconds = int_option("--seconds", 12)
+    var name = args.option("--name")
+    if name.len() == 0:
+        name = "player"
+    if role == "join":
+        return run_join(port, name, seconds)
+    return run_host(port, seconds)

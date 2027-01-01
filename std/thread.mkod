@@ -1,0 +1,72 @@
+// std/thread.mkod - MKOD standard library: threads.
+//
+// A thread entry point is a function value of type `fn(ptr) -> i32`; the
+// `ptr` argument is whatever the caller passed to `spawn`.
+
+extern "C":
+    fn mk_thread_spawn(entry: fn(argument: ptr) -> i32, argument: ptr) -> ptr
+    fn mk_thread_join(handle: ptr) -> i32
+    fn mk_thread_detach(handle: ptr) -> void
+    fn mk_thread_current_id() -> i64
+    fn mk_thread_available() -> i32
+    fn mk_thread_yield() -> void
+    fn mk_thread_sleep_ms(milliseconds: i32) -> void
+    fn mk_atomic_new(initial: i64) -> ptr
+    fn mk_atomic_add(handle: ptr, delta: i64) -> i64
+    fn mk_atomic_load(handle: ptr) -> i64
+    fn mk_atomic_store(handle: ptr, value: i64) -> void
+    fn mk_atomic_cas(handle: ptr, expected: i64, value: i64) -> i32
+    fn mk_atomic_free(handle: ptr) -> void
+
+pub struct Thread:
+    handle: ptr
+
+    // Starts `entry(argument)` on a new operating system thread.
+    pub fn spawn(entry: fn(argument: ptr) -> i32, argument: ptr) -> Thread:
+        return Thread{handle = mk_thread_spawn(entry, argument)}
+
+    // Waits for the thread and returns its exit code.
+    pub fn join(self) -> i32:
+        return mk_thread_join(self.handle)
+
+    // Releases the handle without waiting.
+    pub fn detach(self) -> void:
+        mk_thread_detach(self.handle)
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+// Number of logical processors.
+pub fn available() -> i32:
+    return mk_thread_available()
+
+pub fn current_id() -> i64:
+    return mk_thread_current_id()
+
+pub fn yield() -> void:
+    mk_thread_yield()
+
+pub fn sleep_ms(milliseconds: i32) -> void:
+    mk_thread_sleep_ms(milliseconds)
+
+// A 64-bit atomic counter shared between threads.
+pub struct Atomic:
+    handle: ptr
+
+    pub fn create(initial: i64) -> Atomic:
+        return Atomic{handle = mk_atomic_new(initial)}
+
+    pub fn add(self, delta: i64) -> i64:
+        return mk_atomic_add(self.handle, delta)
+
+    pub fn load(self) -> i64:
+        return mk_atomic_load(self.handle)
+
+    pub fn store(self, value: i64) -> void:
+        mk_atomic_store(self.handle, value)
+
+    pub fn compare_exchange(self, expected: i64, value: i64) -> bool:
+        return mk_atomic_cas(self.handle, expected, value) == 1
+
+    pub fn free(self) -> void:
+        mk_atomic_free(self.handle)

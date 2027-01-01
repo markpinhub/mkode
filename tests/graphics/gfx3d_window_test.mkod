@@ -1,0 +1,58 @@
+// gfx3d_window_test.mkod - MKOD 1.0.7: a real window on one backend, for the
+// screenshot check. Opens a window, draws a green skybox with a red quad over
+// it for a few seconds and exits. The integration script captures the window.
+//
+//   gfx3d_window_test.exe --backend vulkan
+import std.io
+import std.args
+import std.time
+import std.gfx3d as g3d
+
+fn main() -> i32:
+    let wanted = args.option("--backend")
+    let title = "MKOD 1.0.7 window test - {wanted}"
+    let device = g3d.Device.open_window_as(wanted, 320, 240, title)
+    if !device.valid():
+        print_line("window_backend={wanted} valid=false")
+        return 1
+    if device.fallback():
+        print_line("window_backend={wanted} fallback=true active={device.backend_name()}")
+        return 2
+    print_line("window_backend={wanted} active={device.backend_name()} info={device.info()}")
+
+    // A green skybox and a red quad: the capture must show both colours.
+    var faces: [g3d.Texture]
+    var i = 0
+    while i < 6:
+        faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(0, 200, 0)))
+        i += 1
+    let cubemap = g3d.Texture.cubemap(device, faces, 32)
+    var quad = g3d.Mesh.create(device)
+    quad.vertex(-0.6, -0.6, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    quad.vertex(0.6, -0.6, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    quad.vertex(0.6, 0.6, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    quad.vertex(-0.6, 0.6, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    quad.triangle(0, 1, 2)
+    quad.triangle(0, 2, 3)
+    quad.upload()
+
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+    device.shadows(false)
+    device.post(false)
+
+    // ~3 seconds at 60 fps so the capture script has time to grab the window.
+    var frame = 0
+    while frame < 180 && !device.closed():
+        device.begin(g3d.rgb(8, 8, 16))
+        device.skybox(cubemap)
+        device.identity()
+        device.tint(1.0, 0.0, 0.0)
+        device.draw_solid(quad)
+        device.end()
+        if device.pump():
+            break
+        time.sleep_ms(16)
+        frame += 1
+    print_line("window_backend={wanted} frames={frame}")
+    return 0

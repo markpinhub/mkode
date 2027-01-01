@@ -1,0 +1,315 @@
+// imgui_test.mkod - std.imgui on every backend that can start (MKOD 1.0.7).
+//
+// An invisible std.gfx3d device is given to Dear ImGui, frames with every kind
+// of widget are drawn on each backend that can start (Direct3D 11, Direct3D 12,
+// Vulkan, OpenGL) and the pixels of the target are read back: the interface has
+// to paint over the clear colour on all four. Values passed by reference have
+// to come back unchanged when nobody touched them, and every window, table, tab,
+// tree, menu and style call has to leave the frame balanced - Dear ImGui reports
+// an unbalanced pair and the test fails on it. The pixel check runs twice, once
+// with the post chain off and once with it on, because the interface is drawn
+// after the tonemapping and the final copy in that case.
+//
+// Expected output: imgui_ok=true
+
+import std.io
+import std.fs
+import std.gfx3d as g3d
+import std.imgui as ui
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_true(what: str, value: bool) -> i32:
+    if !value:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn check_false(what: str, value: bool) -> i32:
+    if value:
+        print_line("    {what}: expected false")
+        return 1
+    return 0
+
+fn check_text(what: str, got: str, want: str) -> i32:
+    if got != want:
+        print_line("    {what}: got \"{got}\" want \"{want}\"")
+        return 1
+    return 0
+
+// One frame with every kind of widget. `failures` is raised by the checks that
+// fail; the values nobody touched have to come back the way they went in.
+fn draw_frame(imgui: ui.Context, texture: g3d.Texture, font: bool, failures: ref i32) -> void:
+    var on = false
+    var radio = 1
+    var count = 7
+    var level: f32 = 0.25
+    var dragged = 3
+    var fine: f32 = 0.75
+    var typed = 11
+    var speed: f32 = 1.5
+    var title = "hello"
+    var choice = 1
+    var picked = 0
+    var menu_on = true
+    var red: f32 = 0.25
+    var green: f32 = 0.5
+    var blue: f32 = 0.75
+    var alpha: f32 = 1.0
+    var items: [str] = ["one", "two", "three"]
+    var line: [f32] = [0.1 as f32, 0.4 as f32, 0.9 as f32, 0.2 as f32, 0.6 as f32]
+    var open = true
+
+    if imgui.begin_at_open("Panel", 20.0, 20.0, 280.0, 200.0, open):
+        imgui.text("MKOD ImGui")
+        imgui.text_colored(1.0, 0.6, 0.2, 1.0, "coloured text")
+        imgui.text_wrapped("a wrapped line of text that is longer than the window")
+        imgui.bullet_text("bullet")
+        imgui.label_text("label", "value")
+        imgui.separator()
+        imgui.separator_text("section")
+        imgui.spacing()
+        imgui.indent(12.0)
+        imgui.unindent(12.0)
+        imgui.new_line()
+
+        failures = failures + check_false("button", imgui.button("Press me"))
+        failures = failures + check_false("small-button", imgui.small_button("small"))
+        failures = failures + check_false("button-size", imgui.button_size("wide", 120.0, 24.0))
+        imgui.same_line()
+        imgui.same_line_at(8.0)
+        imgui.text("same line")
+
+        failures = failures + check_false("checkbox", imgui.checkbox("on", on))
+        failures = failures + check_false("checkbox-value", on)
+        failures = failures + check_false("radio", imgui.radio("one", radio, 1))
+        failures = failures + check("radio-value", radio as i64, 1)
+        failures = failures + check_false("slider-i32", imgui.slider_i32("count", count, 0, 100))
+        failures = failures + check("slider-i32-value", count as i64, 7)
+        failures = failures + check_false("slider-f32", imgui.slider_f32("level", level, 0.0, 1.0))
+        failures = failures + check("slider-f32-value", (level * 100.0) as i64, 25)
+        failures = failures + check_false("drag-i32", imgui.drag_i32("drag", dragged, 0.5))
+        failures = failures + check("drag-i32-value", dragged as i64, 3)
+        failures = failures + check_false("drag-f32", imgui.drag_f32("fine", fine, 0.01))
+        failures = failures + check("drag-f32-value", (fine * 100.0) as i64, 75)
+        failures = failures + check_false("input-i32", imgui.input_i32("typed", typed))
+        failures = failures + check("input-i32-value", typed as i64, 11)
+        failures = failures + check_false("input-f32", imgui.input_f32("speed", speed))
+        failures = failures + check("input-f32-value", (speed * 10.0) as i64, 15)
+        failures = failures + check_false("input-text", imgui.input_text("title", title))
+        failures = failures + check_text("input-text-value", title, "hello")
+        failures = failures + check_false("combo", imgui.combo("choice", choice, items))
+        failures = failures + check("combo-value", choice as i64, 1)
+        failures = failures + check_false("listbox", imgui.listbox("picked", picked, items, 3))
+        failures = failures + check("listbox-value", picked as i64, 0)
+        failures = failures + check_false("color-edit", imgui.color_edit("tint", red, green, blue, alpha))
+        failures = failures + check("color-edit-value", (red * 100.0) as i64, 25)
+        failures = failures + check_false("color-picker", imgui.color_picker("pick", red, green, blue, alpha))
+        failures = failures + check("color-picker-value", (blue * 100.0) as i64, 75)
+
+        imgui.progress_bar(0.5, 120.0, 12.0, "half")
+        failures = failures + check_true("image", imgui.image(texture, 32.0, 32.0))
+        failures = failures + check_true("image-uv", imgui.image_uv(texture, 16.0, 16.0, 0.0, 0.0, 0.5, 0.5))
+        imgui.plot_lines("line", line, "0.0")
+        imgui.plot_histogram("bars", line, "0.0")
+
+        // A child region, the old columns API and the modern table one.
+        if imgui.begin_child("child", 0.0, 60.0):
+            imgui.text("inside a child")
+            imgui.end_child()
+        imgui.columns(2)
+        imgui.text("left")
+        imgui.next_column()
+        imgui.text("right")
+        imgui.end_columns()
+        if imgui.begin_table("table", 2):
+            imgui.table_setup_column("name")
+            imgui.table_setup_column("value")
+            imgui.table_headers_row()
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("a")
+            imgui.table_next_column()
+            imgui.text("1")
+            imgui.end_table()
+
+        // Tabs, trees and a menu bar with a menu.
+        if imgui.begin_tab_bar("tabs"):
+            if imgui.begin_tab_item("first"):
+                imgui.text("first tab")
+                imgui.end_tab_item()
+            if imgui.begin_tab_item("second"):
+                imgui.text("second tab")
+                imgui.end_tab_item()
+            imgui.end_tab_bar()
+        if imgui.tree_node_open("tree", true):
+            imgui.text("branch")
+            imgui.tree_pop()
+        if imgui.begin_menu_bar():
+            if imgui.begin_menu("File"):
+                failures = failures + check_false("menu-item", imgui.menu_item("Open"))
+                imgui.menu_item_shortcut("Save", "Ctrl+S")
+                imgui.menu_item_disabled("Disabled")
+                failures = failures + check_false("menu-toggle", imgui.menu_toggle("Grid", menu_on))
+                failures = failures + check_true("menu-toggle-value", menu_on)
+                imgui.end_menu()
+            imgui.end_menu_bar()
+        failures = failures + check_false("selectable", imgui.selectable("row"))
+        failures = failures + check_false("selectable-selected", imgui.selectable_selected("row", true))
+        if imgui.button("popup"):
+            imgui.open_popup("popup")
+        if imgui.begin_popup("popup"):
+            imgui.text("in the popup")
+            imgui.end_popup()
+        if imgui.begin_tooltip():
+            imgui.text("a tooltip")
+            imgui.end_tooltip()
+
+        // Style: a pushed colour, a pushed style variable and a read of a theme
+        // colour.
+        imgui.push_color(ui.COL_TEXT, 1.0, 1.0, 0.0, 1.0)
+        imgui.text("yellow")
+        imgui.pop_color(1)
+        imgui.push_var(ui.VAR_ALPHA, 0.5)
+        imgui.text("faded")
+        imgui.pop_var(1)
+        imgui.push_var2(ui.VAR_FRAME_PADDING, 8.0, 6.0)
+        imgui.button("padded")
+        imgui.pop_var(1)
+        var cr: f32 = 0.0
+        var cg: f32 = 0.0
+        var cb: f32 = 0.0
+        var ca: f32 = 0.0
+        imgui.color(ui.COL_TEXT, cr, cg, cb, ca)
+        failures = failures + check("style-color-alpha", (ca * 100.0) as i64, 100)
+        imgui.set_font_scale(1.0)
+        failures = failures + check("font-scale", (imgui.font_scale() * 100.0) as i64, 100)
+        if font:
+            failures = failures + check_true("font-size", imgui.font_size() > 0.0)
+        imgui.end()
+
+// One backend: three frames on an invisible device, the pixels read back, the
+// values checked and a second context attached to the same device afterwards.
+fn test_backend(name: str) -> i32:
+    if !g3d.available(name):
+        print_line("backend {name}: unavailable, skipped")
+        return 0
+    var device = g3d.Device.open_as(name, 320, 240)
+    if !device.valid():
+        print_line("backend {name}: could not be created")
+        return 1
+    var failures = 0
+    var imgui = ui.Context.create(device)
+    if !imgui.valid():
+        print_line("backend {name}: imgui could not start: {imgui.last_error()}")
+        device.close()
+        return 1
+    print_line("backend {name}: active={device.backend_name()} fallback={device.fallback()} size={imgui.display_width()}x{imgui.display_height()}")
+    failures = failures + check("display-width", imgui.display_width() as i64, 320)
+    failures = failures + check("display-height", imgui.display_height() as i64, 240)
+    failures = failures + check_false("no-capture", imgui.want_capture_mouse())
+
+    // A second context while this one is open is refused instead of taking the
+    // input of the first, and says why.
+    var second = ui.Context.create(device)
+    failures = failures + check_false("second-context-refused", second.valid())
+    failures = failures + check_true("second-context-error", second.last_error().len() > 0)
+
+    var texture = g3d.Texture.checker(device, 16, g3d.rgb(240, 60, 60), g3d.rgb(60, 60, 240))
+    if !texture.valid():
+        print_line("backend {name}: the texture could not be created")
+        imgui.close()
+        device.close()
+        return 1
+
+    // A TrueType font with Cyrillic, when the system has one.
+    var font = false
+    if fs.exists("C:\\Windows\\Fonts\\segoeui.ttf"):
+        font = imgui.font("C:\\Windows\\Fonts\\segoeui.ttf", 18.0, true)
+        failures = failures + check_true("font", font)
+
+    let clear = g3d.rgb(18, 22, 34)
+    var painted = 0
+    var frame = 0
+    while frame < 3:
+        frame += 1
+        device.begin(clear)
+        if imgui.new_frame():
+            draw_frame(imgui, texture, font, failures)
+            failures = failures + check_true("render", imgui.render())
+        else:
+            failures = failures + 1
+            print_line("    new_frame failed: {imgui.last_error()}")
+        device.end()
+        // The interface paints inside the window this frame puts at (20, 20).
+        // The first frame of a context only builds the font atlas, so the
+        // picture appears on the second frame and on every frame after it.
+        // Both values are i64 (0xAARRGGBB), so a failed read-back (-1) never
+        // passes for a painted pixel.
+        let pixel = device.read_pixel(150, 100)
+        let background = device.read_pixel(5, 5)
+        if frame >= 2 && pixel >= 0 && background >= 0 && pixel != background:
+            painted += 1
+    failures = failures + check_true("painted", painted >= 2)
+
+    // The same interface with the post chain on. The draw data is captured in
+    // `imgui.render()` and drawn by `device.end()` into the finished 8-bit
+    // image, after the bright pass, the blur, the tonemapping and the final
+    // copy - so the interface stays on top of the scene and is the same on all
+    // four backends.
+    device.post_setup(1.0, 0.9, 0.35, true, true)
+    failures = failures + check_true("post", device.post(true))
+    var post_painted = 0
+    frame = 0
+    while frame < 3:
+        frame += 1
+        device.begin(clear)
+        if imgui.new_frame():
+            draw_frame(imgui, texture, font, failures)
+            failures = failures + check_true("post render", imgui.render())
+        else:
+            failures = failures + 1
+            print_line("    new_frame failed with post on: {imgui.last_error()}")
+        device.end()
+        // The clear colour is tonemapped, so the background is read back from
+        // the same place as the interface pixel.
+        let pixel = device.read_pixel(150, 100)
+        let background = device.read_pixel(5, 5)
+        if frame >= 2 && pixel >= 0 && background >= 0 && pixel != background:
+            post_painted += 1
+    failures = failures + check_true("post painted", post_painted >= 2)
+    device.post(false)
+
+    texture.close()
+    imgui.close()
+    failures = failures + check_false("closed", imgui.valid())
+
+    // The device outlives the context: a new one attaches to the same device.
+    // A context that started cleanly has nothing to report.
+    var again = ui.Context.create(device)
+    failures = failures + check_true("reattach", again.valid())
+    failures = failures + check_text("last-error", again.last_error(), "")
+    device.begin(clear)
+    if again.new_frame():
+        if again.begin("Again"):
+            again.text("second context")
+            again.end()
+        failures = failures + check_true("reattach-render", again.render())
+    device.end()
+    again.close()
+    device.close()
+    return failures
+
+fn main() -> i32:
+    var failures = 0
+    failures = failures + test_backend("dx11")
+    failures = failures + test_backend("dx12")
+    failures = failures + test_backend("vulkan")
+    failures = failures + test_backend("opengl")
+    print_line("failures={failures}")
+    print_line("imgui_ok={failures == 0}")
+    return 0

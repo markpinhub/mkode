@@ -1,0 +1,297 @@
+// engine_test.mkod - std.engine (MKOD 1.0.7).
+//
+//   * Transform: the matrix of a position, a rotation and a scale, checked by
+//     drawing a quad with it and reading the pixels back;
+//   * Scene: add, find, find_tag, draw (the count of drawn objects), save and
+//     load through JSON;
+//   * Camera: create, look_from, orbit and apply;
+//   * InputMap: bindings are stored, `down`/`pressed` are false without input,
+//     the axes are 0 without input and the gamepad poll does not crash;
+//   * FixedStep: a 60 Hz clock takes one step per 1/60 s, clamps a long frame
+//     to 8 steps and reports alpha.
+//
+// Arguments: --work <directory for the saved scene>
+// Expected output: engine_ok=true
+
+import std.io
+import std.args
+import std.gfx3d as g3d
+import std.engine as engine
+import std.devices as devices
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_near(what: str, got: f64, want: f64, tolerance: f64) -> i32:
+    if got - want > tolerance || want - got > tolerance:
+        print_line("    {what}: got {got} want {want} +-{tolerance}")
+        return 1
+    return 0
+
+fn check_text(what: str, got: str, want: str) -> i32:
+    if got != want:
+        print_line("    {what}: got '{got}' want '{want}'")
+        return 1
+    return 0
+
+fn check_flag(what: str, got: bool) -> i32:
+    if !got:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn quad_mesh(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    mesh.vertex(-1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    mesh.vertex(1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    mesh.vertex(1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    mesh.vertex(-1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+fn main() -> i32:
+    var work = args.option("--work")
+    if work.len() == 0:
+        work = "."
+    var failures = 0
+    let clear = (g3d.rgb(16, 32, 48) as i64) & 4294967295
+    let red = 4294901760
+
+    // --- Transform on every backend that can start ---------------------------
+    for name in ["dx11", "dx12", "vulkan", "opengl"]:
+        if !g3d.available(name):
+            print_line("backend {name}: unavailable, skipped")
+            continue
+        let device = g3d.Device.open_as(name, 64, 64)
+        if !device.valid():
+            failures += check_flag("device {name}", false)
+            continue
+        let quad = quad_mesh(device)
+        device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+        device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+        device.tint(1.0, 0.0, 0.0)
+
+        // A translation of 1.5 moves the quad right: it covers screen x 39..64.
+        var transform = engine.Transform.create()
+        transform.x = 1.5
+        device.begin(clear)
+        transform.apply(device)
+        device.draw_solid(quad)
+        device.end()
+        failures += check("translated right {name}", device.read_pixel(50, 32), red)
+        failures += check("left stays clear {name}", device.read_pixel(20, 32), clear)
+
+        // A rotation around Z keeps the centred quad centred.
+        transform = engine.Transform.create()
+        transform.rz = 45.0
+        device.begin(clear)
+        transform.apply(device)
+        device.draw_solid(quad)
+        device.end()
+        failures += check("rotated centre {name}", device.read_pixel(32, 32), red)
+
+        // A scale of 0.25 shrinks it to the middle of the screen.
+        transform = engine.Transform.create()
+        transform.sx = 0.25
+        transform.sy = 0.25
+        device.begin(clear)
+        transform.apply(device)
+        device.draw_solid(quad)
+        device.end()
+        failures += check("scaled centre {name}", device.read_pixel(32, 32), red)
+        failures += check("scaled outside {name}", device.read_pixel(45, 32), clear)
+
+        // Scene.draw uses the same transform and counts what it drew.
+        var scene = engine.Scene.create()
+        let object = scene.add("crate")
+        scene.set_mesh(object, quad)
+        scene.set_position(object, 1.5, 0.0, 0.0)
+        device.begin(clear)
+        failures += check("scene draws {name}", scene.draw(device), 1)
+        device.end()
+        failures += check("scene pixel {name}", device.read_pixel(50, 32), red)
+
+        // Camera.apply: orbit to the side and the centre quad is still there.
+        var camera = engine.Camera.create()
+        camera.look_from(0.0, 0.0, 4.0, 0.0, 0.0, 0.0)
+        failures += check_flag("camera apply {name}", camera.apply(device))
+        camera.orbit(0.0, 0.0, 0.0, 4.0, 0.0, 0.0)
+        failures += check_near("orbit eye x", camera.eye_x, 0.0, 0.001)
+        failures += check_near("orbit eye z", camera.eye_z, 4.0, 0.001)
+
+        quad.close()
+        device.close()
+
+
+    // --- Scene save and load --------------------------------------------------
+    var scene = engine.Scene.create()
+    scene.gravity = 12.5
+    let alpha = scene.add("alpha")
+    let beta = scene.add("beta")
+    scene.set_position(alpha, 1.0, 2.0, 3.0)
+    scene.set_rotation(beta, 10.0, 20.0, 30.0)
+    scene.set_scale(beta, 2.0, 2.0, 2.0)
+    scene.set_tag(beta, "enemy")
+    scene.set_visible(beta, false)
+    scene.set_body(alpha, 7)
+    let hp = scene.add_component(alpha, "health")
+    scene.set_value(hp, "value", 100.0)
+    failures += check_flag("parent beta", scene.set_parent(beta, alpha))
+    failures += check("scene count", scene.count(), 2)
+    failures += check("scene find", scene.find("beta"), 1)
+    failures += check("scene find missing", scene.find("gamma"), -1)
+    failures += check("scene find tag", scene.find_tag("enemy"), 1)
+    let path = work + "\\engine_scene.json"
+    failures += check_flag("scene save", scene.save(path))
+    var loaded = engine.Scene.load(path)
+    failures += check("loaded count", loaded.count(), 2)
+    failures += check_text("loaded name", loaded.objects[0].name, "alpha")
+    failures += check_near("loaded gravity", loaded.gravity, 12.5, 0.001)
+    failures += check_near("loaded x", loaded.objects[0].transform.x, 1.0, 0.001)
+    failures += check_near("loaded y", loaded.objects[0].transform.y, 2.0, 0.001)
+    failures += check_near("loaded z", loaded.objects[0].transform.z, 3.0, 0.001)
+    failures += check("loaded body", loaded.objects[0].body, 7)
+    failures += check_text("loaded tag", loaded.objects[1].tag, "enemy")
+    failures += check_flag("loaded visibility", !loaded.objects[1].visible)
+    failures += check_near("loaded rotation", loaded.objects[1].transform.ry, 20.0, 0.001)
+    failures += check_near("loaded scale", loaded.objects[1].transform.sz, 2.0, 0.001)
+    failures += check("loaded parent", loaded.parent_of(beta), alpha)
+    failures += check("loaded component count", loaded.component_count(), 1)
+    let loaded_hp = loaded.component_of(alpha, "health")
+    failures += check_flag("loaded component", loaded_hp >= 0)
+    failures += check_near("loaded component value", loaded.value(loaded_hp, "value"), 100.0, 0.001)
+    var missing = engine.Scene.load(work + "\\no_such_scene.json")
+    failures += check("missing scene is empty", missing.count(), 0)
+
+    // --- hierarchy ------------------------------------------------------------
+    var tree = engine.Scene.create()
+    let root = tree.add("root")
+    let arm = tree.add("arm")
+    let hand = tree.add("hand")
+    tree.set_position(root, 10.0, 0.0, 0.0)
+    tree.set_position(arm, 1.0, 0.0, 0.0)
+    tree.set_position(hand, 0.5, 0.0, 0.0)
+    failures += check_flag("parent arm", tree.set_parent(arm, root))
+    failures += check_flag("parent hand", tree.set_parent(hand, arm))
+    failures += check("parent of hand", tree.parent_of(hand), arm)
+    failures += check("children of root", tree.children_of(root).len(), 1)
+    failures += check_flag("the root stays a root", !tree.set_parent(root, arm))
+    failures += check_flag("a cycle is refused", !tree.set_parent(arm, hand))
+    let world = tree.world_position(hand)
+    failures += check_near("world x of hand", world[0], 11.5, 0.001)
+    failures += check_near("world y of hand", world[1], 0.0, 0.001)
+    tree.set_position(root, 20.0, 5.0, 0.0)
+    let moved = tree.world_position(hand)
+    failures += check_near("world x after the root moved", moved[0], 21.5, 0.001)
+    failures += check_near("world y after the root moved", moved[1], 5.0, 0.001)
+    failures += check_flag("detach", tree.set_parent(hand, -1))
+    let detached = tree.world_position(hand)
+    failures += check_near("detached x", detached[0], 0.5, 0.001)
+    // A rotated parent rotates the child around it: 90 degrees around Y turn
+    // (1, 0, 0) into (0, 0, -1).
+    var rig = engine.Scene.create()
+    let base = rig.add("base")
+    let tip = rig.add("tip")
+    rig.set_rotation(base, 0.0, 90.0, 0.0)
+    rig.set_position(tip, 1.0, 0.0, 0.0)
+    rig.set_parent(tip, base)
+    let tip_world = rig.world_position(tip)
+    failures += check_near("rotated parent x", tip_world[0], 0.0, 0.001)
+    failures += check_near("rotated parent z", tip_world[2], -1.0, 0.001)
+
+    // --- components -----------------------------------------------------------
+    var rigged = engine.Scene.create()
+    let crate = rigged.add("crate")
+    let spin = rigged.add_component(crate, "spin")
+    failures += check_flag("component added", spin >= 0)
+    rigged.set_value(spin, "speed", 90.0)
+    rigged.set_value(spin, "phase", 0.5)
+    failures += check_near("component value", rigged.value(spin, "speed"), 90.0, 0.001)
+    rigged.set_value(spin, "speed", 45.0)
+    failures += check_near("component updated", rigged.value(spin, "speed"), 45.0, 0.001)
+    failures += check_near("missing field is zero", rigged.value(spin, "nope"), 0.0, 0.001)
+    failures += check_flag("has component", rigged.has_component(crate, "spin"))
+    failures += check_flag("no such component", !rigged.has_component(crate, "health"))
+    failures += check("component_of", rigged.component_of(crate, "spin"), spin)
+    failures += check_text("component kind", rigged.component_kind(spin), "spin")
+    failures += check("component of a missing object", rigged.add_component(99, "x"), -1)
+
+    // --- prefabs --------------------------------------------------------------
+    var source = engine.Scene.create()
+    let tank = source.add("tank")
+    let turret = source.add("turret")
+    source.set_position(turret, 0.0, 1.0, 0.0)
+    source.set_parent(turret, tank)
+    let armour = source.add_component(tank, "armour")
+    source.set_value(armour, "value", 50.0)
+    let prefab_path = work + "\\tank.prefab.json"
+    failures += check_flag("prefab saved", source.save_prefab(tank, prefab_path))
+
+    var field = engine.Scene.create()
+    let first = field.spawn_prefab(prefab_path, 5.0, 0.0, 0.0)
+    failures += check("prefab spawns its root", first, 0)
+    failures += check("prefab spawns its children", field.count(), 2)
+    failures += check_near("spawned root x", field.objects[first].transform.x, 5.0, 0.001)
+    failures += check("spawned child parent", field.parent_of(first + 1), first)
+    failures += check_near("spawned child offset", field.objects[first + 1].transform.y, 1.0, 0.001)
+    let placed = field.world_position(first + 1)
+    failures += check_near("spawned child world x", placed[0], 5.0, 0.001)
+    failures += check_near("spawned child world y", placed[1], 1.0, 0.001)
+    failures += check("prefab component count", field.component_count(), 1)
+    let spawned_armour = field.component_of(first, "armour")
+    failures += check_flag("spawned component", spawned_armour >= 0)
+    failures += check_near("spawned component value", field.value(spawned_armour, "value"), 50.0,
+                           0.001)
+    let second = field.spawn_prefab(prefab_path, 9.0, 0.0, 0.0)
+    failures += check("second spawn", field.count(), 4)
+    failures += check_near("second root x", field.objects[second].transform.x, 9.0, 0.001)
+    failures += check("missing prefab", field.spawn_prefab(work + "\\no_such.prefab.json", 0.0, 0.0,
+                                                           0.0), -1)
+
+    // --- InputMap -------------------------------------------------------------
+    var input = engine.InputMap.create()
+    input.bind_key("jump", 32)
+    input.bind_mouse("fire", 0)
+    input.bind_gamepad("jump", devices.BUTTON_A)
+    input.bind_gamepad("fire", devices.BUTTON_X)
+    input.poll()
+    let hidden = g3d.Device.open(64, 64)
+    if hidden.valid():
+        failures += check_flag("nothing pressed", !input.pressed(hidden, "jump"))
+        failures += check_flag("nothing down", !input.down(hidden, "fire"))
+        failures += check_near("axis x idle", input.axis_x(hidden), 0.0, 0.001)
+        failures += check_near("axis y idle", input.axis_y(hidden), 0.0, 0.001)
+        failures += check_flag("unknown action", !input.down(hidden, "no_such_action"))
+        hidden.close()
+    else:
+        print_line("no hidden device for the input checks, skipped")
+    failures += check_flag("inactive gamepad is not connected", !input.pad_connected)
+    failures += check_near("right stick idle", input.axis_right_x(), 0.0, 0.001)
+    failures += check_near("right stick y idle", input.axis_right_y(), 0.0, 0.001)
+    failures += check_near("left trigger idle", input.trigger_left(), 0.0, 0.001)
+    failures += check_near("right trigger idle", input.trigger_right(), 0.0, 0.001)
+    failures += check_flag("rumble without a gamepad", !input.rumble(1000, 1000))
+
+    // --- FixedStep ------------------------------------------------------------
+    var clock = engine.FixedStep.create(60)
+    failures += check_near("step seconds", clock.step_seconds(), 1.0 / 60.0, 0.0001)
+    failures += check("one frame one step", clock.advance(1.0 / 60.0), 1)
+    failures += check_near("alpha after one step", clock.alpha(), 0.0, 0.0001)
+    failures += check("half a frame no step", clock.advance(1.0 / 120.0), 0)
+    failures += check_near("alpha half", clock.alpha(), 0.5, 0.01)
+    failures += check("completing the step", clock.advance(1.0 / 120.0), 1)
+    failures += check("long frame clamps", clock.advance(5.0), 8)
+    clock.reset()
+    failures += check("reset clears the accumulator", clock.advance(0.001), 0)
+
+    if failures > 0:
+        print_line("engine_ok=false ({failures} failures)")
+        return 1
+    print_line("engine_ok=true")
+    return 0
+

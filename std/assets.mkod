@@ -1,0 +1,756 @@
+// std/assets.mkod - MKOD standard library: game assets (MKOD 1.0.7).
+//
+// Two loaders live in the runtime, both compiled into mkod_rtlib.lib and
+// mkod_rt.dll, so a program installs nothing:
+//
+//   * glTF 2.0 and GLB models  - cgltf (github.com/jkuhlmann/cgltf, MIT),
+//     vendored in runtime/third_party/cgltf;
+//   * PNG, JPEG, BMP, TGA, GIF, PSD and HDR images - stb_image
+//     (github.com/nothings/stb, public domain / MIT), vendored in
+//     runtime/third_party/stb. `save_png` writes a PNG through stb_image_write.
+//
+//   import std.assets as assets
+//
+//   let model = assets.Model.load("assets\\crate.gltf")
+//   let image = assets.Image.load("assets\\brick.png")
+//   let mesh = model.mesh(0).to_gfx(device)          // a std.gfx3d mesh
+//   let texture = image.to_texture(device)           // a std.gfx3d texture
+//
+// A model keeps what the file says: one `Mesh` per glTF primitive (positions,
+// normals, texture coordinates, indices, bounds, skin joints and weights), the
+// `Material`s (base colour, metallic, roughness, emissive, the texture URIs and
+// the alpha mode), the `Node` hierarchy with the world matrix of every node,
+// the `Animation` clips and the images (a file next to the model or bytes
+// inside it).
+//
+// Loading is either synchronous (`Model.load`, `Image.load`) or asynchronous:
+// `Job.model_async` / `Job.image_async` parse on a worker thread while the game
+// keeps rendering, `job.pending()` is polled every frame and `job.take_model()`
+// / `job.take_image()` hand the result over once `job.ready()` is true.
+//
+// `Mesh.to_gfx(device)` turns a primitive into a `std.gfx3d.Mesh` in one call,
+// and `Node.apply(device)` loads a node's world matrix into the device's model
+// matrix, so a model is drawn with the ordinary `device.draw(mesh, texture)` on
+// all four backends.
+//
+// Clips play through a `Player`: `model.player()` creates one, `play(clip,
+// blend)` starts a clip and cross-fades over `blend` seconds from the clip that
+// was playing (`0.0` cuts), `update(dt)` advances the time and evaluates the
+// pose, and `player.apply(device, node)` / `player.node_matrix(node)` give the
+// world matrix of a node for that pose. The keys of a clip are read with
+// `Animation.track_count`, `track_node`, `track_path`, `track_interpolation`,
+// `track_key_count`, `track_key_time` and `track_key_value`.
+import std.gfx3d as g3d
+
+extern "C":
+    fn mk_assets_last_error(out: ptr) -> void
+    fn mk_assets_image_load(path: ptr u8, width: ptr i32, height: ptr i32,
+                            channels: ptr i32) -> ptr
+    fn mk_assets_image_decode(data: ptr u8, size: i32, width: ptr i32, height: ptr i32,
+                              channels: ptr i32) -> ptr
+    fn mk_assets_image_info(path: ptr u8, width: ptr i32, height: ptr i32,
+                            channels: ptr i32) -> i32
+    fn mk_assets_image_free(pixels: ptr) -> void
+    fn mk_assets_image_pixel(pixels: ptr, width: i32, height: i32, x: i32, y: i32) -> i64
+    fn mk_assets_image_fill(pixels: ptr, width: i32, height: i32, argb: i32) -> void
+    fn mk_assets_image_save_png(path: ptr u8, width: i32, height: i32, rgba: ptr) -> i32
+    fn mk_assets_model_load(path: ptr u8) -> ptr
+    fn mk_assets_model_free(model: ptr) -> void
+    fn mk_assets_model_mesh_count(model: ptr) -> i32
+    fn mk_assets_model_mesh_name(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_mesh_vertices(model: ptr, index: i32) -> i32
+    fn mk_assets_model_mesh_indices(model: ptr, index: i32) -> i32
+    fn mk_assets_model_mesh_material(model: ptr, index: i32) -> i32
+    fn mk_assets_model_mesh_positions(model: ptr, index: i32) -> ptr f32
+    fn mk_assets_model_mesh_normals(model: ptr, index: i32) -> ptr f32
+    fn mk_assets_model_mesh_uvs(model: ptr, index: i32) -> ptr f32
+    fn mk_assets_model_mesh_index_data(model: ptr, index: i32) -> ptr u32
+    fn mk_assets_model_mesh_skinned(model: ptr, index: i32) -> i32
+    fn mk_assets_model_mesh_joints(model: ptr, index: i32) -> ptr f32
+    fn mk_assets_model_mesh_weights(model: ptr, index: i32) -> ptr f32
+    fn mk_assets_model_material_count(model: ptr) -> i32
+    fn mk_assets_model_material_name(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_material_color_at(model: ptr, index: i32, channel: i32) -> f32
+    fn mk_assets_model_material_pbr_at(model: ptr, index: i32, channel: i32) -> f32
+    fn mk_assets_model_material_emissive_at(model: ptr, index: i32, channel: i32) -> f32
+    fn mk_assets_model_mesh_bounds_at(model: ptr, index: i32, slot: i32) -> f32
+    fn mk_assets_model_node_local_at(model: ptr, index: i32, slot: i32) -> f32
+    fn mk_assets_model_node_world_at(model: ptr, index: i32, slot: i32) -> f32
+    fn mk_assets_model_material_texture(model: ptr, index: i32, kind: i32, out: ptr) -> void
+    fn mk_assets_model_material_image(model: ptr, index: i32, kind: i32) -> i32
+    fn mk_assets_model_material_alpha_mode(model: ptr, index: i32) -> i32
+    fn mk_assets_model_material_alpha_cutoff(model: ptr, index: i32) -> f32
+    fn mk_assets_model_material_double_sided(model: ptr, index: i32) -> i32
+    fn mk_assets_model_node_count(model: ptr) -> i32
+    fn mk_assets_model_node_name(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_node_parent(model: ptr, index: i32) -> i32
+    fn mk_assets_model_node_mesh(model: ptr, index: i32) -> i32
+    fn mk_assets_model_node_primitives(model: ptr, index: i32) -> i32
+    fn mk_assets_model_node_children(model: ptr, index: i32) -> i32
+    fn mk_assets_model_node_child(model: ptr, index: i32, slot: i32) -> i32
+    fn mk_assets_model_node_skin(model: ptr, index: i32) -> i32
+    fn mk_assets_model_root_count(model: ptr) -> i32
+    fn mk_assets_model_root(model: ptr, slot: i32) -> i32
+    fn mk_assets_model_animation_count(model: ptr) -> i32
+    fn mk_assets_model_animation_name(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_animation_duration(model: ptr, index: i32) -> f32
+    fn mk_assets_model_animation_channels(model: ptr, index: i32) -> i32
+    fn mk_assets_model_animation_track_count(model: ptr, index: i32) -> i32
+    fn mk_assets_model_animation_track_node(model: ptr, index: i32, track: i32) -> i32
+    fn mk_assets_model_animation_track_path(model: ptr, index: i32, track: i32) -> i32
+    fn mk_assets_model_animation_track_interpolation(model: ptr, index: i32, track: i32) -> i32
+    fn mk_assets_model_animation_track_key_count(model: ptr, index: i32, track: i32) -> i32
+    fn mk_assets_model_animation_track_key_time(model: ptr, index: i32, track: i32,
+                                                 key: i32) -> f32
+    fn mk_assets_model_animation_track_key_value(model: ptr, index: i32, track: i32, key: i32,
+                                                 slot: i32) -> f32
+    fn mk_assets_player_create(model: ptr) -> ptr
+    fn mk_assets_player_free(player: ptr) -> void
+    fn mk_assets_player_play(player: ptr, clip: i32, blend: f32) -> i32
+    fn mk_assets_player_stop(player: ptr, blend: f32) -> i32
+    fn mk_assets_player_update(player: ptr, dt: f32) -> i32
+    fn mk_assets_player_set_time(player: ptr, seconds: f32) -> i32
+    fn mk_assets_player_set_speed(player: ptr, speed: f32) -> void
+    fn mk_assets_player_set_looping(player: ptr, looping: i32) -> void
+    fn mk_assets_player_clip(player: ptr) -> i32
+    fn mk_assets_player_from_clip(player: ptr) -> i32
+    fn mk_assets_player_blending(player: ptr) -> i32
+    fn mk_assets_player_blend_left(player: ptr) -> f32
+    fn mk_assets_player_time(player: ptr) -> f32
+    fn mk_assets_player_duration(player: ptr) -> f32
+    fn mk_assets_player_node_at(player: ptr, node: i32, slot: i32) -> f32
+    fn mk_assets_model_image_count(model: ptr) -> i32
+    fn mk_assets_model_image_name(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_image_path(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_image_bytes(model: ptr, index: i32, size: ptr i32) -> ptr
+    fn mk_assets_model_image_byte(model: ptr, index: i32, offset: i32) -> i32
+    fn mk_assets_model_skin_count(model: ptr) -> i32
+    fn mk_assets_model_joint_count(model: ptr) -> i32
+    fn mk_assets_model_extension_count(model: ptr) -> i32
+    fn mk_assets_model_extension(model: ptr, index: i32, out: ptr) -> void
+    fn mk_assets_model_generator(model: ptr, out: ptr) -> void
+    fn mk_assets_model_path(model: ptr, out: ptr) -> void
+    fn mk_assets_job_start_model(path: ptr u8) -> ptr
+    fn mk_assets_job_start_image(path: ptr u8) -> ptr
+    fn mk_assets_job_state(job: ptr) -> i32
+    fn mk_assets_job_wait(job: ptr) -> void
+    fn mk_assets_job_take_model(job: ptr) -> ptr
+    fn mk_assets_job_take_image(job: ptr, width: ptr i32, height: ptr i32,
+                                channels: ptr i32) -> ptr
+    fn mk_assets_job_error(job: ptr, out: ptr) -> void
+    fn mk_assets_job_free(job: ptr) -> void
+
+
+// Why the last call failed ("" after a success).
+pub fn last_error() -> str:
+    var text: str = ""
+    mk_assets_last_error(&text)
+    return text
+
+// The texture slots of a material: the argument of `Material.texture` and
+// `Material.image`.
+pub const SLOT_BASE_COLOR: i32 = 0
+pub const SLOT_NORMAL: i32 = 1
+pub const SLOT_METALLIC_ROUGHNESS: i32 = 2
+pub const SLOT_EMISSIVE: i32 = 3
+pub const SLOT_OCCLUSION: i32 = 4
+
+// The alpha modes of a material.
+pub const ALPHA_OPAQUE: i32 = 0
+pub const ALPHA_MASK: i32 = 1
+pub const ALPHA_BLEND: i32 = 2
+
+// What an animation channel drives: the argument of `Animation.track_path`.
+pub const PATH_TRANSLATION: i32 = 0
+pub const PATH_ROTATION: i32 = 1
+pub const PATH_SCALE: i32 = 2
+
+// How the keys between two keyframes are read: the argument of
+// `Animation.track_interpolation`.
+pub const INTERPOLATION_LINEAR: i32 = 0
+pub const INTERPOLATION_STEP: i32 = 1
+pub const INTERPOLATION_CUBIC: i32 = 2
+
+// The states of a load job.
+pub const JOB_LOADING: i32 = 0
+pub const JOB_READY: i32 = 1
+pub const JOB_FAILED: i32 = 2
+
+// An image decoded to RGBA8: `width * height * 4` bytes, row 0 at the top.
+pub struct Image:
+    pixels: ptr
+    width: i32
+    height: i32
+
+    // Decodes a file: PNG, JPEG, BMP, TGA, GIF, PSD or HDR.
+    pub fn load(path: str) -> Image:
+        var width: i32 = 0
+        var height: i32 = 0
+        var channels: i32 = 0
+        let pixels = mk_assets_image_load(path, &width, &height, &channels)
+        return Image{pixels = pixels, width = width, height = height}
+
+    // Decodes an image held in memory - the bytes of a PNG inside a zip, or an
+    // embedded glTF image from `Model.image_bytes`.
+    pub fn decode(bytes: [u8]) -> Image:
+        var width: i32 = 0
+        var height: i32 = 0
+        var channels: i32 = 0
+        let pixels = mk_assets_image_decode(bytes, bytes.len(), &width, &height, &channels)
+        return Image{pixels = pixels, width = width, height = height}
+
+    pub fn valid(self) -> bool:
+        return self.pixels != null && self.width > 0 && self.height > 0
+
+    // Always 4: the pixels are RGBA8.
+    pub fn channels(self) -> i32:
+        return 4
+
+    // One pixel as 0xAARRGGBB (the packing of `std.gfx3d.rgb`), or -1 when
+    // (x, y) is outside the image.
+    pub fn pixel(self, x: i32, y: i32) -> i64:
+        return mk_assets_image_pixel(self.pixels, self.width, self.height, x, y)
+
+    // Fills the whole image with one 0xAARRGGBB colour.
+    pub fn fill(self, color: i32) -> void:
+        mk_assets_image_fill(self.pixels, self.width, self.height, color)
+
+    // Writes the image as a PNG file; true on success.
+    pub fn save_png(self, path: str) -> bool:
+        return mk_assets_image_save_png(path, self.width, self.height, self.pixels) == 1
+
+    // The raw RGBA8 bytes, for `std.gfx3d.Texture.from_rgba`.
+    pub fn rgba(self) -> ptr:
+        return self.pixels
+
+    // Uploads the image as a std.gfx3d texture.
+    pub fn to_texture(self, device: g3d.Device) -> g3d.Texture:
+        return g3d.Texture.from_rgba(device, self.width, self.height, self.pixels)
+
+    // Frees the pixels.
+    pub fn close(self) -> void:
+        if self.pixels != null:
+            mk_assets_image_free(self.pixels)
+            self.pixels = null
+
+
+// A material of a glTF file: the metallic-roughness model of glTF 2.0.
+pub struct Material:
+    model: ptr
+    index: i32
+
+    pub fn name(self) -> str:
+        var text: str = ""
+        mk_assets_model_material_name(self.model, self.index, &text)
+        return text
+
+    // Base colour: red, green, blue, alpha (0.0 .. 1.0).
+    pub fn color(self) -> [f64]:
+        return [mk_assets_model_material_color_at(self.model, self.index, 0) as f64,
+                mk_assets_model_material_color_at(self.model, self.index, 1) as f64,
+                mk_assets_model_material_color_at(self.model, self.index, 2) as f64,
+                mk_assets_model_material_color_at(self.model, self.index, 3) as f64]
+
+    // 0.0 = dielectric, 1.0 = metal.
+    pub fn metallic(self) -> f64:
+        return mk_assets_model_material_pbr_at(self.model, self.index, 0) as f64
+
+    // 0.0 = mirror, 1.0 = completely rough.
+    pub fn roughness(self) -> f64:
+        return mk_assets_model_material_pbr_at(self.model, self.index, 1) as f64
+
+    // Emissive colour: red, green, blue.
+    pub fn emissive(self) -> [f64]:
+        return [mk_assets_model_material_emissive_at(self.model, self.index, 0) as f64,
+                mk_assets_model_material_emissive_at(self.model, self.index, 1) as f64,
+                mk_assets_model_material_emissive_at(self.model, self.index, 2) as f64]
+
+    // The URI of a texture slot (`SLOT_BASE_COLOR` and friends), resolved
+    // against the directory of the model; "" when the slot is empty or the
+    // image is embedded in the file.
+    pub fn texture(self, slot: i32) -> str:
+        var text: str = ""
+        mk_assets_model_material_texture(self.model, self.index, slot, &text)
+        return text
+
+    // The image index of a texture slot, or -1 when the slot is empty.
+    pub fn image(self, slot: i32) -> i32:
+        return mk_assets_model_material_image(self.model, self.index, slot)
+
+    // `ALPHA_OPAQUE`, `ALPHA_MASK` or `ALPHA_BLEND`.
+    pub fn alpha_mode(self) -> i32:
+        return mk_assets_model_material_alpha_mode(self.model, self.index)
+
+    pub fn alpha_cutoff(self) -> f64:
+        return mk_assets_model_material_alpha_cutoff(self.model, self.index) as f64
+
+    pub fn double_sided(self) -> bool:
+        return mk_assets_model_material_double_sided(self.model, self.index) == 1
+
+// One primitive of a glTF mesh: vertices, indices and the material they use.
+pub struct Mesh:
+    model: ptr
+    index: i32
+
+    pub fn name(self) -> str:
+        var text: str = ""
+        mk_assets_model_mesh_name(self.model, self.index, &text)
+        return text
+
+    pub fn vertex_count(self) -> i32:
+        return mk_assets_model_mesh_vertices(self.model, self.index)
+
+    pub fn index_count(self) -> i32:
+        return mk_assets_model_mesh_indices(self.model, self.index)
+
+    pub fn triangle_count(self) -> i32:
+        return self.index_count() / 3
+
+    // The index of the material, or -1 when the primitive has none.
+    pub fn material(self) -> i32:
+        return mk_assets_model_mesh_material(self.model, self.index)
+
+    // The bounding box: min x, min y, min z, max x, max y, max z.
+    pub fn bounds(self) -> [f64]:
+        return [mk_assets_model_mesh_bounds_at(self.model, self.index, 0) as f64,
+                mk_assets_model_mesh_bounds_at(self.model, self.index, 1) as f64,
+                mk_assets_model_mesh_bounds_at(self.model, self.index, 2) as f64,
+                mk_assets_model_mesh_bounds_at(self.model, self.index, 3) as f64,
+                mk_assets_model_mesh_bounds_at(self.model, self.index, 4) as f64,
+                mk_assets_model_mesh_bounds_at(self.model, self.index, 5) as f64]
+
+    // True when the primitive carries JOINTS_0 and WEIGHTS_0.
+    pub fn skinned(self) -> bool:
+        return mk_assets_model_mesh_skinned(self.model, self.index) == 1
+
+    pub fn positions(self) -> ptr f32:
+        return mk_assets_model_mesh_positions(self.model, self.index)
+
+    pub fn normals(self) -> ptr f32:
+        return mk_assets_model_mesh_normals(self.model, self.index)
+
+    pub fn uvs(self) -> ptr f32:
+        return mk_assets_model_mesh_uvs(self.model, self.index)
+
+    pub fn indices(self) -> ptr u32:
+        return mk_assets_model_mesh_index_data(self.model, self.index)
+
+    pub fn joints(self) -> ptr f32:
+        return mk_assets_model_mesh_joints(self.model, self.index)
+
+    pub fn weights(self) -> ptr f32:
+        return mk_assets_model_mesh_weights(self.model, self.index)
+
+    // Copies the primitive into a new `std.gfx3d.Mesh` and uploads it.
+    pub fn to_gfx(self, device: g3d.Device) -> g3d.Mesh:
+        var mesh = g3d.Mesh.create(device)
+        let vertices = self.vertex_count()
+        if vertices > 0:
+            mesh.add_arrays(self.positions(), self.normals(), self.uvs(), vertices, self.indices(),
+                            self.index_count())
+            mesh.upload()
+        return mesh
+
+
+// One node of the glTF scene graph. `world` is the matrix of the node in the
+// scene, already multiplied through its parents, in the row-vector convention
+// of `std.gfx3d` (translation in row 3), so `apply(device)` loads it straight
+// into the device's model matrix.
+pub struct Node:
+    model: ptr
+    index: i32
+
+    pub fn name(self) -> str:
+        var text: str = ""
+        mk_assets_model_node_name(self.model, self.index, &text)
+        return text
+
+    // The parent node, or -1 for a root.
+    pub fn parent(self) -> i32:
+        return mk_assets_model_node_parent(self.model, self.index)
+
+    // The first primitive of the node's mesh, or -1 when the node has none.
+    // The primitives of the node are `mesh()` .. `mesh() + primitives() - 1`.
+    pub fn mesh(self) -> i32:
+        return mk_assets_model_node_mesh(self.model, self.index)
+
+    pub fn primitives(self) -> i32:
+        return mk_assets_model_node_primitives(self.model, self.index)
+
+    pub fn child_count(self) -> i32:
+        return mk_assets_model_node_children(self.model, self.index)
+
+    pub fn child(self, slot: i32) -> i32:
+        return mk_assets_model_node_child(self.model, self.index, slot)
+
+    // The skin of the node, or -1.
+    pub fn skin(self) -> i32:
+        return mk_assets_model_node_skin(self.model, self.index)
+
+    // The local matrix, 16 values in row-major order.
+    pub fn local(self) -> [f64]:
+        var out: [f64]
+        for i in 0..15:
+            out.push(mk_assets_model_node_local_at(self.model, self.index, i) as f64)
+        return out
+
+    // The world matrix, 16 values in row-major order.
+    pub fn world(self) -> [f64]:
+        var out: [f64]
+        for i in 0..15:
+            out.push(mk_assets_model_node_world_at(self.model, self.index, i) as f64)
+        return out
+
+    // Loads the world matrix of the node into the model matrix of `device`,
+    // ready for `device.draw(mesh, texture)`.
+    pub fn apply(self, device: g3d.Device) -> void:
+        let m = self.world()
+        device.model_row(0, m[0], m[1], m[2], m[3])
+        device.model_row(1, m[4], m[5], m[6], m[7])
+        device.model_row(2, m[8], m[9], m[10], m[11])
+        device.model_row(3, m[12], m[13], m[14], m[15])
+
+// An animation clip of the file: its name, how long it runs in seconds, how
+// many channels it drives and the keyframes of every channel that drives a node
+// transform.
+pub struct Animation:
+    model: ptr
+    index: i32
+
+    pub fn name(self) -> str:
+        var text: str = ""
+        mk_assets_model_animation_name(self.model, self.index, &text)
+        return text
+
+    pub fn duration(self) -> f64:
+        return mk_assets_model_animation_duration(self.model, self.index) as f64
+
+    pub fn channels(self) -> i32:
+        return mk_assets_model_animation_channels(self.model, self.index)
+
+    // The channels that drive a node transform - the ones a player samples. A
+    // channel that drives morph target weights is counted by `channels()` but
+    // has no keys here: std.gfx3d has no morph targets.
+    pub fn track_count(self) -> i32:
+        return mk_assets_model_animation_track_count(self.model, self.index)
+
+    // The node a channel drives.
+    pub fn track_node(self, track: i32) -> i32:
+        return mk_assets_model_animation_track_node(self.model, self.index, track)
+
+    // What the channel drives: PATH_TRANSLATION, PATH_ROTATION or PATH_SCALE.
+    pub fn track_path(self, track: i32) -> i32:
+        return mk_assets_model_animation_track_path(self.model, self.index, track)
+
+    // How the keys are read: INTERPOLATION_LINEAR, INTERPOLATION_STEP or
+    // INTERPOLATION_CUBIC.
+    pub fn track_interpolation(self, track: i32) -> i32:
+        return mk_assets_model_animation_track_interpolation(self.model, self.index, track)
+
+    pub fn track_key_count(self, track: i32) -> i32:
+        return mk_assets_model_animation_track_key_count(self.model, self.index, track)
+
+    // The time of a keyframe in seconds.
+    pub fn track_key_time(self, track: i32, key: i32) -> f64:
+        return mk_assets_model_animation_track_key_time(self.model, self.index, track, key) as f64
+
+    // The value of a keyframe: three numbers for a translation or a scale, four
+    // for a rotation. `Player` samples the keys, so a program normally reads
+    // them only to inspect a clip.
+    pub fn track_key_value(self, track: i32, key: i32) -> [f64]:
+        var out: [f64]
+        let path = self.track_path(track)
+        if path < 0:
+            return out
+        var count = 3
+        if path == PATH_ROTATION:
+            count = 4
+        for i in 0..count - 1:
+            out.push(mk_assets_model_animation_track_key_value(self.model, self.index, track, key,
+                                                              i) as f64)
+        return out
+
+// A playing model: one clip at a time, with cross-fades between clips.
+//
+//   let player = assets.Player.create(model)
+//   player.play(0, 0.0)          // the first clip, no transition
+//   player.update(dt)            // once per frame
+//   let matrix = player.node_matrix(0)
+//
+// `play(clip, blend)` starts a clip from its first frame; with `blend` above
+// zero the clip that was playing fades out over that many seconds while the new
+// one fades in, so `play(idle, 0.25)` is a smooth transition and `play(idle,
+// 0.0)` a cut. `stop(blend)` fades the model back to its rest pose. The blend
+// mixes translations and scales linearly and rotations along the shortest arc.
+//
+// The player borrows the model: close the player before the model.
+pub struct Player:
+    handle: ptr
+
+    pub fn create(model: Model) -> Player:
+        return Player{handle = mk_assets_player_create(model.handle)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    pub fn close(self) -> void:
+        mk_assets_player_free(self.handle)
+
+    // Plays `clip` from its first frame, cross-fading over `blend` seconds when
+    // that is above zero. False when the clip is not there.
+    pub fn play(self, clip: i32, blend: f64) -> bool:
+        return mk_assets_player_play(self.handle, clip, blend as f32) == 1
+
+    // Stops the clip, fading it out over `blend` seconds when that is above
+    // zero; the model goes back to its rest pose.
+    pub fn stop(self, blend: f64) -> bool:
+        return mk_assets_player_stop(self.handle, blend as f32) == 1
+
+    // Advances the clip by `dt` seconds and evaluates the pose.
+    pub fn update(self, dt: f64) -> bool:
+        return mk_assets_player_update(self.handle, dt as f32) == 1
+
+    // Jumps to `seconds` of the playing clip.
+    pub fn set_time(self, seconds: f64) -> bool:
+        return mk_assets_player_set_time(self.handle, seconds as f32) == 1
+
+    // How fast the clip runs (1.0 by default).
+    pub fn set_speed(self, speed: f64) -> void:
+        mk_assets_player_set_speed(self.handle, speed as f32)
+
+    // Whether the clip starts over when it reaches its end (on by default).
+    pub fn set_looping(self, looping: bool) -> void:
+        if looping:
+            mk_assets_player_set_looping(self.handle, 1)
+        else:
+            mk_assets_player_set_looping(self.handle, 0)
+
+    // The clip that is playing, or -1.
+    pub fn clip(self) -> i32:
+        return mk_assets_player_clip(self.handle)
+
+    // The clip that is fading out, or -1 when no transition is running.
+    pub fn from_clip(self) -> i32:
+        return mk_assets_player_from_clip(self.handle)
+
+    // True while a cross-fade is running.
+    pub fn blending(self) -> bool:
+        return mk_assets_player_blending(self.handle) == 1
+
+    // The seconds the cross-fade still needs (0 when there is none).
+    pub fn blend_left(self) -> f64:
+        return mk_assets_player_blend_left(self.handle) as f64
+
+    // The position of the playing clip in seconds.
+    pub fn time(self) -> f64:
+        return mk_assets_player_time(self.handle) as f64
+
+    // The length of the playing clip in seconds.
+    pub fn duration(self) -> f64:
+        return mk_assets_player_duration(self.handle) as f64
+
+    // The world matrix of a node for the pose of the last `update`: 16 values
+    // in row-major order, the layout `Node.world` and `device.model_row` use.
+    pub fn node_matrix(self, node: i32) -> [f64]:
+        var out: [f64]
+        for i in 0..15:
+            out.push(mk_assets_player_node_at(self.handle, node, i) as f64)
+        return out
+
+    // Loads the world matrix of a node for the current pose into the model
+    // matrix of `device`, ready for `device.draw(mesh, texture)`.
+    pub fn apply(self, device: g3d.Device, node: i32) -> void:
+        let m = self.node_matrix(node)
+        device.model_row(0, m[0], m[1], m[2], m[3])
+        device.model_row(1, m[4], m[5], m[6], m[7])
+        device.model_row(2, m[8], m[9], m[10], m[11])
+        device.model_row(3, m[12], m[13], m[14], m[15])
+
+// An image of the file: a file next to the model (`path`) or bytes stored in
+// the file (`bytes`).
+pub struct ImageRef:
+    model: ptr
+    index: i32
+
+    pub fn name(self) -> str:
+        var text: str = ""
+        mk_assets_model_image_name(self.model, self.index, &text)
+        return text
+
+    // The path of the image, resolved against the directory of the model; ""
+    // when the image is embedded.
+    pub fn path(self) -> str:
+        var text: str = ""
+        mk_assets_model_image_path(self.model, self.index, &text)
+        return text
+
+    // The bytes of an embedded image; an empty array for a file image.
+    pub fn bytes(self) -> [u8]:
+        var size: i32 = 0
+        mk_assets_model_image_bytes(self.model, self.index, &size)
+        var out: [u8]
+        if size <= 0:
+            return out
+        for i in 0..size - 1:
+            let value = mk_assets_model_image_byte(self.model, self.index, i)
+            if value < 0:
+                break
+            out.push(value as u8)
+        return out
+
+    // Decodes the image - from its bytes when embedded, from its file
+    // otherwise.
+    pub fn decode(self) -> Image:
+        let data = self.bytes()
+        if data.len() > 0:
+            return Image.decode(data)
+        let file = self.path()
+        if file.len() > 0:
+            return Image.load(file)
+        return Image{pixels = null, width = 0, height = 0}
+
+
+// A loaded glTF 2.0 / GLB model. `close` frees it (and the `Mesh`, `Material`,
+// `Node`, `Animation` and `ImageRef` values that point into it become invalid).
+pub struct Model:
+    handle: ptr
+
+    // Parses a .gltf or .glb file. An invalid value when the file cannot be
+    // read - `last_error()` says why.
+    pub fn load(path: str) -> Model:
+        return Model{handle = mk_assets_model_load(path)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    pub fn mesh_count(self) -> i32:
+        return mk_assets_model_mesh_count(self.handle)
+
+    pub fn mesh(self, index: i32) -> Mesh:
+        return Mesh{model = self.handle, index = index}
+
+    pub fn material_count(self) -> i32:
+        return mk_assets_model_material_count(self.handle)
+
+    pub fn material(self, index: i32) -> Material:
+        return Material{model = self.handle, index = index}
+
+    pub fn node_count(self) -> i32:
+        return mk_assets_model_node_count(self.handle)
+
+    pub fn node(self, index: i32) -> Node:
+        return Node{model = self.handle, index = index}
+
+    pub fn root_count(self) -> i32:
+        return mk_assets_model_root_count(self.handle)
+
+    // The index of a root node of the scene.
+    pub fn root(self, slot: i32) -> i32:
+        return mk_assets_model_root(self.handle, slot)
+
+    pub fn animation_count(self) -> i32:
+        return mk_assets_model_animation_count(self.handle)
+
+    pub fn animation(self, index: i32) -> Animation:
+        return Animation{model = self.handle, index = index}
+
+    // A player for the clips of this model - see `Player`.
+    pub fn player(self) -> Player:
+        return Player.create(self)
+
+    pub fn image_count(self) -> i32:
+        return mk_assets_model_image_count(self.handle)
+
+    pub fn image(self, index: i32) -> ImageRef:
+        return ImageRef{model = self.handle, index = index}
+
+    // The number of skins and of joints in the file.
+    pub fn skin_count(self) -> i32:
+        return mk_assets_model_skin_count(self.handle)
+
+    pub fn joint_count(self) -> i32:
+        return mk_assets_model_joint_count(self.handle)
+
+    // The tool that wrote the file ("" when the file does not say).
+    pub fn generator(self) -> str:
+        var text: str = ""
+        mk_assets_model_generator(self.handle, &text)
+        return text
+
+    // The path the model was loaded from.
+    pub fn path(self) -> str:
+        var text: str = ""
+        mk_assets_model_path(self.handle, &text)
+        return text
+
+    // The glTF extensions the file uses, for example KHR_materials_emissive_strength.
+    pub fn extension_count(self) -> i32:
+        return mk_assets_model_extension_count(self.handle)
+
+    pub fn extension(self, index: i32) -> str:
+        var text: str = ""
+        mk_assets_model_extension(self.handle, index, &text)
+        return text
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_assets_model_free(self.handle)
+            self.handle = null
+
+// A load running on a worker thread. `pending()` while it works, then `ready()`
+// or `failed()`; `take_model()` / `take_image()` hand the result over once.
+pub struct Job:
+    handle: ptr
+
+    // Starts parsing a glTF/GLB model on a worker thread.
+    pub fn model_async(path: str) -> Job:
+        return Job{handle = mk_assets_job_start_model(path)}
+
+    // Starts decoding an image on a worker thread.
+    pub fn image_async(path: str) -> Job:
+        return Job{handle = mk_assets_job_start_image(path)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    // `JOB_LOADING`, `JOB_READY` or `JOB_FAILED`.
+    pub fn state(self) -> i32:
+        return mk_assets_job_state(self.handle)
+
+    pub fn pending(self) -> bool:
+        return self.state() == JOB_LOADING
+
+    pub fn ready(self) -> bool:
+        return self.state() == JOB_READY
+
+    pub fn failed(self) -> bool:
+        return self.state() == JOB_FAILED
+
+    // Blocks until the worker has finished.
+    pub fn wait(self) -> void:
+        mk_assets_job_wait(self.handle)
+
+    // Why the job failed ("" while it is still loading).
+    pub fn error(self) -> str:
+        var text: str = ""
+        mk_assets_job_error(self.handle, &text)
+        return text
+
+    // The finished model; an invalid value while loading or on failure.
+    pub fn take_model(self) -> Model:
+        return Model{handle = mk_assets_job_take_model(self.handle)}
+
+    // The finished image; an invalid value while loading or on failure.
+    pub fn take_image(self) -> Image:
+        var width: i32 = 0
+        var height: i32 = 0
+        var channels: i32 = 0
+        let pixels = mk_assets_job_take_image(self.handle, &width, &height, &channels)
+        return Image{pixels = pixels, width = width, height = height}
+
+    // Waits for the worker and releases the job.
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_assets_job_free(self.handle)
+            self.handle = null
+

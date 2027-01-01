@@ -1,0 +1,20 @@
+// bench_str_calls.mkod - passing str to functions and returning str.
+import std.io
+import std.time
+
+fn echo(value: str) -> str:
+    return value
+
+fn sized(value: str) -> i32:
+    return value.len()
+
+fn main() -> i32:
+    let start = time.ticks_us()
+    var total = 0
+    for i in 0..99999:
+        let a = echo("abcdefghij")
+        let b = echo("klmnopqrst")
+        total += sized(a) + sized(b)
+    let elapsed = time.ticks_us() - start
+    print_line("calls_us={elapsed} total={total}")
+    return 0

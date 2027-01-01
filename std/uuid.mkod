@@ -1,0 +1,138 @@
+// std/uuid.mkod - MKOD standard library: UUID v4/v7 generation and parsing.
+//
+// UUIDs are represented as canonical lowercase text
+// (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx). Parsing/formatting uses byte arrays.
+
+import std.random as random
+
+fn hex_digit(value: i32) -> char:
+    let digits = "0123456789abcdef"
+    let index = ((value % 16) + 16) % 16
+    return digits.char_at(index)
+
+fn hex_value(ch: char) -> i32:
+    let value = ch as i32
+    if value >= 48 && value <= 57:
+        return value - 48
+    if value >= 97 && value <= 102:
+        return value - 87
+    if value >= 65 && value <= 70:
+        return value - 55
+    return -1
+
+fn byte_hex(value: u8) -> str:
+    let v = value as i32
+    var out: str = ""
+    out += hex_digit((v >> 4) & 15) as str
+    out += hex_digit(v & 15) as str
+    return out
+
+// The all-zero UUID.
+pub fn nil() -> str:
+    return "00000000-0000-0000-0000-000000000000"
+
+// Formats 16 bytes as a canonical lowercase UUID string ("" on bad input).
+pub fn format(data: [u8]) -> str:
+    if data.len() != 16:
+        return ""
+    var out: str = ""
+    var i = 0
+    while i < 16:
+        if i == 4 || i == 6 || i == 8 || i == 10:
+            out += "-"
+        out += byte_hex(data[i])
+        i += 1
+    return out
+
+// Parses a canonical UUID string into 16 bytes. Returns an empty array when
+// the text is not a valid UUID.
+pub fn parse(text: str) -> [u8]:
+    var out: [u8]
+    if text.len() != 36:
+        return out
+    if text.char_at(8) != '-' || text.char_at(13) != '-' || text.char_at(18) != '-' || text.char_at(23) != '-':
+        return out
+    var i = 0
+    var count = 0
+    while i < 36:
+        if i == 8 || i == 13 || i == 18 || i == 23:
+            i += 1
+            continue
+        if i + 1 >= 36:
+            out.clear()
+            return out
+        let hi = hex_value(text.char_at(i))
+        let lo = hex_value(text.char_at(i + 1))
+        if hi < 0 || lo < 0:
+            out.clear()
+            return out
+        out.push(((hi * 16 + lo) & 255) as u8)
+        count += 1
+        i += 2
+    if count != 16:
+        out.clear()
+    return out
+
+// True when `text` is a syntactically valid UUID.
+pub fn is_valid(text: str) -> bool:
+    return parse(text).len() == 16
+
+// Version nibble of a valid UUID string (4 or 7), or 0 when invalid.
+pub fn version(text: str) -> i32:
+    if !is_valid(text):
+        return 0
+    return hex_value(text.char_at(14))
+
+// Variant code: 1 for RFC 4122/9562 (10xx), 0 otherwise.
+pub fn variant(text: str) -> i32:
+    if !is_valid(text):
+        return 0
+    let high = hex_value(text.char_at(19))
+    if high >= 8:
+        return 1
+    return 0
+
+// Generates a random (version 4) UUID using BCryptGenRandom.
+pub fn new_v4() -> str:
+    let bytes = random.secure_bytes(16)
+    if bytes.len() != 16:
+        return ""
+    var data = bytes.copy()
+    data[6] = (((data[6] as i32) & 15) | 64) as u8
+    data[8] = (((data[8] as i32) & 63) | 128) as u8
+    return format(data)
+
+// Generates a time-ordered (version 7) UUID from Unix milliseconds and random
+// bits. Layout: 48-bit big-endian timestamp, version 7, variant 10xx.
+pub fn new_v7(unix_ms: i64) -> str:
+    let bytes = random.secure_bytes(16)
+    if bytes.len() != 16:
+        return ""
+    var data = bytes.copy()
+    let stamp = unix_ms
+    data[0] = ((stamp >> 40) & 255) as u8
+    data[1] = ((stamp >> 32) & 255) as u8
+    data[2] = ((stamp >> 24) & 255) as u8
+    data[3] = ((stamp >> 16) & 255) as u8
+    data[4] = ((stamp >> 8) & 255) as u8
+    data[5] = (stamp & 255) as u8
+    data[6] = (((data[6] as i32) & 15) | 112) as u8
+    data[8] = (((data[8] as i32) & 63) | 128) as u8
+    return format(data)
+
+// Extracts the 48-bit Unix millisecond timestamp of a version-7 UUID (0 when
+// the text is not a v7 UUID).
+pub fn timestamp_ms(text: str) -> i64:
+    let data = parse(text)
+    if data.len() != 16 || version(text) != 7:
+        return 0
+    var value: i64 = 0
+    var i = 0
+    while i < 6:
+        value = (value << 8) | (data[i] as i64)
+        i += 1
+    return value
+
+// Formats the bytes of a UUID in uppercase.
+pub fn format_upper(data: [u8]) -> str:
+    return format(data).upper()

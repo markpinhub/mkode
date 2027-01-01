@@ -1,0 +1,142 @@
+// std/file.mkod - MKOD standard library: streaming file access (MKOD 1.0.5).
+//
+// std.fs reads and writes whole files in one call. std.file keeps a handle
+// open, so a large file can be processed in parts: read_text(n) / read_line()
+// / read_bytes(n) for input, write() / write_line() / write_bytes() for
+// output, seek/tell/size to move around, flush and close. The handle is a
+// `ptr` owned by the File value; `is_open()` is false when open() failed.
+
+extern "C":
+    fn mk_file_open(path: ptr u8, mode: ptr u8) -> ptr
+    fn mk_file_close(handle: ptr) -> i32
+    fn mk_file_read(handle: ptr, buffer: ptr u8, max_bytes: i64) -> i64
+    fn mk_file_read_text(handle: ptr, max_bytes: i64, out: ptr) -> i64
+    fn mk_file_read_line(handle: ptr, out: ptr) -> i64
+    fn mk_file_read_all(handle: ptr, out: ptr) -> i64
+    fn mk_file_read_bytes(handle: ptr, max_bytes: i64, out: ptr) -> i64
+    fn mk_file_write(handle: ptr, data: ptr u8, length: i64) -> i64
+    fn mk_file_write_bytes(handle: ptr, bytes: ptr) -> i64
+    fn mk_file_seek(handle: ptr, offset: i64, origin: i32) -> i64
+    fn mk_file_tell(handle: ptr) -> i64
+    fn mk_file_size(handle: ptr) -> i64
+    fn mk_file_flush(handle: ptr) -> i32
+    fn mk_file_eof(handle: ptr) -> i32
+    fn mk_file_error(handle: ptr) -> i32
+
+// An open file. Create one with open(path, mode).
+pub struct File:
+    handle: ptr
+
+    // False when open() failed.
+    pub fn is_open(self) -> bool:
+        return self.handle != null
+
+    // Reads up to max_bytes bytes ("" at end of file).
+    pub fn read_text(self, max_bytes: i64) -> str:
+        var text: str = ""
+        mk_file_read_text(self.handle, max_bytes, &text)
+        return text
+
+    // Reads one line without the line ending ("" at end of file).
+    pub fn read_line(self) -> str:
+        var text: str = ""
+        mk_file_read_line(self.handle, &text)
+        return text
+
+    // Reads everything that is left.
+    pub fn read_all(self) -> str:
+        var text: str = ""
+        mk_file_read_all(self.handle, &text)
+        return text
+
+    // Reads up to max_bytes raw bytes.
+    pub fn read_bytes(self, max_bytes: i64) -> [u8]:
+        var bytes: [u8]
+        mk_file_read_bytes(self.handle, max_bytes, &bytes)
+        return bytes
+
+    // Writes text; returns the number of bytes written.
+    pub fn write(self, text: str) -> i64:
+        return mk_file_write(self.handle, text, -1)
+
+    // Writes text followed by a newline.
+    pub fn write_line(self, text: str) -> i64:
+        let written = mk_file_write(self.handle, text, -1)
+        let newline = mk_file_write(self.handle, "\n", 1)
+        return written + newline
+
+    // Writes raw bytes.
+    pub fn write_bytes(self, data: [u8]) -> i64:
+        return mk_file_write_bytes(self.handle, &data)
+
+    // Moves to an absolute position. Returns the new position or -1.
+    pub fn seek(self, offset: i64) -> i64:
+        return mk_file_seek(self.handle, offset, 0)
+
+    // origin: 0 = start, 1 = current position, 2 = end.
+    pub fn seek_from(self, offset: i64, origin: i32) -> i64:
+        return mk_file_seek(self.handle, offset, origin)
+
+    // Current position in bytes, or -1.
+    pub fn tell(self) -> i64:
+        return mk_file_tell(self.handle)
+
+    // Size of the file in bytes (the position is kept), or -1.
+    pub fn size(self) -> i64:
+        return mk_file_size(self.handle)
+
+    pub fn flush(self) -> bool:
+        return mk_file_flush(self.handle) == 1
+
+    pub fn eof(self) -> bool:
+        return mk_file_eof(self.handle) == 1
+
+    // True when the last read/write failed.
+    pub fn failed(self) -> bool:
+        return mk_file_error(self.handle) == 1
+
+    pub fn close(self) -> bool:
+        if self.handle == null:
+            return true
+        let ok = mk_file_close(self.handle) == 1
+        self.handle = null
+        return ok
+
+// Opens `path` with `mode`: "r" / "rb" (read), "w" / "wb" (write, truncate),
+// "a" / "ab" (append), "r+" / "w+" / "a+" (read and write). Check is_open().
+pub fn open(path: str, mode: str) -> File:
+    return File{handle = mk_file_open(path, mode)}
+
+// Opens a file for reading.
+pub fn open_read(path: str) -> File:
+    return File{handle = mk_file_open(path, "rb")}
+
+// Creates or truncates a file for writing.
+pub fn open_write(path: str) -> File:
+    return File{handle = mk_file_open(path, "wb")}
+
+// Opens a file for appending.
+pub fn open_append(path: str) -> File:
+    return File{handle = mk_file_open(path, "ab")}
+
+// Copies `source` to `target` in 64 KiB parts without loading the whole file.
+// Returns the number of bytes copied, or -1 on failure.
+pub fn copy_parts(source: str, target: str) -> i64:
+    let input = open_read(source)
+    if !input.is_open():
+        return -1
+    let output = open_write(target)
+    if !output.is_open():
+        input.close()
+        return -1
+    var total: i64 = 0
+    var done = false
+    while !done:
+        let chunk = input.read_text(65536)
+        if chunk.len() == 0:
+            done = true
+        else:
+            total += output.write(chunk)
+    output.close()
+    input.close()
+    return total

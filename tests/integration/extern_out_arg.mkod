@@ -1,0 +1,49 @@
+// extern_out_arg.mkod - MKOD 1.0.7: `&local` handed to an `extern "C"` call.
+//
+// The runtime fills the `out` parameter while the call runs and never keeps the
+// pointer, so the binding is still released when its block ends. Before 1.0.7
+// every `&local` counted as an escape and the object stayed alive for the rest
+// of the run: 1000 calls of a function like `env.has` kept 1000 strings.
+// The value written through the pointer has to stay readable after the call -
+// an object released too early would be handed out again from the free list.
+import std.io
+import std.env
+
+extern "C":
+    fn mk_rt_env_get(name: ptr u8, out: ptr) -> i32
+    fn mk_fs_list(dir: ptr u8, names: ptr) -> i32
+
+// A string filled through `&value` and dropped on return.
+fn env_len(name: str) -> i32:
+    var value: str = ""
+    if mk_rt_env_get(name, &value) == 1:
+        return value.len()
+    return 0
+
+// The value the runtime wrote into the binding must still be there afterwards.
+fn env_equals(name: str, expected: str) -> bool:
+    var value: str = ""
+    if mk_rt_env_get(name, &value) != 1:
+        return false
+    return value == expected
+
+// An array filled through `&names` and dropped on return.
+fn entry_count(dir: str) -> i32:
+    var names: [str]
+    mk_fs_list(dir, &names)
+    return names.len()
+
+fn main() -> i32:
+    // A folder the test script fills with three files, so the count is stable.
+    let dir = env.get("MKOD_OUT_ARG_DIR")
+    var chars = 0
+    var matches = 0
+    var entries = 0
+    for _i in 1..1001:
+        chars = chars + env_len("MKOD_OUT_ARG_TEST")
+        if env_equals("MKOD_OUT_ARG_TEST", "out-arg-value"):
+            matches = matches + 1
+        entries = entries + entry_count(dir)
+    io.print_line("extern-out-arg chars=" + chars as str + " matches=" + matches as str +
+                  " entries=" + entries as str)
+    return 0

@@ -1,0 +1,24 @@
+// sb_test.mkod - std.sb StringBuilder behaviour.
+import std.io
+import std.sb
+
+fn main() -> i32:
+    var builder = sb.StringBuilder.create()
+    builder.append("hello")
+    builder.append_char(' ')
+    builder.append("world")
+    builder.append_i64(-1234567890123)
+    builder.append_f64(1.5)
+    let text = builder.to_str()
+    var ok = text == "hello world-12345678901231.500000"
+    ok = ok && builder.len() == (text.len() as i64)
+    builder.clear()
+    ok = ok && builder.len() == 0 && builder.to_str() == ""
+    builder.append_bool(true)
+    builder.append_bool(false)
+    ok = ok && builder.to_str() == "truefalse"
+    builder.free()
+    print_line("sb_ok={ok} text={text}")
+    if !ok:
+        return 1
+    return 0

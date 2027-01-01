@@ -1,0 +1,137 @@
+// config_store.mkod - a small settings + records store built from std.ini,
+// std.json, std.compress and std.db.
+//
+// It writes settings.ini, loads it back, turns the settings into JSON, compresses
+// the JSON (MSZIP) and keeps the Base64 blob in the database together with user
+// records. Then it reopens the database, restores the settings, deletes a record,
+// churns the log, compacts it and verifies a SHA-256 checksum.
+//
+// Usage: config_store [--dir <folder>]      (default: the temp directory)
+//
+// Expected output:
+//   ini_ok=true
+//   db_ok=true
+//   config_restored=true
+//   records=4
+//   compacted=<bytes> (was <bytes>)
+//   sha_ok=true
+
+import std.io
+import std.fs as fs
+import std.path as path
+import std.args as args
+import std.hash as hash
+import std.json as json
+import std.ini as ini
+import std.db as db
+import std.compress as zip
+
+fn main() -> i32:
+    var failures = 0
+    var data_dir = args.option("--dir")
+    if data_dir.len() == 0:
+        data_dir = fs.temp_dir()
+    if !fs.is_dir(data_dir):
+        fs.mkdir(data_dir)
+    let ini_path = path.join(data_dir, "settings.ini")
+    let db_path = path.join(data_dir, "store.db")
+    fs.remove(db_path)
+
+    // --- INI: write a configuration, then load it from disk -------------------
+    var config = ini.Ini.empty()
+    config.set("app", "name", "MKOD demo")
+    config.set("app", "version", "1.0")
+    config.set("server", "host", "127.0.0.1")
+    config.set("server", "port", "8080")
+    config.set("ui", "theme", "dark")
+    let saved_ini = config.save(ini_path)
+    let loaded = ini.Ini.load(ini_path)
+    var ini_ok = saved_ini && loaded.get("app", "name") == "MKOD demo"
+    ini_ok = ini_ok && loaded.get_i32("server", "port", 0) == 8080
+    ini_ok = ini_ok && loaded.get("ui", "theme") == "dark" && loaded.count() == 5
+    print_line("ini_ok={ini_ok}")
+    if !ini_ok:
+        failures += 1
+
+    // --- JSON view of the configuration --------------------------------------
+    var document = json.Json.object()
+    let app_name = loaded.get("app", "name")
+    document.set_str("name", app_name)
+    document.set_str("theme", loaded.get("ui", "theme"))
+    document.set_int("port", loaded.get_i32("server", "port", 0) as i64)
+    let settings_text = document.to_text()
+    document.free()
+
+    // --- compress it and keep the blob in the database ------------------------
+    let packed = zip.pack(settings_text)
+    let blob = zip.encode_base64(packed)
+    let checksum = hash.sha256(settings_text)
+
+    var store = db.Db.open(db_path)
+    store.put("settings", blob)
+    store.put("settings_sha256", checksum)
+    store.put("user:1", "Ada Lovelace")
+    store.put("user:2", "Alan Turing")
+    store.put("user:3", "Grace Hopper")
+    store.put("user:4", "Katherine Johnson")
+    let removed = store.remove("user:2")
+    store.flush()
+
+    // --- reopen and verify ----------------------------------------------------
+    var reopened = db.Db.open(db_path)
+    var db_ok = removed && !reopened.has("user:2") && reopened.count() == 5
+    db_ok = db_ok && reopened.get("user:1") == "Ada Lovelace"
+    db_ok = db_ok && reopened.get("user:4") == "Katherine Johnson"
+    var record_count = 0
+    for key in reopened.keys():
+        if key.starts_with("user:"):
+            record_count += 1
+    print_line("records={record_count}")
+    if !db_ok:
+        print_line("db_ok=false")
+        failures += 1
+    else:
+        print_line("db_ok=true")
+
+    let restored_text = zip.unpack(zip.decode_base64(reopened.get("settings")))
+    let restored = json.Json.parse(restored_text)
+    var config_restored = restored.valid()
+    if config_restored:
+        config_restored = restored.get_str("name") == "MKOD demo"
+        config_restored = config_restored && restored.get_i32("port") == 8080
+        config_restored = config_restored && restored.get_str("theme") == "dark"
+    print_line("config_restored={config_restored}")
+    if !config_restored:
+        failures += 1
+    restored.free()
+
+    var sha_ok = reopened.get("settings_sha256") == checksum
+    sha_ok = sha_ok && checksum.len() == 64
+    print_line("sha_ok={sha_ok}")
+    if !sha_ok:
+        failures += 1
+
+    // --- log churn + compaction ----------------------------------------------
+    var round = 0
+    while round < 60:
+        reopened.put("counter", "{round}")
+        reopened.remove("counter")
+        round += 1
+    let before_bytes = fs.size(db_path)
+    reopened.flush()
+    let after_bytes = fs.size(db_path)
+    print_line("compacted={after_bytes} (was {before_bytes})")
+    if after_bytes > before_bytes:
+        failures += 1
+    let size_ok = after_bytes > 0 && reopened.get("user:3") == "Grace Hopper"
+    if !size_ok:
+        failures += 1
+
+    // --- clean up so the example leaves nothing behind -----------------------
+    reopened.clear()
+    reopened.close()
+    store.close()
+    fs.remove(db_path)
+    fs.remove(ini_path)
+    print_line("cleaned=true")
+    return failures

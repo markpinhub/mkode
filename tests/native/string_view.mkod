@@ -1,0 +1,116 @@
+// native/string_view.mkod - MKOD 1.0.7 regression: a function that returns an
+// element of a local array, or a field of a local struct, hands the caller a
+// copy of the value.
+//
+// Before 1.0.7 the native backend returned the interior pointer of the binding
+// and released the binding on exit, so `pick_local(1)` printed "" (and
+// `std.args.option` always answered "") while the MSVC backend printed "beta".
+// The two backends must print the same thing.
+import std.io
+import std.args
+
+struct Holder:
+    name: str
+    size: i32
+
+let shared = ["g0", "g1"]
+
+fn pick_local(i: i32) -> str:
+    let xs = ["alpha", "beta", "gamma"]
+    return xs[i]
+
+fn pick_field(i: i32) -> str:
+    let h = Holder{name = "field-{i}", size = i}
+    return h.name
+
+fn pick_param(xs: [str], i: i32) -> str:
+    return xs[i]
+
+fn pick_global(i: i32) -> str:
+    return shared[i]
+
+fn pick_nested(i: i32) -> str:
+    var items: [Holder]
+    let a0 = Holder{name = "n0", size = 0}
+    let a1 = Holder{name = "n1", size = 1}
+    items.push(a0)
+    items.push(a1)
+    let pick = items[i].name
+    let size = items[i].size
+    return "{pick}-{size}"
+
+fn pick_mixed(i: i32) -> str:
+    let xs = ["m0", "m1"]
+    if i > 0:
+        return xs[i]
+    return "zero"
+
+fn pick_struct(i: i32) -> Holder:
+    var items: [Holder]
+    let one = Holder{name = "s0", size = 10}
+    let two = Holder{name = "s1", size = 20}
+    items.push(one)
+    items.push(two)
+    return items[i]
+
+fn pick_array(i: i32) -> [str]:
+    var rows: [[str]]
+    let first = ["r0", "r1"]
+    let second = ["q0", "q1"]
+    rows.push(first)
+    rows.push(second)
+    return rows[i]
+
+// The shape `std.args.option` has: the value of `--flag` is the next element
+// of a local `[str]`.
+fn flag_value(values: [str], flag: str) -> str:
+    var i = 0
+    while i + 1 < values.len():
+        if values[i] == flag:
+            return values[i + 1]
+        i += 1
+    return ""
+
+fn main() -> i32:
+    var failures = 0
+    if pick_local(0) != "alpha":
+        failures += 1
+    if pick_local(2) != "gamma":
+        failures += 1
+    if pick_field(7) != "field-7":
+        failures += 1
+    let p = ["p0", "p1", "p2"]
+    if pick_param(p, 2) != "p2":
+        failures += 1
+    if pick_global(1) != "g1":
+        failures += 1
+    if pick_nested(1) != "n1-1":
+        failures += 1
+    if pick_mixed(1) != "m1":
+        failures += 1
+    if pick_mixed(0) != "zero":
+        failures += 1
+    let h = pick_struct(1)
+    if h.name != "s1":
+        failures += 1
+    if h.size != 20:
+        failures += 1
+    let row = pick_array(1)
+    if row[0] + row[1] != "q0q1":
+        failures += 1
+    if pick_local(1) + "/" + pick_local(0) != "beta/alpha":
+        failures += 1
+    let argv = ["prog.exe", "--name", "vulkan"]
+    if flag_value(argv, "--name") != "vulkan":
+        failures += 1
+    if flag_value(argv, "--other") != "":
+        failures += 1
+    if args.option("--name") != "":
+        failures += 1
+    if args.has_flag("--name"):
+        failures += 1
+    if failures == 0:
+        print_line("view-of-local-ok")
+    else:
+        print_line("view-of-local-bad {failures}")
+    return failures

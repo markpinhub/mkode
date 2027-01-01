@@ -1,0 +1,6 @@
+// missing_module.mkod - must fail with MK4002 (no such module).
+
+import std.nope
+
+fn main() -> i32:
+    return 0

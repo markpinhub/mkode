@@ -1,0 +1,865 @@
+// std/gfx3d.mkod - MKOD standard library: 3D graphics (MKOD 1.0.7).
+//
+// One API, four backends. A `Device` renders a scene into an off-screen colour
+// target with a depth buffer; the runtime picks Direct3D 11 first, then
+// Direct3D 12, Vulkan and OpenGL, or uses the backend named in `open_as`. When
+// a named backend cannot start the device degrades to Direct3D 11 and
+// `fallback()` is true, so a program can tell the user.
+//
+//   var device = gfx3d.open(640, 480)              // invisible, for tests
+//   var window = gfx3d.open_window(640, 480, "Cube")
+//
+//   device.begin(gfx3d.rgb(16, 16, 24))            // clears colour + depth
+//   device.camera(0.0, 1.5, 4.0,  0.0, 0.0, 0.0,  60.0, 0.0, 0.1, 100.0)
+//   device.rotate(0.0, 1.0, 0.0, 30.0)
+//   device.draw(cube, texture)                     // texture may be null
+//   device.end()                                   // shows the window, if any
+//
+// `read_pixel(x, y)` returns the 0xAARRGGBB value of the target after `end()`,
+// which is how the tests compare the four backends against the same numbers.
+//
+// The default shader is tools/shader/scene.hlsl: one lambert light, a tint
+// and an optional texture. A custom shader is a .g3dpack built by
+// tools\shader\translate_shaders.ps1 -Pack from HLSL: the pack carries DXBC, SPIR-V
+// and GLSL, so the same file works on every backend.
+
+import std.math as math
+
+extern "C":
+    link "user32"
+    link "gdi32"
+    link "ole32"
+    link "windowscodecs"
+    link "d3d11"
+    link "d3d12"
+    link "dxgi"
+    fn mk_g3d_create(width: i32, height: i32, backend: ptr u8, title: ptr u8, visible: i32) -> ptr
+    fn mk_g3d_destroy(handle: ptr) -> void
+    fn mk_g3d_valid(handle: ptr) -> i32
+    fn mk_g3d_backend(handle: ptr) -> i32
+    fn mk_g3d_requested(handle: ptr) -> i32
+    fn mk_g3d_fallback(handle: ptr) -> i32
+    fn mk_g3d_backend_name(handle: ptr, out: ptr) -> void
+    fn mk_g3d_info(handle: ptr, out: ptr) -> void
+    fn mk_g3d_last_error(handle: ptr, out: ptr) -> void
+    fn mk_g3d_available(backend: ptr u8) -> i32
+    fn mk_g3d_gpu_count() -> i32
+    fn mk_g3d_gpu_name(index: i32, out: ptr) -> void
+    fn mk_g3d_use_gpu(index: i32) -> i32
+    fn mk_g3d_gpu_choice() -> i32
+    fn mk_g3d_key_down(handle: ptr, vk: i32) -> i32
+    fn mk_g3d_key_pressed(handle: ptr, vk: i32) -> i32
+    fn mk_g3d_mouse_x(handle: ptr) -> i32
+    fn mk_g3d_mouse_y(handle: ptr) -> i32
+    fn mk_g3d_mouse_down(handle: ptr, button: i32) -> i32
+    fn mk_g3d_mouse_pressed(handle: ptr, button: i32) -> i32
+    fn mk_g3d_width(handle: ptr) -> i32
+    fn mk_g3d_height(handle: ptr) -> i32
+    fn mk_g3d_pump(handle: ptr) -> i32
+    fn mk_g3d_closed(handle: ptr) -> i32
+    fn mk_g3d_resize(handle: ptr, width: i32, height: i32) -> i32
+    fn mk_g3d_begin(handle: ptr, clear: i32) -> i32
+    fn mk_g3d_end(handle: ptr) -> i32
+    fn mk_g3d_read_pixel(handle: ptr, x: i32, y: i32) -> i64
+    fn mk_g3d_argb(r: i32, g: i32, b: i32, a: i32) -> i32
+    fn mk_g3d_model_identity(handle: ptr) -> void
+    fn mk_g3d_model_row(handle: ptr, row: i32, a: f64, b: f64, c: f64, d: f64) -> void
+    fn mk_g3d_model_translate(handle: ptr, x: f64, y: f64, z: f64) -> void
+    fn mk_g3d_model_rotate(handle: ptr, ax: f64, ay: f64, az: f64, degrees: f64) -> void
+    fn mk_g3d_model_scale(handle: ptr, x: f64, y: f64, z: f64) -> void
+    fn mk_g3d_camera(handle: ptr, ex: f64, ey: f64, ez: f64, tx: f64, ty: f64, tz: f64,
+                     fov_degrees: f64, aspect: f64, near_z: f64, far_z: f64) -> i32
+    fn mk_g3d_light(handle: ptr, dx: f64, dy: f64, dz: f64, ambient: f64, r: f64, g: f64,
+                    b: f64, intensity: f64) -> void
+    fn mk_g3d_tint(handle: ptr, r: f64, g: f64, b: f64) -> void
+    fn mk_g3d_pbr(handle: ptr, on: i32) -> i32
+    fn mk_g3d_material(handle: ptr, metallic: f64, roughness: f64) -> i32
+    fn mk_g3d_emissive(handle: ptr, r: f64, g: f64, b: f64) -> void
+    fn mk_g3d_point_light(handle: ptr, index: i32, x: f64, y: f64, z: f64, radius: f64, r: f64,
+                          g: f64, b: f64, intensity: f64) -> i32
+    fn mk_g3d_clear_lights(handle: ptr) -> void
+    fn mk_g3d_point_light_count(handle: ptr) -> i32
+    fn mk_g3d_visible_box(handle: ptr, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64,
+                          max_z: f64) -> i32
+    fn mk_g3d_draw_instanced(handle: ptr, mesh: ptr, texture: ptr, matrices: ptr f32,
+                             count: i32) -> i32
+    fn mk_g3d_mesh_new(handle: ptr) -> ptr
+    fn mk_g3d_mesh_vertex(mesh: ptr, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u: f64,
+                          v: f64) -> void
+    fn mk_g3d_mesh_triangle(mesh: ptr, a: i32, b: i32, c: i32) -> void
+    fn mk_g3d_mesh_quad(mesh: ptr, a: i32, b: i32, c: i32, d: i32) -> void
+    fn mk_g3d_mesh_add_arrays(mesh: ptr, positions: ptr f32, normals: ptr f32, uvs: ptr f32,
+                              vertex_count: i32, indices: ptr u32, index_count: i32) -> i32
+    fn mk_g3d_mesh_vertex_count(mesh: ptr) -> i32
+    fn mk_g3d_mesh_triangle_count(mesh: ptr) -> i32
+    fn mk_g3d_mesh_upload(handle: ptr, mesh: ptr) -> i32
+    fn mk_g3d_mesh_cube(handle: ptr, size: f64) -> ptr
+    fn mk_g3d_mesh_plane(handle: ptr, size: f64) -> ptr
+    fn mk_g3d_mesh_load_obj(handle: ptr, path: ptr u8) -> ptr
+    fn mk_g3d_mesh_free(handle: ptr, mesh: ptr) -> void
+    fn mk_g3d_texture_solid(handle: ptr, width: i32, height: i32, color: i32) -> ptr
+    fn mk_g3d_texture_from_rgba(handle: ptr, width: i32, height: i32, rgba: ptr) -> ptr
+    fn mk_g3d_texture_checker(handle: ptr, size: i32, color_a: i32, color_b: i32) -> ptr
+    fn mk_g3d_texture_load(handle: ptr, path: ptr u8) -> ptr
+    fn mk_g3d_texture_free(handle: ptr, texture: ptr) -> void
+    fn mk_g3d_buffer_new(handle: ptr, kind: i32) -> ptr
+    fn mk_g3d_buffer_vertex(buffer: ptr, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64,
+                            u: f64, v: f64) -> void
+    fn mk_g3d_buffer_bytes(buffer: ptr, data: ptr u8, count: i32) -> i32
+    fn mk_g3d_buffer_size(buffer: ptr) -> i32
+    fn mk_g3d_buffer_upload(handle: ptr, buffer: ptr) -> i32
+    fn mk_g3d_buffer_update(handle: ptr, buffer: ptr, data: ptr u8, count: i32) -> i32
+    fn mk_g3d_buffer_free(handle: ptr, buffer: ptr) -> void
+    fn mk_g3d_shader_load(handle: ptr, path: ptr u8) -> ptr
+    fn mk_g3d_shader_free(handle: ptr, shader: ptr) -> void
+    fn mk_g3d_use_shader(handle: ptr, shader: ptr) -> void
+    fn mk_g3d_draw_mesh(handle: ptr, mesh: ptr, texture: ptr) -> i32
+    fn mk_g3d_draw_buffer(handle: ptr, buffer: ptr, first: i32, count: i32) -> i32
+    fn mk_g3d_shadows(handle: ptr, on: i32) -> i32
+    fn mk_g3d_shadow_size(handle: ptr, size: i32) -> i32
+    fn mk_g3d_shadow_setup(handle: ptr, x: f64, y: f64, z: f64, radius: f64, bias: f64,
+                           strength: f64) -> i32
+    fn mk_g3d_bones(handle: ptr, matrices: ptr f32, count: i32) -> i32
+    fn mk_g3d_skybox(handle: ptr, texture: ptr) -> i32
+    fn mk_g3d_post(handle: ptr, on: i32) -> i32
+    fn mk_g3d_post_setup(handle: ptr, exposure: f64, threshold: f64, strength: f64,
+                         tonemap: i32, fxaa: i32) -> i32
+    fn mk_g3d_mesh_skin_vertex(mesh: ptr, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64,
+                               u: f64, v: f64, bone0: i32, bone1: i32, bone2: i32, bone3: i32,
+                               w0: f64, w1: f64, w2: f64, w3: f64) -> void
+    fn mk_g3d_mesh_add_skin_arrays(mesh: ptr, positions: ptr f32, normals: ptr f32, uvs: ptr f32,
+                                   bones: ptr f32, weights: ptr f32, vertex_count: i32,
+                                   indices: ptr u32, index_count: i32) -> i32
+    fn mk_g3d_mesh_is_skinned(mesh: ptr) -> i32
+    fn mk_g3d_texture_cubemap(handle: ptr, f0: ptr, f1: ptr, f2: ptr, f3: ptr, f4: ptr, f5: ptr,
+                              face_size: i32) -> ptr
+
+// The four backends, in the order the runtime tries them.
+pub const DX11: i32 = 0
+pub const DX12: i32 = 1
+pub const VULKAN: i32 = 2
+pub const OPENGL: i32 = 3
+
+// Packs an opaque 0xAARRGGBB colour.
+pub fn rgb(r: i32, g: i32, b: i32) -> i32:
+    return mk_g3d_argb(r, g, b, 255)
+
+// Packs a 0xAARRGGBB colour with an explicit alpha.
+pub fn rgba(r: i32, g: i32, b: i32, a: i32) -> i32:
+    return mk_g3d_argb(r, g, b, a)
+
+// The name of a backend index: "dx11", "dx12", "vulkan", "opengl" ("" when
+// the index is not a backend).
+pub fn backend_name(index: i32) -> str:
+    if index == DX11:
+        return "dx11"
+    if index == DX12:
+        return "dx12"
+    if index == VULKAN:
+        return "vulkan"
+    if index == OPENGL:
+        return "opengl"
+    return ""
+
+// True when a backend can start on this machine. "auto" asks whether at least
+// one of the four can.
+pub fn available(backend: str) -> bool:
+    return mk_g3d_available(backend) == 1
+
+// --- which GPU ---------------------------------------------------------------
+
+// How many GPUs the runtime can see. A laptop has two: the integrated GPU and
+// the discrete one, and every backend renders on the discrete one unless the
+// program chooses otherwise.
+pub fn gpu_count() -> i32:
+    return mk_g3d_gpu_count()
+
+// The name of a GPU, for example "NVIDIA GeForce RTX 3060 Laptop GPU" ("" when
+// the index is out of range).
+pub fn gpu_name(index: i32) -> str:
+    var name: str = ""
+    mk_g3d_gpu_name(index, &name)
+    return name
+
+// Chooses the GPU of the devices created afterwards; -1 goes back to the
+// automatic choice, which is the discrete GPU. True when the index is one of
+// `gpu_count()`. The same choice can be given to a program that was not written
+// for two GPUs with the environment variable MKOD_GPU (a name or an index).
+//
+//   gfx3d.use_gpu(1)                         // the second GPU of this machine
+//   var device = gfx3d.Device.open_window(640, 480, "Cube")
+pub fn use_gpu(index: i32) -> bool:
+    return mk_g3d_use_gpu(index) == 1
+
+// The GPU the program chose, or -1 when the choice is automatic (the discrete
+// GPU, or MKOD_GPU).
+pub fn gpu_choice() -> i32:
+    return mk_g3d_gpu_choice()
+
+// A 3D device: the colour target, the depth buffer, the default shader state
+// (model matrix, camera, light, tint) and the backend behind them.
+pub struct Device:
+    handle: ptr
+
+    // An invisible device of the given size - drawing and `read_pixel` work,
+    // nothing appears on screen. This is what the tests use.
+    pub fn open(width: i32, height: i32) -> Device:
+        return Device{handle = mk_g3d_create(width, height, "auto", "MKOD 3D", 0)}
+
+    // Like `open`, but asking for one backend by name ("dx11", "dx12",
+    // "vulkan", "opengl"). When it cannot start the runtime degrades to
+    // Direct3D 11 and `fallback()` turns true.
+    pub fn open_as(backend: str, width: i32, height: i32) -> Device:
+        return Device{handle = mk_g3d_create(width, height, backend, "MKOD 3D", 0)}
+
+    // A device that also shows its target in a real window.
+    pub fn open_window(width: i32, height: i32, title: str) -> Device:
+        return Device{handle = mk_g3d_create(width, height, "auto", title, 1)}
+
+    pub fn open_window_as(backend: str, width: i32, height: i32, title: str) -> Device:
+        return Device{handle = mk_g3d_create(width, height, backend, title, 1)}
+
+    // True until `close` is called (and always true for a valid device).
+    pub fn valid(self) -> bool:
+        return mk_g3d_valid(self.handle) == 1
+
+    // The runtime handle of the device. std.imgui hands it back to the runtime
+    // to attach Dear ImGui to this device; a program never needs it.
+    pub fn native_handle(self) -> ptr:
+        return self.handle
+
+    // The backend in use: `DX11`, `DX12`, `VULKAN` or `OPENGL` (-1 when the
+    // handle is not a device).
+    pub fn backend(self) -> i32:
+        return mk_g3d_backend(self.handle)
+
+    pub fn backend_name(self) -> str:
+        var name: str = ""
+        mk_g3d_backend_name(self.handle, &name)
+        return name
+
+    // The backend the program asked for, or -1 for "auto".
+    pub fn requested(self) -> i32:
+        return mk_g3d_requested(self.handle)
+
+    // True when the requested backend was unavailable and another one started.
+    pub fn fallback(self) -> bool:
+        return mk_g3d_fallback(self.handle) == 1
+
+    // Adapter and driver, for example "NVIDIA GeForce RTX 3060 | Direct3D 11".
+    pub fn info(self) -> str:
+        var text: str = ""
+        mk_g3d_info(self.handle, &text)
+        return text
+
+    // Why the last call failed ("" when nothing failed).
+    pub fn last_error(self) -> str:
+        var text: str = ""
+        mk_g3d_last_error(self.handle, &text)
+        return text
+
+    pub fn width(self) -> i32:
+        return mk_g3d_width(self.handle)
+
+    pub fn height(self) -> i32:
+        return mk_g3d_height(self.handle)
+
+    // Resizes the colour target (and the window, when there is one).
+    pub fn resize(self, width: i32, height: i32) -> bool:
+        return mk_g3d_resize(self.handle, width, height) == 1
+
+    // Pumps the window messages. Returns true once the user closed the window.
+    pub fn pump(self) -> bool:
+        return mk_g3d_pump(self.handle) == 1
+
+    pub fn closed(self) -> bool:
+        return mk_g3d_closed(self.handle) == 1
+
+    // Starts a frame: clears the colour target and the depth buffer.
+    pub fn begin(self, clear: i32) -> bool:
+        return mk_g3d_begin(self.handle, clear) == 1
+
+    // Finishes the frame, shows the window (when there is one) and submits the
+    // work. `read_pixel` is valid once this returns.
+    pub fn end(self) -> bool:
+        return mk_g3d_end(self.handle) == 1
+
+    // One pixel of the target as a 0xAARRGGBB value, or -1 when (x, y) is
+    // outside the target. The origin is the top-left corner.
+    pub fn read_pixel(self, x: i32, y: i32) -> i64:
+        return mk_g3d_read_pixel(self.handle, x, y)
+
+    // Releases the device and everything created from it that was not freed.
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_g3d_destroy(self.handle)
+            self.handle = null
+
+    // --- transforms, camera and lighting ---
+
+    // Resets the model matrix to the identity.
+    pub fn identity(self) -> void:
+        mk_g3d_model_identity(self.handle)
+
+    // Replaces one row (0..3) of the 4x4 model matrix; the shader multiplies
+    // row vectors from the left (`mul(vector, matrix)`).
+    pub fn model_row(self, row: i32, a: f64, b: f64, c: f64, d: f64) -> void:
+        mk_g3d_model_row(self.handle, row, a, b, c, d)
+
+    // Multiplies the model matrix by a translation.
+    pub fn translate(self, x: f64, y: f64, z: f64) -> void:
+        mk_g3d_model_translate(self.handle, x, y, z)
+
+    // Multiplies the model matrix by a rotation of `degrees` around an axis.
+    pub fn rotate(self, axis_x: f64, axis_y: f64, axis_z: f64, degrees: f64) -> void:
+        mk_g3d_model_rotate(self.handle, axis_x, axis_y, axis_z, degrees)
+
+    pub fn rotate_x(self, degrees: f64) -> void:
+        mk_g3d_model_rotate(self.handle, 1.0, 0.0, 0.0, degrees)
+
+    pub fn rotate_y(self, degrees: f64) -> void:
+        mk_g3d_model_rotate(self.handle, 0.0, 1.0, 0.0, degrees)
+
+    pub fn rotate_z(self, degrees: f64) -> void:
+        mk_g3d_model_rotate(self.handle, 0.0, 0.0, 1.0, degrees)
+
+    // Multiplies the model matrix by a scale.
+    pub fn scale(self, x: f64, y: f64, z: f64) -> void:
+        mk_g3d_model_scale(self.handle, x, y, z)
+
+    // Places the camera at (eye) looking at (target), up is +Y. `aspect` <= 0
+    // uses the target's own aspect ratio.
+    pub fn camera(self, eye_x: f64, eye_y: f64, eye_z: f64, target_x: f64, target_y: f64,
+                  target_z: f64, fov_degrees: f64, aspect: f64, near_z: f64, far_z: f64) -> bool:
+        return mk_g3d_camera(self.handle, eye_x, eye_y, eye_z, target_x, target_y, target_z,
+                             fov_degrees, aspect, near_z, far_z) == 1
+
+    // A 60 degree camera at (0, 1.5, 4) looking at the origin.
+    pub fn camera_default(self) -> bool:
+        return self.camera(0.0, 1.5, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+
+    // One directional light: the direction towards the light (not normalised),
+    // the ambient term, the colour and its intensity.
+    pub fn light(self, dir_x: f64, dir_y: f64, dir_z: f64, ambient: f64, r: f64, g: f64,
+                  b: f64, intensity: f64) -> void:
+        mk_g3d_light(self.handle, dir_x, dir_y, dir_z, ambient, r, g, b, intensity)
+
+    // A white light from straight ahead with a little ambient - the default.
+    pub fn light_default(self) -> void:
+        mk_g3d_light(self.handle, 0.0, 0.0, -1.0, 0.25, 1.0, 1.0, 1.0, 1.0)
+
+    // Surface colour of the following draws; a bound texture multiplies it.
+    pub fn tint(self, r: f64, g: f64, b: f64) -> void:
+        mk_g3d_tint(self.handle, r, g, b)
+
+    // --- the keyboard and the mouse of the window (MKOD 1.0.7) ---
+
+    // True while the key with the Windows virtual-key code `vk` is held
+    // (87 = W, 65 = A, 83 = S, 68 = D, 32 = space, 27 = escape ...).
+    pub fn key_down(self, vk: i32) -> bool:
+        return mk_g3d_key_down(self.handle, vk) == 1
+
+    // True during the frame after the key went down.
+    pub fn key_pressed(self, vk: i32) -> bool:
+        return mk_g3d_key_pressed(self.handle, vk) == 1
+
+    // The mouse position in window pixels, origin top-left.
+    pub fn mouse_x(self) -> i32:
+        return mk_g3d_mouse_x(self.handle)
+
+    pub fn mouse_y(self) -> i32:
+        return mk_g3d_mouse_y(self.handle)
+
+    // Mouse button 0 = left, 1 = right, 2 = middle.
+    pub fn mouse_down(self, button: i32) -> bool:
+        return mk_g3d_mouse_down(self.handle, button) == 1
+
+    pub fn mouse_pressed(self, button: i32) -> bool:
+        return mk_g3d_mouse_pressed(self.handle, button) == 1
+
+    // --- physically based shading (MKOD 1.0.7) ---
+
+    // Switches the default shader between the classic lambert path (`false`,
+    // the default) and the physically based path (`true`): Cook-Torrance with
+    // a GGX distribution, Schlick Fresnel and Smith visibility, one
+    // directional light plus up to eight point lights, an ambient term, the
+    // metallic-roughness material and an emissive colour.
+    pub fn pbr(self, on: bool) -> void:
+        if on:
+            mk_g3d_pbr(self.handle, 1)
+        else:
+            mk_g3d_pbr(self.handle, 0)
+
+    // The material of the PBR path: metallic 0 = dielectric, 1 = metal;
+    // roughness 0 = mirror, 1 = completely rough.
+    pub fn material(self, metallic: f64, roughness: f64) -> void:
+        mk_g3d_material(self.handle, metallic, roughness)
+
+    // A colour the surface emits itself, added after the lighting.
+    pub fn emissive(self, r: f64, g: f64, b: f64) -> void:
+        mk_g3d_emissive(self.handle, r, g, b)
+
+    // Sets point light `index` (0..7): position, radius of influence, colour
+    // and intensity. The light falls off to zero at `radius`. Both shader paths
+    // use the point lights; the PBR path shades them with the full BRDF.
+    pub fn point_light(self, index: i32, x: f64, y: f64, z: f64, radius: f64, r: f64, g: f64,
+                       b: f64, intensity: f64) -> bool:
+        return mk_g3d_point_light(self.handle, index, x, y, z, radius, r, g, b, intensity) == 1
+
+    // Turns every point light off.
+    pub fn clear_lights(self) -> void:
+        mk_g3d_clear_lights(self.handle)
+
+    // How many point lights are active (0..8).
+    pub fn point_light_count(self) -> i32:
+        return mk_g3d_point_light_count(self.handle)
+
+    // True when the box (min .. max) is at least partly inside the view volume
+    // of the current camera: the frustum culling test to run before a draw.
+    pub fn visible_box(self, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64,
+                       max_z: f64) -> bool:
+        return mk_g3d_visible_box(self.handle, min_x, min_y, min_z, max_x, max_y, max_z) == 1
+
+    // Draws `mesh` once per matrix in `matrices` (`count` matrices of 16
+    // floats, row-major, the same layout `model_row` uses) and restores the
+    // device's own model matrix afterwards. Returns how many draws were issued.
+    // `std.gfx3d.Batch` wraps this for the common case.
+    pub fn draw_instanced(self, mesh: Mesh, texture: Texture, matrices: ptr f32,
+                          count: i32) -> i32:
+        return mk_g3d_draw_instanced(self.handle, mesh.handle, texture.handle, matrices, count)
+
+    // The same without a texture.
+    pub fn draw_instanced_solid(self, mesh: Mesh, matrices: ptr f32, count: i32) -> i32:
+        return mk_g3d_draw_instanced(self.handle, mesh.handle, null, matrices, count)
+
+    // --- drawing ---
+
+    // Draws an uploaded mesh with `texture` (its texels multiply the tint).
+    pub fn draw(self, mesh: Mesh, texture: Texture) -> bool:
+        return mk_g3d_draw_mesh(self.handle, mesh.handle, texture.handle) == 1
+
+    // Draws an uploaded mesh with no texture.
+    pub fn draw_solid(self, mesh: Mesh) -> bool:
+        return mk_g3d_draw_mesh(self.handle, mesh.handle, null) == 1
+
+    // Draws `count` vertices of a custom buffer, starting at `first`.
+    pub fn draw_buffer(self, buffer: Buffer, first: i32, count: i32) -> bool:
+        return mk_g3d_draw_buffer(self.handle, buffer.handle, first, count) == 1
+
+    // Binds a custom shader for the following draws.
+    pub fn use(self, shader: Shader) -> void:
+        mk_g3d_use_shader(self.handle, shader.handle)
+
+    // Goes back to the built-in shader.
+    pub fn use_default_shader(self) -> void:
+        mk_g3d_use_shader(self.handle, null)
+
+    // --- shadows, skybox, skinning and post-processing (MKOD 1.0.7) ---
+
+    // Turns the shadow map of the directional light on or off. Every mesh drawn
+    // in a frame casts a shadow in the next one: the map is filled from the
+    // light before the frame draws, so a shadow appears one frame after the
+    // caster. The shadow darkens the directional light only.
+    pub fn shadows(self, on: bool) -> bool:
+        if on:
+            return mk_g3d_shadows(self.handle, 1) == 1
+        return mk_g3d_shadows(self.handle, 0) == 1
+
+    // The size of the shadow map in pixels (256 .. 4096, 1024 by default).
+    pub fn shadow_size(self, size: i32) -> bool:
+        return mk_g3d_shadow_size(self.handle, size) == 1
+
+    // The box the shadow map covers - its centre and half size - plus the depth
+    // bias (0.004 by default) and how dark the shadow gets (1.0 = black).
+    pub fn shadow_box(self, x: f64, y: f64, z: f64, radius: f64, bias: f64,
+                      strength: f64) -> bool:
+        return mk_g3d_shadow_setup(self.handle, x, y, z, radius, bias, strength) == 1
+
+    // The bone matrices of the skinned meshes drawn next: `count` matrices of
+    // 16 floats (row-major, translation in row 3 - the layout `model_row` uses).
+    // Up to 64 bones; an empty call turns skinning off.
+    pub fn bones(self, matrices: ptr f32, count: i32) -> i32:
+        return mk_g3d_bones(self.handle, matrices, count)
+
+    // Draws the skybox: a cubemap (see `Texture.cubemap`) fills every pixel the
+    // scene left empty, so it can be drawn before or after the meshes.
+    pub fn skybox(self, cubemap: Texture) -> bool:
+        return mk_g3d_skybox(self.handle, cubemap.handle) == 1
+
+    // Turns the HDR post-processing chain on or off: the scene renders into a
+    // floating point target and a bright pass, two blur passes and a composite
+    // turn it into the final image.
+    pub fn post(self, on: bool) -> bool:
+        if on:
+            return mk_g3d_post(self.handle, 1) == 1
+        return mk_g3d_post(self.handle, 0) == 1
+
+    // The scalars of the chain: exposure, the brightness a pixel needs to bloom
+    // (1.0 by default), how much bloom is added, and the tonemap and FXAA
+    // switches.
+    pub fn post_setup(self, exposure: f64, threshold: f64, strength: f64, tonemap: bool,
+                      fxaa: bool) -> bool:
+        var tone = 0
+        if tonemap:
+            tone = 1
+        var aa = 0
+        if fxaa:
+            aa = 1
+        return mk_g3d_post_setup(self.handle, exposure, threshold, strength, tone, aa) == 1
+
+// A mesh: vertices of 32 bytes (position, normal, texture coordinate) and
+// triangles. `create` records the data on the CPU, `upload` sends it to the
+// device; `cube`, `plane` and `load_obj` do both in one step.
+pub struct Mesh:
+    device: ptr
+    handle: ptr
+
+    // An empty mesh to fill with `vertex`, `triangle` and `quad`.
+    pub fn create(device: Device) -> Mesh:
+        return Mesh{device = device.handle, handle = mk_g3d_mesh_new(device.handle)}
+
+    // A cube centred on the origin, `size` wide, already uploaded.
+    pub fn cube(device: Device, size: f64) -> Mesh:
+        return Mesh{device = device.handle, handle = mk_g3d_mesh_cube(device.handle, size)}
+
+    // A flat square in the XZ plane, facing +Y, already uploaded.
+    pub fn plane(device: Device, size: f64) -> Mesh:
+        return Mesh{device = device.handle, handle = mk_g3d_mesh_plane(device.handle, size)}
+
+    // Loads a Wavefront OBJ file (v/vn/vt/f, negative indices, any polygon
+    // size) and uploads it. One vertex is kept per face corner (the loader does
+    // not merge corners), and normals are computed when the file has none.
+    pub fn load_obj(device: Device, path: str) -> Mesh:
+        return Mesh{device = device.handle, handle = mk_g3d_mesh_load_obj(device.handle, path)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    // Adds a vertex: position (x, y, z), normal (nx, ny, nz), texture (u, v).
+    pub fn vertex(self, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u: f64,
+                  v: f64) -> void:
+        mk_g3d_mesh_vertex(self.handle, x, y, z, nx, ny, nz, u, v)
+
+    pub fn triangle(self, a: i32, b: i32, c: i32) -> void:
+        mk_g3d_mesh_triangle(self.handle, a, b, c)
+
+    pub fn quad(self, a: i32, b: i32, c: i32, d: i32) -> void:
+        mk_g3d_mesh_quad(self.handle, a, b, c, d)
+
+    // Appends a whole primitive in one call: `positions` (three floats per
+    // vertex), `normals` (three per vertex, may be null), `uvs` (two per
+    // vertex, may be null) and `indices`. A `[f32]` array converts to the
+    // pointer parameters, and `std.assets` passes the arrays of a glTF
+    // primitive straight in.
+    pub fn add_arrays(self, positions: ptr f32, normals: ptr f32, uvs: ptr f32, vertex_count: i32,
+                      indices: ptr u32, index_count: i32) -> bool:
+        return mk_g3d_mesh_add_arrays(self.handle, positions, normals, uvs, vertex_count, indices,
+                                      index_count) == 1
+
+    pub fn vertex_count(self) -> i32:
+        return mk_g3d_mesh_vertex_count(self.handle)
+
+    // --- skinned vertices (MKOD 1.0.7) ---
+
+    // Adds a vertex that follows up to four bones: `bone0..bone3` index the
+    // matrices `Device.bones` sets, `w0..w3` are their weights (they should add
+    // up to one). The vertex is drawn with the bone-blending shader, so a mesh
+    // built this way moves with its skeleton.
+    pub fn skin_vertex(self, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u: f64,
+                       v: f64, bone0: i32, bone1: i32, bone2: i32, bone3: i32, w0: f64,
+                       w1: f64, w2: f64, w3: f64) -> void:
+        mk_g3d_mesh_skin_vertex(self.handle, x, y, z, nx, ny, nz, u, v, bone0, bone1, bone2,
+                                bone3, w0, w1, w2, w3)
+
+    // The whole-primitive form of `skin_vertex`: positions (three floats per
+    // vertex), normals, uvs, four bone indices and four weights per vertex, and
+    // the indices - the arrays of a skinned glTF primitive.
+    pub fn add_skin_arrays(self, positions: ptr f32, normals: ptr f32, uvs: ptr f32,
+                           bones: ptr f32, weights: ptr f32, vertex_count: i32,
+                           indices: ptr u32, index_count: i32) -> bool:
+        return mk_g3d_mesh_add_skin_arrays(self.handle, positions, normals, uvs, bones, weights,
+                                           vertex_count, indices, index_count) == 1
+
+    // True when the mesh carries bone indices and weights.
+    pub fn skinned(self) -> bool:
+        return mk_g3d_mesh_is_skinned(self.handle) == 1
+
+    pub fn triangle_count(self) -> i32:
+        return mk_g3d_mesh_triangle_count(self.handle)
+
+    // Uploads the recorded vertices and triangles; true on success.
+    pub fn upload(self) -> bool:
+        return mk_g3d_mesh_upload(self.device, self.handle) == 1
+
+    // Frees the GPU buffers and the mesh.
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_g3d_mesh_free(self.device, self.handle)
+            self.handle = null
+
+// A 2D texture: RGBA8, sampled with linear filtering and clamped coordinates.
+pub struct Texture:
+    device: ptr
+    handle: ptr
+
+    // A solid-colour texture.
+    pub fn solid(device: Device, width: i32, height: i32, color: i32) -> Texture:
+        return Texture{device = device.handle,
+                       handle = mk_g3d_texture_solid(device.handle, width, height, color)}
+
+    // A square chequerboard of two colours - handy for checking that a texture
+    // is sampled and that the coordinates are the right way up.
+    pub fn checker(device: Device, size: i32, color_a: i32, color_b: i32) -> Texture:
+        return Texture{device = device.handle,
+                       handle = mk_g3d_texture_checker(device.handle, size, color_a, color_b)}
+
+    // Decodes a PNG, BMP, JPEG, GIF or TIFF file.
+    pub fn load(device: Device, path: str) -> Texture:
+        return Texture{device = device.handle, handle = mk_g3d_texture_load(device.handle, path)}
+
+    // A texture from an RGBA8 buffer (`width * height * 4` bytes) - the pixels
+    // of `std.assets.Image`, of an embedded glTF image, or of a generated
+    // texture. The bytes are copied into the texture.
+    pub fn from_rgba(device: Device, width: i32, height: i32, rgba: ptr) -> Texture:
+        return Texture{device = device.handle,
+                       handle = mk_g3d_texture_from_rgba(device.handle, width, height, rgba)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    // A cubemap for `Device.skybox`: six square faces - +X, -X, +Y, -Y, +Z, -Z -
+    // of `face_size` pixels each, laid out in one 3x2 atlas. The skybox shader
+    // picks the face from the ray of every pixel, so a cube face is an ordinary
+    // texture of the same size.
+    pub fn cubemap(device: Device, faces: [Texture], face_size: i32) -> Texture:
+        if faces.len() < 6:
+            return Texture{device = device.handle, handle = null}
+        return Texture{device = device.handle,
+                       handle = mk_g3d_texture_cubemap(device.handle, faces[0].handle,
+                                                       faces[1].handle, faces[2].handle,
+                                                       faces[3].handle, faces[4].handle,
+                                                       faces[5].handle, face_size)}
+
+    // The runtime handle of the texture, for std.imgui.image.
+    pub fn native_handle(self) -> ptr:
+        return self.handle
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_g3d_texture_free(self.device, self.handle)
+            self.handle = null
+
+// A custom GPU buffer for the vertex layout of the default shader. `kind` is
+// 0 for vertices, 1 for indices, 2 for constants and 3 for raw bytes.
+pub struct Buffer:
+    device: ptr
+    handle: ptr
+
+    pub fn create(device: Device, kind: i32) -> Buffer:
+        return Buffer{device = device.handle, handle = mk_g3d_buffer_new(device.handle, kind)}
+
+    // Appends one vertex (position, normal, texture coordinate).
+    pub fn vertex(self, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u: f64,
+                  v: f64) -> void:
+        mk_g3d_buffer_vertex(self.handle, x, y, z, nx, ny, nz, u, v)
+
+    // Appends the bytes of a string; returns the new size in bytes.
+    pub fn bytes(self, data: str) -> i32:
+        return mk_g3d_buffer_bytes(self.handle, data, data.len() as i32)
+
+    // Bytes recorded so far.
+    pub fn size(self) -> i32:
+        return mk_g3d_buffer_size(self.handle)
+
+    // Creates the GPU buffer from the recorded bytes; true on success.
+    pub fn upload(self) -> bool:
+        return mk_g3d_buffer_upload(self.device, self.handle) == 1
+
+    // Replaces the beginning of the uploaded buffer with `data` (which must not
+    // be longer than the buffer); true on success.
+    pub fn update(self, data: str) -> bool:
+        return mk_g3d_buffer_update(self.device, self.handle, data, data.len() as i32) == 1
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_g3d_buffer_free(self.device, self.handle)
+            self.handle = null
+
+// A custom shader loaded from a .g3dpack. The pack is built from HLSL by
+// tools\shader\translate_shaders.ps1 -Pack and carries DXBC (Direct3D 11/12),
+// SPIR-V (Vulkan) and GLSL 330 (OpenGL), so one file serves every backend.
+pub struct Shader:
+    device: ptr
+    handle: ptr
+
+    pub fn load(device: Device, path: str) -> Shader:
+        return Shader{device = device.handle, handle = mk_g3d_shader_load(device.handle, path)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_g3d_shader_free(self.device, self.handle)
+            self.handle = null
+
+
+
+
+
+// --- batching, particles and helpers (MKOD 1.0.7) -----------------------------
+
+// A batch of instances of one mesh: collect transforms, then draw them all in
+// one call. The matrices live in one `[f32]` array (16 floats per instance,
+// row-major, translation in row 3 - the layout `model_row` uses), which is
+// exactly what `Device.draw_instanced` hands to the backend.
+//
+//   var batch = g3d.Batch.create()
+//   for i in 0..99:
+//       batch.add(x, 0.0, z, 45.0, 1.0)
+//   batch.draw(device, mesh, texture)
+pub struct Batch:
+    matrices: [f32]
+
+    pub fn create() -> Batch:
+        var none: [f32]
+        return Batch{matrices = none}
+
+    // Adds an instance at (x, y, z), rotated `yaw_degrees` around the Y axis
+    // and scaled by `scale`.
+    pub fn add(self, x: f64, y: f64, z: f64, yaw_degrees: f64, scale: f64) -> void:
+        let radians = yaw_degrees * 3.141592653589793 / 180.0
+        let cosine = math.cos(radians) * scale
+        let sine = math.sin(radians) * scale
+        self.matrices.push(cosine as f32)
+        self.matrices.push(0.0)
+        self.matrices.push((-sine) as f32)
+        self.matrices.push(0.0)
+        self.matrices.push(0.0)
+        self.matrices.push(scale as f32)
+        self.matrices.push(0.0)
+        self.matrices.push(0.0)
+        self.matrices.push(sine as f32)
+        self.matrices.push(0.0)
+        self.matrices.push(cosine as f32)
+        self.matrices.push(0.0)
+        self.matrices.push(x as f32)
+        self.matrices.push(y as f32)
+        self.matrices.push(z as f32)
+        self.matrices.push(1.0)
+
+    // Adds an instance with a full matrix of 16 values (row-major), for
+    // example `assets.Node.world()`.
+    pub fn add_matrix(self, matrix: [f64]) -> void:
+        if matrix.len() < 16:
+            return
+        for i in 0..15:
+            self.matrices.push(matrix[i] as f32)
+
+    // How many instances the batch holds.
+    pub fn count(self) -> i32:
+        return self.matrices.len() / 16
+
+    // Drops every instance.
+    pub fn clear(self) -> void:
+        self.matrices.clear()
+
+    // Draws the batch; returns the number of draws issued.
+    pub fn draw(self, device: Device, mesh: Mesh, texture: Texture) -> i32:
+        return device.draw_instanced(mesh, texture, self.matrices, self.count())
+
+    // The same without a texture.
+    pub fn draw_solid(self, device: Device, mesh: Mesh) -> i32:
+        return device.draw_instanced_solid(mesh, self.matrices, self.count())
+
+// One particle of a `Particles` system.
+pub struct Particle:
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    life: f64
+    max_life: f64
+    size: f64
+
+// A CPU particle system: spawn, integrate with gravity, draw as quads of the
+// mesh you give it (a `g3d.Mesh.plane` scaled per particle).
+//
+//   var sparks = g3d.Particles.create(256)
+//   sparks.spawn(0.0, 0.0, 0.0,  1.0, 2.0, 0.0,  1.5, 0.1)
+//   sparks.update(dt)
+//   sparks.draw(device, quad_mesh)
+pub struct Particles:
+    items: [Particle]
+    gravity: f64
+    capacity: i32
+
+    pub fn create(capacity: i32) -> Particles:
+        var none: [Particle]
+        return Particles{items = none, gravity = 9.8, capacity = capacity}
+
+    // Sets the downward acceleration applied by `update` (0.0 for none).
+    pub fn set_gravity(self, gravity: f64) -> void:
+        self.gravity = gravity
+
+    // Adds a particle: position, velocity, lifetime in seconds and half size.
+    // When the system is full the oldest particle makes room.
+    pub fn spawn(self, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, life: f64,
+                 size: f64) -> void:
+        if self.capacity > 0 && self.items.len() >= self.capacity:
+            self.items.remove_at(0)
+        self.items.push(Particle{x = x, y = y, z = z, vx = vx, vy = vy, vz = vz, life = life,
+                                 max_life = life, size = size})
+
+    // Advances every particle by `dt` seconds and drops the dead ones.
+    pub fn update(self, dt: f64) -> void:
+        var alive: [Particle]
+        for particle in self.items:
+            var item = particle
+            item.life -= dt
+            if item.life > 0.0:
+                item.vy -= self.gravity * dt
+                item.x += item.vx * dt
+                item.y += item.vy * dt
+                item.z += item.vz * dt
+                alive.push(item)
+        self.items = alive
+
+    // How many particles are alive.
+    pub fn count(self) -> i32:
+        return self.items.len()
+
+    // Removes every particle.
+    pub fn clear(self) -> void:
+        self.items.clear()
+
+    // Draws every particle as one instance of `mesh`, its size shrinking as the
+    // particle ages. Returns the number of draws issued.
+    pub fn draw(self, device: Device, mesh: Mesh) -> i32:
+        var batch = Batch.create()
+        for particle in self.items:
+            var shrink = 1.0
+            if particle.max_life > 0.0:
+                shrink = 0.25 + 0.75 * (particle.life / particle.max_life)
+            batch.add(particle.x, particle.y, particle.z, 0.0, particle.size * shrink)
+        return batch.draw_solid(device, mesh)
+
+// The cosine of an angle in degrees.
+pub fn cos_deg(degrees: f64) -> f64:
+    return math.cos(degrees * 3.141592653589793 / 180.0)
+
+// The sine of an angle in degrees.
+pub fn sin_deg(degrees: f64) -> f64:
+    return math.sin(degrees * 3.141592653589793 / 180.0)
+
+// The 16 values of a translation matrix (row-major, translation in row 3) -
+// what `Batch.add_matrix` and `Device.model_row` take.
+pub fn translation_matrix(x: f64, y: f64, z: f64) -> [f64]:
+
+    return [1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            x, y, z, 1.0]
+

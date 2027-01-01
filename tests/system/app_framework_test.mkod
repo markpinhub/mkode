@@ -1,0 +1,103 @@
+// app_framework_test.mkod - std.app end to end in a hidden WebView2 window.
+//
+// The page calls three commands and emits an event; the program answers the
+// allowed ones, refuses the one it never allowed, serves an embedded resource,
+// sends an event back to the page and reads it again. The settings file is
+// written and read back in the same run.
+//
+// A machine without the WebView2 runtime reports a skip instead of a failure.
+//
+// Expected output: app_ok=true (or app_skipped=true).
+
+import std.io
+import std.time
+import std.app as app
+
+fn echo(payload: str) -> str:
+    return "echo:" + payload
+
+fn secret(payload: str) -> str:
+    return "secret:" + payload
+
+fn page() -> str:
+    return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>app test</title>" +
+        "</head>\n<body><p id=\"out\">starting</p>\n<script>\n" +
+        "  mkod.invoke(\"echo\", \"hello\").then(function (r) {{ mkod.emit(\"echoed\", r); }},\n" +
+        "                                        function (e) {{ mkod.emit(\"echo-failed\", e.message); }});\n" +
+        "  mkod.invoke(\"secret\", \"x\").then(function (r) {{ mkod.emit(\"secret-allowed\", r); }},\n" +
+        "                                    function (e) {{ mkod.emit(\"secret-denied\", e.message); }});\n" +
+        "  mkod.invoke(\"resource\", \"page.txt\").then(function (r) {{ mkod.emit(\"resource\", r); }},\n" +
+        "                                            function (e) {{ mkod.emit(\"resource-failed\", e.message); }});\n" +
+        "  mkod.on(\"greet\", function (p) {{ mkod.emit(\"greeted\", p); }});\n" +
+        "</script>\n</body></html>\n"
+
+fn main() -> i32:
+    if !app.available():
+        print_line("app_skipped=true (no WebView2 runtime)")
+        return 0
+    var application = app.App.create_page("mkod_app_test", "MKOD app test", page(), 420, 320, true)
+    if !application.valid():
+        print_line("app_ok=false (the window failed: {application.last_error()})")
+        return 1
+    // Only `echo` and `resource` are allowed: `secret` must never run.
+    application.allow("echo")
+    application.allow("resource")
+    application.command("echo", echo)
+    application.command("secret", secret)
+    application.add_resource("page.txt", "embedded resource text")
+
+    var echoed = ""
+    var denied = ""
+    var resource = ""
+    var greeted = ""
+    var greeted_sent = false
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < 30000:
+        if application.run(50) == 0:
+            break
+        let event = application.next_event(0)
+        if event.kind == "echoed":
+            echoed = event.payload
+        elif event.kind == "echo-failed":
+            echoed = "failed: " + event.payload
+        elif event.kind == "secret-denied":
+            denied = event.payload
+        elif event.kind == "secret-allowed":
+            denied = "ALLOWED"
+        elif event.kind == "resource":
+            resource = event.payload
+        elif event.kind == "resource-failed":
+            resource = "failed: " + event.payload
+        elif event.kind == "greeted":
+            greeted = event.payload
+        if echoed.len() > 0 && denied.len() > 0 && resource.len() > 0 && !greeted_sent:
+            if application.emit("greet", "hi from MKOD"):
+                greeted_sent = true
+        if greeted.len() > 0:
+            break
+
+    // Settings: written to %APPDATA%\MKOD\<name>\settings.json and read back.
+    application.set_setting("theme", "dark")
+    application.set_setting_i32("font_size", 15)
+    let saved = application.save()
+    let loaded = application.load()
+    let theme = application.setting("theme")
+    let font = application.setting_i32("font_size", 0)
+    let path = application.settings_path()
+
+    application.close()
+
+    print_line("echoed={echoed}")
+    print_line("denied={denied}")
+    print_line("resource={resource}")
+    print_line("greeted={greeted}")
+    print_line("settings_saved={saved} settings_loaded={loaded} theme={theme} font={font}")
+    print_line("settings_path={path}")
+
+    let ok = echoed == "echo:hello" && denied == "permission denied: secret" &&
+             resource == "embedded resource text" && greeted == "hi from MKOD" && saved && loaded &&
+             theme == "dark" && font == 15
+    print_line("app_ok={ok}")
+    if ok:
+        return 0
+    return 1

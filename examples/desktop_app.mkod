@@ -1,0 +1,88 @@
+// desktop_app.mkod - MKOD 1.0.7: a desktop app in the Tauri style.
+//
+// A WebView2 window of the program's own, a page that calls MKOD commands, the
+// program answering, events going both ways, a settings file that survives
+// restarts, a tray icon that brings the window back, a Windows notification and
+// a single-instance lock so a second copy just says so.
+//
+//   markk run examples\desktop_app.mkod
+//
+// The page has three buttons: "Greet" calls the `greet` command, "To the tray"
+// hides the window into the notification area and "Quit" ends the app.
+
+import std.io
+import std.tray as tray
+import std.app as app
+
+// The command the page calls: mkod.invoke("greet", "MKOD") -> "Hello, MKOD!"
+fn greet(payload: str) -> str:
+    return "Hello, " + payload + "!"
+
+fn page() -> str:
+    return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>MKOD desktop app</title>" +
+        "\n<style>body{{font-family:Segoe UI,sans-serif;margin:2rem;background:#12161f;color:#e6e9f0;}}" +
+        "button{{font:inherit;margin-right:.6rem;padding:.5rem 1rem;border-radius:.4rem;" +
+        "border:1px solid #3a4257;background:#1d2433;color:#e6e9f0;}}#log{{margin-top:1rem;}}</style>" +
+        "</head>\n<body><h1>MKOD desktop app</h1>\n<p id=\"status\">connecting...</p>\n" +
+        "<button id=\"greet\">Greet</button><button id=\"tray\">To the tray</button>" +
+        "<button id=\"quit\">Quit</button>\n<pre id=\"log\"></pre>\n<script>\n" +
+        "  var log = document.getElementById(\"log\");\n" +
+        "  function line(text) {{ log.textContent = text + \"\\n\" + log.textContent; }}\n" +
+        "  mkod.on(\"status\", function (text) {{ document.getElementById(\"status\").textContent = text; }});\n" +
+        "  document.getElementById(\"greet\").addEventListener(\"click\", function () {{\n" +
+        "    mkod.invoke(\"greet\", \"MKOD\").then(function (r) {{ line(r); }},\n" +
+        "                                       function (e) {{ line(\"error: \" + e.message); }});\n" +
+        "  }});\n" +
+        "  document.getElementById(\"tray\").addEventListener(\"click\", function () {{ mkod.emit(\"minimise\", \"\"); }});\n" +
+        "  document.getElementById(\"quit\").addEventListener(\"click\", function () {{ mkod.emit(\"quit\", \"\"); }});\n" +
+        "  mkod.emit(\"ready\", \"page\");\n" +
+        "</script>\n</body></html>\n"
+
+fn main() -> i32:
+    // One copy at a time: a second start says so and exits.
+    if !tray.single_instance("mkod_desktop_app"):
+        print_line("MKOD desktop app is already running - use its window or the tray icon")
+        return 0
+    if !app.available():
+        print_line(app.unavailable_message())
+        tray.release_instance()
+        return 1
+
+    var application = app.App.create_page("mkod_desktop_app", "MKOD desktop app", page(), 720, 520,
+                                          false)
+    if !application.valid():
+        print_line("the window could not be opened: {application.last_error()}")
+        tray.release_instance()
+        return 1
+
+    // Only the commands the program allows reach a handler.
+    application.allow("greet")
+    application.command("greet", greet)
+
+    // Settings live in %APPDATA%\MKOD\mkod_desktop_app\settings.json.
+    let visits = application.setting_i32("visits", 0) + 1
+    application.set_setting_i32("visits", visits)
+    application.save()
+    print_line("settings: {application.settings_path()} (visit {visits})")
+
+    var running = true
+    while running && application.run(50) == 1:
+        let event = application.next_event(0)
+        if event.kind == "ready":
+            application.emit("status", "visit number {visits}")
+        elif event.kind == "minimise":
+            if application.minimise_to_tray("MKOD desktop app", ""):
+                application.notify("MKOD desktop app", "Still running - click the tray icon")
+            else:
+                application.emit("status", "no notification area in this session")
+        elif event.kind == "quit":
+            running = false
+        // The tray icon brings the window back.
+        let tray_event = application.poll_tray()
+        if tray_event == tray.EVENT_ACTIVATE:
+            application.restore_from_tray()
+
+    application.close()
+    tray.release_instance()
+    print_line("bye")
+    return 0

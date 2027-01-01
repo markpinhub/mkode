@@ -1,0 +1,50 @@
+// ptr_local_test.mkod - the out-parameter idiom with `let` bindings: `&x` reaches a
+// `ptr T` parameter in both backends. MKOD 1.0.5 stage 6: the MSVC backend used to
+// emit `const T*` for `&x` on a `let` scalar, so the `ptr T` call did not compile.
+import std.io
+
+struct Point:
+    x: i32
+    y: i32
+
+fn store(out: ptr i32, value: i32):
+    if out != null:
+        *out = value
+
+fn double(out: ptr i32):
+    if out != null:
+        *out = *out * 2
+
+fn sum_point(p: ptr Point) -> i32:
+    if p == null:
+        return 0
+    return p.x + p.y
+
+fn main() -> i32:
+    var ok = true
+
+    // `let` scalar filled through a pointer
+    let slot = 0
+    store(&slot, 21)
+    double(&slot)
+    ok = ok && slot == 42
+
+    // `var` scalar: the same idiom still works
+    var other = 5
+    store(&other, 6)
+    ok = ok && other == 6
+
+    // `let` struct read through a pointer
+    let p = Point{x = 2, y = 3}
+    ok = ok && sum_point(&p) == 5
+
+    // a `let` local whose address is only read keeps its value
+    let keep = 7
+    let q = &keep
+    ok = ok && *q == 7
+
+    if ok:
+        io.print_line("ptr_local_ok=true")
+        return 0
+    io.print_line("ptr_local_ok=false")
+    return 1

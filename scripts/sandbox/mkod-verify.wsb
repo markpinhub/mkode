@@ -1,0 +1,14 @@
+<Configuration>
+  <VGpu>Disable</VGpu>
+  <Networking>Disable</Networking>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>C:\MARKPIN\mkod\dist</HostFolder>
+      <SandboxFolder>C:\MKOD</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\MKOD\verify_clean_machine.ps1 -Setup C:\MKOD\MKOD-1.0.3-Setup.exe</Command>
+  </LogonCommand>
+</Configuration>

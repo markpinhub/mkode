@@ -1,0 +1,346 @@
+// std/physics.mkod - MKOD standard library: rigid-body physics (MKOD 1.0.7).
+//
+// The world runs on Jolt Physics (github.com/jrouwe/JoltPhysics, MIT), vendored
+// in runtime/third_party/jolt and compiled into the runtime, so a program
+// installs nothing. What the world gives you:
+//
+//   * bodies - boxes, spheres, capsules, convex hulls and triangle meshes, each
+//     with a mass (0.0 = static), a restitution and a friction;
+//   * transforms - position, rotation (Euler degrees for `std.engine` and a
+//     quaternion), linear and angular velocity, impulses and torque impulses;
+//   * joints - fixed, hinge (with angle limits), point and distance;
+//   * triggers - sensor volumes that never collide and report their overlaps;
+//   * raycasts - the nearest body along a ray, with the distance and normal;
+//   * a character controller - a capsule that slides along walls, walks up
+//     stairs and reports whether it hit something and whether it stands on the
+//     ground.
+//
+//   import std.physics as physics
+//
+//   var world = physics.World.create()             // gravity (0, -9.81, 0)
+//   let floor = world.add_solid(0.0, -0.5, 0.0,  10.0, 0.5, 10.0, 0.0)
+//   let crate = world.add_box(0.0, 3.0, 0.0,  0.5, 0.5, 0.5, 2.0, 0.2, 0.5, false)
+//   world.step(1.0 / 60.0)
+//   print_line("crate y = {world.y(crate)} rz = {world.rotation_z(crate)}")
+extern "C":
+    fn mk_phys_last_error(out: ptr) -> void
+    fn mk_phys_world_create(gx: f64, gy: f64, gz: f64) -> ptr
+    fn mk_phys_world_destroy(world: ptr) -> void
+    fn mk_phys_world_step(world: ptr, dt: f64) -> void
+    fn mk_phys_body_count(world: ptr) -> i32
+    fn mk_phys_add_box(world: ptr, x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64, mass: f64,
+                       restitution: f64, friction: f64, trigger: i32) -> i32
+    fn mk_phys_add_sphere(world: ptr, x: f64, y: f64, z: f64, radius: f64, mass: f64,
+                          restitution: f64, friction: f64, trigger: i32) -> i32
+    fn mk_phys_add_capsule(world: ptr, x: f64, y: f64, z: f64, half_height: f64, radius: f64,
+                           mass: f64, restitution: f64, friction: f64, trigger: i32) -> i32
+    fn mk_phys_add_hull(world: ptr, points: ptr f64, count: i32, x: f64, y: f64, z: f64,
+                        mass: f64, restitution: f64, friction: f64, trigger: i32) -> i32
+    fn mk_phys_add_mesh(world: ptr, vertices: ptr f64, vertex_count: i32, indices: ptr i32,
+                        index_count: i32, x: f64, y: f64, z: f64, friction: f64) -> i32
+    fn mk_phys_position(world: ptr, index: i32, axis: i32) -> f64
+    fn mk_phys_set_position(world: ptr, index: i32, x: f64, y: f64, z: f64) -> void
+    fn mk_phys_velocity(world: ptr, index: i32, axis: i32) -> f64
+    fn mk_phys_set_velocity(world: ptr, index: i32, x: f64, y: f64, z: f64) -> void
+    fn mk_phys_angular_velocity(world: ptr, index: i32, axis: i32) -> f64
+    fn mk_phys_set_angular_velocity(world: ptr, index: i32, x: f64, y: f64, z: f64) -> void
+    fn mk_phys_apply_impulse(world: ptr, index: i32, x: f64, y: f64, z: f64) -> void
+    fn mk_phys_apply_torque_impulse(world: ptr, index: i32, x: f64, y: f64, z: f64) -> void
+    fn mk_phys_rotation(world: ptr, index: i32, axis: i32) -> f64
+    fn mk_phys_set_rotation(world: ptr, index: i32, rx: f64, ry: f64, rz: f64) -> void
+    fn mk_phys_quaternion(world: ptr, index: i32, component: i32) -> f64
+    fn mk_phys_set_quaternion(world: ptr, index: i32, w: f64, x: f64, y: f64, z: f64) -> void
+    fn mk_phys_grounded(world: ptr, index: i32) -> i32
+    fn mk_phys_is_static(world: ptr, index: i32) -> i32
+    fn mk_phys_is_trigger(world: ptr, index: i32) -> i32
+    fn mk_phys_raycast(world: ptr, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64,
+                       max_distance: f64, hit_t: ptr f64, hit_nx: ptr f64, hit_ny: ptr f64,
+                       hit_nz: ptr f64) -> i32
+    fn mk_phys_move_character(world: ptr, index: i32, dx: f64, dy: f64, dz: f64) -> i32
+    fn mk_phys_overlap_count(world: ptr, index: i32) -> i32
+    fn mk_phys_overlap_body(world: ptr, index: i32, slot: i32) -> i32
+    fn mk_phys_gravity(world: ptr, axis: i32) -> f64
+    fn mk_phys_add_fixed_joint(world: ptr, a: i32, b: i32) -> i32
+    fn mk_phys_add_hinge_joint(world: ptr, a: i32, b: i32, px: f64, py: f64, pz: f64, ax: f64,
+                               ay: f64, az: f64, min_degrees: f64, max_degrees: f64) -> i32
+    fn mk_phys_add_point_joint(world: ptr, a: i32, b: i32, px: f64, py: f64, pz: f64) -> i32
+    fn mk_phys_add_distance_joint(world: ptr, a: i32, b: i32, px: f64, py: f64, pz: f64,
+                                  min_distance: f64, max_distance: f64) -> i32
+    fn mk_phys_joint_count(world: ptr) -> i32
+    fn mk_phys_remove_body(world: ptr, index: i32) -> i32
+    fn mk_phys_body_alive(world: ptr, index: i32) -> i32
+    fn mk_phys_remove_joint(world: ptr, index: i32) -> i32
+    fn mk_phys_joint_alive(world: ptr, index: i32) -> i32
+
+// Why the last call failed ("" after a success).
+pub fn last_error() -> str:
+    var text: str = ""
+    mk_phys_last_error(&text)
+    return text
+
+// The result of a raycast: the body hit and where.
+pub struct Hit:
+    body: i32        // -1 when the ray hit nothing
+    distance: f64    // distance along the ray
+    nx: f64
+    ny: f64
+    nz: f64
+
+    pub fn valid(self) -> bool:
+        return self.body >= 0
+
+// What `move_character` reports.
+pub const HIT_SOMETHING: i32 = 1
+pub const HIT_GROUND: i32 = 2
+
+// The physics world: gravity, bodies, joints and the step.
+pub struct World:
+    handle: ptr
+
+    // A world with the gravity of the earth, (0, -9.81, 0).
+    pub fn create() -> World:
+        return World{handle = mk_phys_world_create(0.0, -9.81, 0.0)}
+
+    // A world with a gravity of your own - (0, 0, 0) for a top-down game.
+    pub fn create_gravity(gx: f64, gy: f64, gz: f64) -> World:
+        return World{handle = mk_phys_world_create(gx, gy, gz)}
+
+    pub fn valid(self) -> bool:
+        return self.handle != null
+
+    // Advances the simulation by `dt` seconds. A fixed step (1/60) keeps the
+    // contacts stable.
+    pub fn step(self, dt: f64) -> void:
+        mk_phys_world_step(self.handle, dt)
+
+    // How many bodies the world holds (the indices are 0 .. count - 1).
+    pub fn body_count(self) -> i32:
+        return mk_phys_body_count(self.handle)
+
+    // Adds a box: centre, half extents, mass (0.0 = static), restitution
+    // (bounce, 0.0 .. 1.0), friction (0.0 .. 1.0) and the trigger flag. A
+    // trigger never collides: it only reports what overlaps it.
+    pub fn add_box(self, x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64, mass: f64,
+                   restitution: f64, friction: f64, trigger: bool) -> i32:
+        if trigger:
+            return mk_phys_add_box(self.handle, x, y, z, hx, hy, hz, mass, restitution, friction,
+                                   1)
+        return mk_phys_add_box(self.handle, x, y, z, hx, hy, hz, mass, restitution, friction, 0)
+
+    // The same with the defaults of a solid body (restitution 0.2, friction 0.5).
+    pub fn add_solid(self, x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64, mass: f64) -> i32:
+        return mk_phys_add_box(self.handle, x, y, z, hx, hy, hz, mass, 0.2, 0.5, 0)
+
+    pub fn add_sphere(self, x: f64, y: f64, z: f64, radius: f64, mass: f64, restitution: f64,
+                      friction: f64, trigger: bool) -> i32:
+        if trigger:
+            return mk_phys_add_sphere(self.handle, x, y, z, radius, mass, restitution, friction, 1)
+        return mk_phys_add_sphere(self.handle, x, y, z, radius, mass, restitution, friction, 0)
+
+    // A capsule: `half_height` is the length of the cylinder part (the total
+    // height is 2 * half_height + 2 * radius).
+    pub fn add_capsule(self, x: f64, y: f64, z: f64, half_height: f64, radius: f64, mass: f64,
+                       restitution: f64, friction: f64, trigger: bool) -> i32:
+        if trigger:
+            return mk_phys_add_capsule(self.handle, x, y, z, half_height, radius, mass,
+                                       restitution, friction, 1)
+        return mk_phys_add_capsule(self.handle, x, y, z, half_height, radius, mass, restitution,
+                                   friction, 0)
+
+    // A convex hull of the points (x, y, z triples, at least four of them). The
+    // hull is built around the origin: pass the points relative to the body.
+    pub fn add_hull(self, points: [f64], x: f64, y: f64, z: f64, mass: f64, restitution: f64,
+                    friction: f64, trigger: bool) -> i32:
+        var copy = points.copy()
+        let count = copy.len() / 3
+        if count < 4:
+            return -1
+        var base: ptr f64 = &copy[0]
+        if trigger:
+            return mk_phys_add_hull(self.handle, base, count, x, y, z, mass, restitution, friction,
+                                    1)
+        return mk_phys_add_hull(self.handle, base, count, x, y, z, mass, restitution, friction, 0)
+
+    // A triangle mesh: vertices as (x, y, z triples) and indices (three per
+    // triangle). A mesh is a static collider - the level geometry of a game.
+    pub fn add_mesh(self, vertices: [f64], indices: [i32], x: f64, y: f64, z: f64,
+                    friction: f64) -> i32:
+        var vertex_copy = vertices.copy()
+        var index_copy = indices.copy()
+        let vertex_count = vertex_copy.len() / 3
+        if vertex_count < 3 || index_copy.len() < 3:
+            return -1
+        var vertex_base: ptr f64 = &vertex_copy[0]
+        var index_base: ptr i32 = &index_copy[0]
+        return mk_phys_add_mesh(self.handle, vertex_base, vertex_count, index_base,
+                                index_copy.len(), x, y, z, friction)
+
+    pub fn x(self, index: i32) -> f64:
+        return mk_phys_position(self.handle, index, 0)
+
+    pub fn y(self, index: i32) -> f64:
+        return mk_phys_position(self.handle, index, 1)
+
+    pub fn z(self, index: i32) -> f64:
+        return mk_phys_position(self.handle, index, 2)
+
+    pub fn set_position(self, index: i32, x: f64, y: f64, z: f64) -> void:
+        mk_phys_set_position(self.handle, index, x, y, z)
+
+    pub fn velocity_x(self, index: i32) -> f64:
+        return mk_phys_velocity(self.handle, index, 0)
+
+    pub fn velocity_y(self, index: i32) -> f64:
+        return mk_phys_velocity(self.handle, index, 1)
+
+    pub fn velocity_z(self, index: i32) -> f64:
+        return mk_phys_velocity(self.handle, index, 2)
+
+    pub fn set_velocity(self, index: i32, x: f64, y: f64, z: f64) -> void:
+        mk_phys_set_velocity(self.handle, index, x, y, z)
+
+    pub fn angular_velocity_x(self, index: i32) -> f64:
+        return mk_phys_angular_velocity(self.handle, index, 0)
+
+    pub fn angular_velocity_y(self, index: i32) -> f64:
+        return mk_phys_angular_velocity(self.handle, index, 1)
+
+    pub fn angular_velocity_z(self, index: i32) -> f64:
+        return mk_phys_angular_velocity(self.handle, index, 2)
+
+    pub fn set_angular_velocity(self, index: i32, x: f64, y: f64, z: f64) -> void:
+        mk_phys_set_angular_velocity(self.handle, index, x, y, z)
+
+    // An instant change of momentum: dv = impulse / mass.
+    pub fn apply_impulse(self, index: i32, x: f64, y: f64, z: f64) -> void:
+        mk_phys_apply_impulse(self.handle, index, x, y, z)
+
+    // The same for the spin: the angular velocity changes by torque / inertia.
+    pub fn apply_torque_impulse(self, index: i32, x: f64, y: f64, z: f64) -> void:
+        mk_phys_apply_torque_impulse(self.handle, index, x, y, z)
+
+    // The rotation in degrees around X, Y and Z - the order `std.engine`
+    // composes a Transform in (X, then Y, then Z).
+    pub fn rotation_x(self, index: i32) -> f64:
+        return mk_phys_rotation(self.handle, index, 0)
+
+    pub fn rotation_y(self, index: i32) -> f64:
+        return mk_phys_rotation(self.handle, index, 1)
+
+    pub fn rotation_z(self, index: i32) -> f64:
+        return mk_phys_rotation(self.handle, index, 2)
+
+    pub fn set_rotation(self, index: i32, rx: f64, ry: f64, rz: f64) -> void:
+        mk_phys_set_rotation(self.handle, index, rx, ry, rz)
+
+    // The rotation as a quaternion: [w, x, y, z].
+    pub fn quaternion(self, index: i32) -> [f64]:
+        return [mk_phys_quaternion(self.handle, index, 0),
+                mk_phys_quaternion(self.handle, index, 1),
+                mk_phys_quaternion(self.handle, index, 2),
+                mk_phys_quaternion(self.handle, index, 3)]
+
+    pub fn set_quaternion(self, index: i32, w: f64, x: f64, y: f64, z: f64) -> void:
+        mk_phys_set_quaternion(self.handle, index, w, x, y, z)
+
+    // True when the body rests on something right now.
+    pub fn grounded(self, index: i32) -> bool:
+        return mk_phys_grounded(self.handle, index) == 1
+
+    pub fn is_static(self, index: i32) -> bool:
+        return mk_phys_is_static(self.handle, index) == 1
+
+    pub fn is_trigger(self, index: i32) -> bool:
+        return mk_phys_is_trigger(self.handle, index) == 1
+
+    pub fn gravity_x(self) -> f64:
+        return mk_phys_gravity(self.handle, 0)
+
+    pub fn gravity_y(self) -> f64:
+        return mk_phys_gravity(self.handle, 1)
+
+    pub fn gravity_z(self) -> f64:
+        return mk_phys_gravity(self.handle, 2)
+
+    // Casts a ray from (ox, oy, oz) along (dx, dy, dz) up to `max_distance`;
+    // the nearest body wins and the triggers are ignored. `hit.body` is -1 when
+    // nothing was hit.
+    pub fn raycast(self, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64,
+                   max_distance: f64) -> Hit:
+        var distance: f64 = 0.0
+        var nx: f64 = 0.0
+        var ny: f64 = 0.0
+        var nz: f64 = 0.0
+        let body = mk_phys_raycast(self.handle, ox, oy, oz, dx, dy, dz, max_distance, &distance,
+                                   &nx, &ny, &nz)
+        return Hit{body = body, distance = distance, nx = nx, ny = ny, nz = nz}
+
+    // Moves a body as a character against the static geometry: it slides along
+    // walls, walks up small steps and stops on slopes. The result is a mask of
+    // `HIT_SOMETHING` and `HIT_GROUND`.
+    pub fn move_character(self, index: i32, dx: f64, dy: f64, dz: f64) -> i32:
+        return mk_phys_move_character(self.handle, index, dx, dy, dz)
+
+    // The bodies overlapping a trigger (or any body) right now.
+    pub fn overlap_count(self, index: i32) -> i32:
+        return mk_phys_overlap_count(self.handle, index)
+
+    pub fn overlap_body(self, index: i32, slot: i32) -> i32:
+        return mk_phys_overlap_body(self.handle, index, slot)
+
+    // True when `index` overlaps at least one body.
+    pub fn overlaps_any(self, index: i32) -> bool:
+        return mk_phys_overlap_count(self.handle, index) > 0
+
+    // --- joints -------------------------------------------------------------
+    // A rigid weld: the two bodies keep the relative pose they have now.
+    pub fn add_fixed_joint(self, a: i32, b: i32) -> i32:
+        return mk_phys_add_fixed_joint(self.handle, a, b)
+
+    // A hinge around the axis (ax, ay, az) through the point (px, py, pz). Pass
+    // min_degrees >= max_degrees for a free hinge; otherwise the hinge stops at
+    // those angles (a door, a pendulum with a limit).
+    pub fn add_hinge_joint(self, a: i32, b: i32, px: f64, py: f64, pz: f64, ax: f64, ay: f64,
+                           az: f64, min_degrees: f64, max_degrees: f64) -> i32:
+        return mk_phys_add_hinge_joint(self.handle, a, b, px, py, pz, ax, ay, az, min_degrees,
+                                       max_degrees)
+
+    // A ball joint: the two bodies share the point (px, py, pz) and rotate
+    // freely around it.
+    pub fn add_point_joint(self, a: i32, b: i32, px: f64, py: f64, pz: f64) -> i32:
+        return mk_phys_add_point_joint(self.handle, a, b, px, py, pz)
+
+    // A rope: the distance between the two bodies stays between min and max.
+    pub fn add_distance_joint(self, a: i32, b: i32, px: f64, py: f64, pz: f64, min_distance: f64,
+                              max_distance: f64) -> i32:
+        return mk_phys_add_distance_joint(self.handle, a, b, px, py, pz, min_distance, max_distance)
+
+    // How many joints the world holds (a negative result of add_*_joint is a
+    // failure: `last_error()` says why).
+    pub fn joint_count(self) -> i32:
+        return mk_phys_joint_count(self.handle)
+
+    // Removes a body from the world. Its character controller, its overlaps and
+    // every joint that still used it go with it, so a player who leaves does not
+    // leave a corpse behind. The handle is not given to another body: a body
+    // added afterwards gets a new index and `body_alive` reports the old one as
+    // false, so a stale index can never be mistaken for the new body.
+    pub fn remove_body(self, index: i32) -> bool:
+        return mk_phys_remove_body(self.handle, index) == 1
+
+    // True while `index` names a body that is still in the world.
+    pub fn body_alive(self, index: i32) -> bool:
+        return mk_phys_body_alive(self.handle, index) == 1
+
+    // Removes one joint and leaves both bodies in the world.
+    pub fn remove_joint(self, index: i32) -> bool:
+        return mk_phys_remove_joint(self.handle, index) == 1
+
+    // True while `index` names a joint that is still in the world.
+    pub fn joint_alive(self, index: i32) -> bool:
+        return mk_phys_joint_alive(self.handle, index) == 1
+
+    pub fn close(self) -> void:
+        if self.handle != null:
+            mk_phys_world_destroy(self.handle)
+            self.handle = null

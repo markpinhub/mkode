@@ -1,0 +1,138 @@
+// editor_test.mkod - std.editor, the document behind the editor (MKOD 1.0.7).
+//
+// The editor's logic without a window:
+//
+//   * a new document has a floor and two crates;
+//   * selecting, moving, rotating, scaling, parenting and attaching a component
+//     change the object that is selected;
+//   * the floor and an object with children are not deleted, a leaf is;
+//   * a glTF model is imported as objects with meshes;
+//   * Play gives the boxes physics bodies, Step lets them fall, Stop puts every
+//     transform back;
+//   * the scene is saved and loaded, and an object is exported as a prefab.
+//
+// Arguments: --data <directory with quad.gltf> --work <directory for the files>
+// Expected output: editor_ok=true
+
+import std.io
+import std.args
+import std.gfx3d as g3d
+import std.editor as editor
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_near(what: str, got: f64, want: f64, tolerance: f64) -> i32:
+    if got - want > tolerance || want - got > tolerance:
+        print_line("    {what}: got {got} want {want} +-{tolerance}")
+        return 1
+    return 0
+
+fn check_flag(what: str, got: bool) -> i32:
+    if !got:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn check_text(what: str, got: str, want: str) -> i32:
+    if got != want:
+        print_line("    {what}: got '{got}' want '{want}'")
+        return 1
+    return 0
+
+fn main() -> i32:
+    var work = args.option("--work")
+    if work.len() == 0:
+        work = "."
+    var data = args.option("--data")
+    if data.len() == 0:
+        data = "."
+    var failures = 0
+    let device = g3d.Device.open(64, 64)
+    if !device.valid():
+        print_line("no device for the editor document")
+        return 1
+
+    var doc = editor.Document.create(device)
+    failures += check("a new document has a floor and two crates", doc.count(), 3)
+    failures += check("the first crate is selected", doc.selected(), 1)
+    failures += check_text("the selected name", doc.selected_name(), "crate_a")
+
+    // --- editing the selection ------------------------------------------------
+    doc.move_selected(1.0, 0.5, 0.0)
+    let moved = doc.scene.objects[1].transform
+    failures += check_near("moved x", moved.x, -0.5, 0.001)
+    failures += check_near("moved y", moved.y, 2.5, 0.001)
+    doc.rotate_selected(0.0, 45.0, 0.0)
+    failures += check_near("rotated", doc.scene.objects[1].transform.ry, 45.0, 0.001)
+    doc.scale_selected(2.0)
+    failures += check_near("scaled", doc.scene.objects[1].transform.sx, 1.6, 0.001)
+    let component = doc.attach_component("spin")
+    failures += check_flag("component attached", component >= 0)
+    failures += check("component of the selected", doc.scene.component_of(1, "spin"), component)
+    failures += check_flag("parented", doc.parent_selected(0))
+    failures += check("the parent of the crate", doc.scene.parent_of(1), 0)
+
+    // --- deleting -------------------------------------------------------------
+    doc.select(0)
+    failures += check_flag("the floor is not deleted", !doc.delete_selected())
+    doc.select(2)
+    failures += check_flag("crate_b hangs under crate_a", doc.parent_selected(1))
+    doc.select(1)
+    failures += check_flag("an object with a child is not deleted", !doc.delete_selected())
+    doc.select(2)
+    failures += check_flag("a leaf is deleted", doc.delete_selected())
+    failures += check("the count after the delete", doc.count(), 2)
+    let leaf = doc.add_box("leaf", 3.0, 1.0, 0.0)
+    doc.select(leaf)
+    failures += check_flag("the new leaf is deleted", doc.delete_selected())
+    failures += check("the count is back", doc.count(), 2)
+
+    // --- importing a model ----------------------------------------------------
+    let model_path = data + "\\quad.gltf"
+    let imported = doc.import_model(model_path)
+    failures += check_flag("a model is imported", imported >= 1)
+    failures += check("the imported objects are in the scene", doc.count(), 2 + imported)
+    failures += check("a missing model is refused", doc.import_model(data + "\\no_such.gltf"), -1)
+
+    // --- play mode ------------------------------------------------------------
+    let before = doc.scene.objects[1].transform.y
+    failures += check_flag("play starts", doc.play())
+    failures += check_flag("the boxes have bodies", doc.scene.body(1) >= 0)
+    var step = 0
+    while step < 120:
+        doc.step(1.0 / 60.0)
+        step += 1
+    let fallen = doc.scene.objects[1].transform.y
+    failures += check_flag("the crate fell in play mode", fallen < before - 0.5)
+    doc.stop()
+    failures += check_flag("stop puts the crate back", doc.scene.objects[1].transform.y > before - 0.001)
+    failures += check_flag("stop clears the bodies", doc.scene.body(1) < 0)
+
+    // --- files ----------------------------------------------------------------
+    let scene_path = work + "\\editor_level.json"
+    failures += check_flag("the scene saves", doc.save(scene_path))
+    var loaded = editor.Document.create(device)
+    failures += check_flag("the scene loads", loaded.load(scene_path))
+    failures += check("the loaded count", loaded.count(), doc.count())
+    failures += check_text("the loaded name", loaded.scene.objects[1].name, "crate_a")
+    failures += check("the loaded component", loaded.scene.component_count(), 1)
+    let prefab_path = work + "\\editor_crate.prefab.json"
+    failures += check_flag("a prefab is exported", doc.export_prefab(1, prefab_path))
+    let spawned = loaded.scene.spawn_prefab(prefab_path, 5.0, 0.0, 0.0)
+    failures += check_flag("the prefab spawns", spawned >= 0)
+    // The crate was moved to x = -0.5 before the export, so the copy lands at 4.5.
+    failures += check_near("the spawned root keeps its offset",
+                           loaded.scene.objects[spawned].transform.x, 4.5, 0.001)
+
+    loaded.close()
+    doc.close()
+    device.close()
+    if failures > 0:
+        print_line("editor_ok=false ({failures} failures)")
+        return 1
+    print_line("editor_ok=true")
+    return 0

@@ -1,0 +1,32 @@
+// file_parts_demo.mkod - MKOD 1.0.5: std.file reads and writes a file in parts
+// and std.math supplies the arithmetic.
+import std.io
+import std.math
+import std.file
+
+fn main() -> i32:
+    let path = "file_parts_demo.tmp"
+
+    let out = file.open_write(path)
+    if !out.is_open():
+        io.print_line("cannot create the file")
+        return 1
+    var i = 0
+    while i < 5:
+        out.write_line("row {i}: sin={math.sin(i as f64)}")
+        i += 1
+    out.close()
+
+    let inp = file.open_read(path)
+    io.print_line("size={inp.size()} bytes")
+    let head = inp.read_text(10)
+    io.print_line("first 10 bytes: {head}")
+    io.print_line(inp.read_line())
+    let rest = inp.read_all()
+    io.print_line("rest has {rest.len()} bytes")
+    inp.close()
+
+    let copied = file.copy_parts(path, "file_parts_demo2.tmp")
+    io.print_line("copied {copied} bytes")
+    io.print_line("pi/2 rounded = {math.round(math.PI / 2.0)}")
+    return 0

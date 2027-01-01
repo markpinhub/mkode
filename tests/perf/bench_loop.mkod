@@ -1,0 +1,14 @@
+// bench_loop.mkod - tight integer loop (MKOD 1.0.2 speed comparison).
+import std.io
+import std.time
+
+fn main() -> i32:
+    let start = time.ticks_us()
+    var total = 0
+    var i = 0
+    while i < 5000000:
+        total += i % 7
+        i += 1
+    let elapsed = time.ticks_us() - start
+    print_line("loop_us={elapsed} total={total}")
+    return 0

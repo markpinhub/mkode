@@ -1,0 +1,141 @@
+// imgui_demo.mkod - MKOD 1.0.7: a spinning cube with a Dear ImGui control panel.
+//
+// The scene is the one of gfx3d_demo.mkod; the interface is std.imgui drawing
+// into the same frame, on whichever of the four std.gfx3d backends started
+// (Direct3D 11, Direct3D 12, Vulkan, OpenGL):
+//
+//   markk run examples\imgui_demo.mkod
+//   markk run examples\imgui_demo.mkod -- --backend vulkan
+//
+// Close the window to exit. `--backend <name>` asks for one backend and
+// `--frames <n>` stops after a number of frames (0, the default, runs until the
+// window is closed). While the mouse is over the panel the cube stops turning
+// with it: `want_capture_mouse()` is what tells a game that its input belongs to
+// the interface.
+import std.io
+import std.args
+import std.fs
+import std.strings
+import std.gfx3d as g3d
+import std.imgui as ui
+
+fn main() -> i32:
+    let wanted = args.option("--backend")
+    var limit = 0
+    let limit_text = args.option("--frames")
+    if limit_text.len() > 0:
+        var parsed: i64 = 0
+        if parse_i64(limit_text, &parsed):
+            limit = parsed as i32
+    var device = g3d.Device.open_window(1024, 640, "MKOD 1.0.7 - ImGui demo")
+    if wanted.len() > 0:
+        device.close()
+        device = g3d.Device.open_window_as(wanted, 1024, 640, "MKOD 1.0.7 - ImGui demo")
+    if !device.valid():
+        print_line("no 3D backend is available on this machine")
+        return 1
+    print_line("backend {device.backend_name()} ({device.backend()})")
+    print_line("device  {device.info()}")
+    if device.fallback():
+        print_line("'{wanted}' was unavailable, so the runtime fell back")
+
+    var imgui = ui.Context.create(device)
+    if !imgui.valid():
+        print_line("std.imgui could not start: {imgui.last_error()}")
+        device.close()
+        return 1
+
+    // A TrueType font with the Cyrillic letters, when Windows has one.
+    var font_loaded = false
+    if fs.exists("C:\\Windows\\Fonts\\segoeui.ttf"):
+        font_loaded = imgui.font("C:\\Windows\\Fonts\\segoeui.ttf", 18.0, true)
+
+    let cube = g3d.Mesh.cube(device, 1.6)
+    let texture = g3d.Texture.checker(device, 64, g3d.rgb(245, 245, 250), g3d.rgb(70, 110, 190))
+    if !cube.valid() || !texture.valid():
+        print_line("could not create the scene: {device.last_error()}")
+        imgui.close()
+        device.close()
+        return 1
+    device.camera(0.0, 1.4, 4.2, 0.0, 0.0, 0.0, 55.0, 0.0, 0.1, 100.0)
+
+    var spinning = true
+    var speed: f32 = 45.0
+    var textured = true
+    var light: f32 = 1.0
+    var red: f32 = 0.55
+    var green: f32 = 0.7
+    var blue: f32 = 1.0
+    var alpha: f32 = 1.0
+    var show_panel = true
+    var angle = 0.0
+    var frame = 0
+    var histogram: [f32] = [0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+                            0.0 as f32, 0.0 as f32, 0.0 as f32]
+
+    while !device.closed():
+        if limit > 0 && frame >= limit:
+            break
+        device.begin(g3d.rgb(18, 22, 34))
+        device.identity()
+        device.rotate_y(angle)
+        device.rotate_x(16.0)
+        device.light(0.4, 0.6, -1.0, 0.25, 1.0, 1.0, 1.0, light as f64)
+        if textured:
+            device.tint(1.0, 1.0, 1.0)
+            device.draw(cube, texture)
+        else:
+            device.tint(red as f64, green as f64, blue as f64)
+            device.draw_solid(cube)
+
+        if imgui.new_frame():
+            // The interface owns the mouse while it is over the panel: the cube
+            // keeps still until the pointer leaves it.
+            if spinning && !imgui.want_capture_mouse():
+                angle += speed as f64 * 0.6
+            let dt = imgui.delta_time()
+            var slot = 0
+            while slot < 7:
+                histogram[slot] = histogram[slot + 1]
+                slot += 1
+            histogram[7] = 1.0 as f32 / (dt + 0.0001 as f32)
+
+            if show_panel && imgui.begin_open("Cube", show_panel):
+                let fps = imgui.framerate() as i32
+                let backend = device.backend_name()
+                imgui.text("MKOD " + fps as str + " fps - " + backend)
+                imgui.separator()
+                imgui.checkbox("spinning", spinning)
+                imgui.slider_f32("degrees per second", speed, 0.0, 180.0)
+                imgui.checkbox("texture", textured)
+                imgui.slider_f32("light", light, 0.0, 2.5)
+                if !textured:
+                    imgui.color_edit("colour", red, green, blue, alpha)
+                imgui.progress_bar(1.0 as f32 / (dt * 10.0 + 1.0 as f32), 0.0, 0.0, "load")
+                imgui.plot_histogram("frame time", histogram, "")
+                if imgui.begin_menu_bar():
+                    if imgui.begin_menu("Cube"):
+                        if imgui.menu_item("reset angle"):
+                            angle = 0.0
+                        imgui.menu_item_shortcut("spinning", "Space")
+                        imgui.end_menu()
+                    imgui.end_menu_bar()
+                if imgui.tree_node("about"):
+                    if font_loaded:
+                        imgui.text("Шрифт с кириллицей загружен: segoeui.ttf")
+                    else:
+                        imgui.text("The built-in font is in use")
+                    imgui.tree_pop()
+                imgui.end()
+            imgui.render()
+        device.end()
+        frame += 1
+        if device.pump():
+            break
+
+    print_line("drew {frame} frames on {device.backend_name()}")
+    cube.close()
+    texture.close()
+    imgui.close()
+    device.close()
+    return 0

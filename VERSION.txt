@@ -1,0 +1,146 @@
+MKOD 1.0.7 - release build (MarkK 1.0.7 compiler)
+=================================================
+
+Compiler   : markk.exe (x64, Release, static CRT, no VC++ redistributable)
+Dispatcher : bin\mkod.exe, bin\markk.exe (selects an installed version;
+             the only folder added to PATH)
+Layout     : <root>\1.0.7\markk.exe, <root>\1.0.6\ (older), config.json
+             (<root> = %LOCALAPPDATA%\mkod or MKOD_HOME)
+Launchers  : 1.0.7\mkod.cmd, 1.0.7\markk.cmd
+             (set MKOD_STD / MKOD_RUNTIME_INCLUDE / MKOD_RUNTIME_LIB)
+Standard   : std\*.mkod        (56 modules: 1.0.7 adds gfx3d, imgui, app, tray,
+             assets, audio, physics, engine, multiplayer and editor)
+Runtime    : runtime\include\mkod\*.hpp, runtime\lib\mkod_rtlib.lib,
+             runtime\lib\mkod_rt.lib, mkod_rt.dll
+Shaders    : tools\shader\ - dxc.exe, dxcompiler.dll, spirv-cross.exe,
+             translate_shaders.ps1, scene.hlsl and three licences: one
+             self-contained folder that builds scene.hlsl into DXBC, SPIR-V
+             and GLSL and writes a .g3dpack for std.gfx3d.Shader.load
+Examples   : examples\hello.mkod, examples\fibonacci.mkod and 34 more
+             (gfx3d_demo.mkod: a spinning textured cube; imgui_demo.mkod: a
+             Dear ImGui window over a 3D device; desktop_app.mkod: a WebView2
+             app with commands, events, settings, tray; editor.mkod: the MKOD
+             editor on std.imgui; game_two_players.mkod: a host and a join of
+             a two-player 3D game over ENet)
+IDE support: extensions\vscode (mkod.mkod 1.0.7: highlighting, snippets
+             including std.webview, language client with
+             diagnostics/definition/references/rename/signature help, quick
+             fixes, CodeLens, terminal links, problem matcher, tasks, Test
+             Explorer, version status bar, Select Version, New Project
+             walkthrough, Build/Run commands, mkod.backend / mkod.link /
+             mkod.subsystem / mkod.formatOnSave / mkod.includeDirs /
+             mkod.lsp.enabled / mkod.strict settings), extensions\visualstudio
+             (the MKOD.VisualStudio VSIX package: highlighting, language
+             server, Build/Run, project template - the only Visual Studio
+             delivery, VSIX-only, no drop-in file) and one drop-in folder
+             per editor under extensions\: windsurf (VS Code family, same
+             VSIX through windsurf.cmd), jetbrains, neovim, vim,
+             sublime, notepadpp, kate, zed, helix, emacs - every drop-in starts
+             `markk lsp` and goes to the editor's per-user configuration
+             (foreign files are backed up as *.mkod-backup, uninstall removes
+             only what MKOD wrote). Setup configures the editors it detects
+             (--extensions / --no-extensions control this, --components
+             examples,docs,editors and --editors vscode,insiders,cursor,codium,
+             windsurf,jetbrains,visualstudio,neovim,vim,sublime,notepadpp,kate,
+             zed,helix,emacs,none select the optional parts and the editors,
+             `markk editors list|install|remove` configures them later).
+Language   : 1.0.7 adds std.gfx3d (one 3D API over Direct3D 11, Direct3D 12,
+             Vulkan and OpenGL: window, meshes, textures, camera, transforms,
+             depth buffer, one light, Wavefront OBJ loading, custom vertex
+             buffers, custom shaders from a .g3dpack, Direct3D 11 fallback;
+             a visible window presents through a swap chain on Direct3D 11/12
+             and Vulkan and through an FBO blit on OpenGL, and on a laptop with
+             two GPUs every backend renders on the discrete one - g3d.gpu_count,
+             g3d.gpu_name, g3d.use_gpu, g3d.gpu_choice or the MKOD_GPU
+             environment variable),
+             std.app (a Tauri-style desktop-app framework on WebView2: page
+             commands, events both ways, permissions, a settings file, embedded
+             resources, a plain sentence when the WebView2 runtime is missing)
+             and std.tray (tray icon with a menu, minimise to tray, autostart,
+             the single-instance lock, Windows 10/11 notifications); one HLSL
+             source is translated at build time into DXBC, SPIR-V and GLSL.
+             1.0.7 also adds the graphics stage of std.gfx3d (a depth shadow
+             map with 3x3 PCF, a cubemap skybox, GPU skinning on up to four
+             bones, HDR post-processing: bright pass, separable blur, ACES
+             tonemapping, FXAA), physically based lighting (Cook-Torrance/GGX)
+             with eight point lights, frustum culling, instanced drawing and a
+             particle system; std.assets (glTF 2.0 and PNG/JPEG through cgltf
+             and stb_image, background loading, an animation Player with
+             cross-fades); std.audio (miniaudio: WAV/FLAC/MP3/OGG, one voice
+             per sound, spatial voices); std.physics on Jolt Physics (hulls,
+             triangle meshes, joints, sensors, raycasts, a character
+             controller); std.engine (Transform, Scene, Camera, InputMap,
+             FixedStep, hierarchy, components, prefabs); std.multiplayer on
+             ENet (Host, NetWorld with snapshots, interpolation and
+             prediction, Lobby beacons); the MKOD editor on std.imgui
+             (examples\editor.mkod and std\editor.mkod) and
+             examples\game_two_players.mkod, a host and a join of a two-player
+             3D game over ENet. 1.0.6 added automatic release of the heap
+             objects the native
+             backend creates (temporaries, bindings, struct fields, array
+             elements and closure environments; `new` objects release their
+             fields with `delete`), `markk run --memory-report`, the leak
+             diagnostics of `--strict` (MK3063-MK3065), `Box<T>`, `Rc<T>` and
+             `Weak<T>` (shared control block, `clone`/`downgrade`/`upgrade`,
+             `strong_count`/`weak_count`), `ref T` parameters (a mutable alias
+             of the caller's binding), `move(x)` (hands a value over and empties
+             the source, MK3066 under --strict), `include_text("path")`,
+             left-to-right evaluation of interpolation parts, operator operands
+             and call arguments on both backends, and `std.webview`, a web
+             UI in a native window (an in-process WebView2 controller: any site
+             or HTML string, page scripts, a message bridge, F12 DevTools).
+             `markk editors list|install|remove` configures every supported
+             editor for an installed compiler - the VS Code family with the
+             VSIX package, JetBrains IDEs, Neovim, Vim, Sublime
+             Text, Notepad++, Kate, Zed, Helix and Emacs with drop-in files
+             that start `markk lsp`, Visual Studio VSIX-only (no configuration
+             file is written; a stale mkod-lsp.json of an earlier build is
+             deleted) - and the installer selects components
+             (--components examples,docs,editors) and editors (--editors).
+             1.0.5 added generic functions, interfaces + impl blocks,
+             match as an expression, enums with payloads, defer,
+             Option<T>/Result<T,E> with ?, lambdas and capturing closures, the
+             opt-in `--strict` ownership checks (MK3060-MK3062), separate
+             compilation with a per-module object cache (MSVC backend) and
+             async fn / await (eager tasks).
+Builds     : unchanged programs are reported "up to date"; with --backend msvc
+             each module is compiled to its own cached object under
+             .mkod-cache\mods (std modules share %LOCALAPPDATA%\mkod\cache).
+Encoding   : sources in UTF-8 (with or without BOM), UTF-16 and ANSI/Windows
+             (Windows-1251) are accepted; console output is rendered correctly
+             in cmd.exe, Windows PowerShell, Windows Terminal and VS Code.
+
+Usage
+-----
+  mkod check examples\hello.mkod
+  mkod build examples\hello.mkod -o hello.exe
+  mkod build examples\hello.mkod --backend=native
+  mkod run   examples\hello.mkod
+  mkod run   examples\p2_text_demo.mkod
+  mkod fmt   examples\hello.mkod
+  mkod doctor
+  mkod versions
+  mkod use 1.0.7
+  mkod --use 1.0 build examples\hello.mkod
+  mkod --version / --help
+
+The same commands work with markk.cmd. The installer (MKOD-1.0.7-Setup.exe)
+copies this tree to %LOCALAPPDATA%\mkod\1.0.7, installs the dispatcher into
+%LOCALAPPDATA%\mkod\bin and adds only that bin folder to the user PATH, so
+"mkod" works from cmd.exe, PowerShell and other shells. Older versions
+(for example %LOCALAPPDATA%\mkod\1.0.6) are detected automatically and can be
+selected with --use, MKOD_VERSION, .mkod-version or "mkod use".
+
+Requirements: Windows 10/11 x64. No Visual Studio and no Visual C++
+Redistributable are needed to run the compiler or to build any MKOD program:
+the native x64 backend supports the full language and all 56 standard-library
+modules (including the 12 P2 modules). Visual Studio 2022/2026 ("Desktop
+development with C++") is needed only to build the compiler from source and
+for the optional MSVC backend (--backend=msvc), for example to consume legacy
+`extern "C": include ... link ...` C headers/libraries. The optional `fmt` and
+`lsp` commands are built into markk.exe.
+
+See README.md for the full language tour, the command line reference and more.
+AI reference: PROMPT_FOR_AI_MODELS.MD is the complete MKOD 1.0.7 guide for AI
+coding models (language, standard library API, diagnostics and examples).
+Release notes: CHANGELOG.md.

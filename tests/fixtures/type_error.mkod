@@ -1,0 +1,8 @@
+// type_error.mkod - must fail semantic analysis (MK3006: type mismatch).
+
+import std.io
+
+fn main() -> i32:
+    let answer: i32 = "not a number"
+    print(answer)
+    return 0

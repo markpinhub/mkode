@@ -1,0 +1,66 @@
+// imgui_stress.mkod - std.imgui after a thousand frames (MKOD 1.0.7).
+//
+// One invisible device draws the same panel a thousand times. `markk run
+// --memory-report` prints the allocation counters of the native runtime when the
+// program exits: a frame that leaked a string or an object would show up as a
+// live count that grows with the number of frames, and Dear ImGui's own memory
+// would grow the working set. Both have to stay flat.
+//
+// Expected output: imgui_stress_ok=true
+
+import std.io
+import std.gfx3d as g3d
+import std.imgui as ui
+
+fn main() -> i32:
+    var device = g3d.Device.open(320, 240)
+    if !device.valid():
+        print_line("the device could not be created")
+        return 1
+    var imgui = ui.Context.create(device)
+    if !imgui.valid():
+        print_line("std.imgui could not start: {imgui.last_error()}")
+        device.close()
+        return 1
+
+    var on = true
+    var count = 10
+    var level: f32 = 0.5
+    var title = "stress"
+    var choice = 0
+    var items: [str] = ["one", "two", "three"]
+    var line: [f32] = [0.0 as f32, 0.5 as f32, 1.0 as f32, 0.25 as f32]
+    let clear = g3d.rgb(18, 22, 34)
+
+    var frames = 0
+    var painted = 0
+    while frames < 1000:
+        frames += 1
+        device.begin(clear)
+        if imgui.new_frame():
+            if imgui.begin("Stress"):
+                // The label is bound to a name: a temporary handed to an extern
+                // call escapes as a pointer, and the runtime keeps it alive.
+                let label = "frame " + frames as str
+                imgui.text(label)
+                imgui.checkbox("on", on)
+                imgui.slider_i32("count", count, 0, 100)
+                imgui.slider_f32("level", level, 0.0, 1.0)
+                imgui.input_text("title", title)
+                imgui.combo("choice", choice, items)
+                imgui.progress_bar(0.5, 120.0, 12.0, "half")
+                imgui.plot_lines("line", line, "")
+                imgui.end()
+            imgui.render()
+        device.end()
+        if frames == 999 && device.read_pixel(100, 100) != clear:
+            painted = 1
+
+    print_line("frames=" + frames as str + " painted=" + painted as str)
+    imgui.close()
+    device.close()
+    if painted == 1:
+        print_line("imgui_stress_ok=true")
+    else:
+        print_line("imgui_stress_ok=false")
+    return 0

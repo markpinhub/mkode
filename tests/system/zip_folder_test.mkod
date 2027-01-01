@@ -1,0 +1,80 @@
+// zip_folder_test.mkod - std.zip.zip_folder / zip_folder_ex (MKOD 1.0.4).
+//
+// Packs a real folder tree (nested directories, a UTF-8 file name, a binary
+// file) into a new archive and checks the entry names use forward slashes
+// relative to the folder, the payloads round trip, the compression level is
+// honoured and the archive never packs itself when it is written inside the
+// folder being packed.
+//
+// Expected output ends with zip_folder_ok=true.
+import std.io
+import std.zip as zip
+import std.fs as fs
+import std.path as path
+import std.encoding as encoding
+
+fn main() -> i32:
+    var ok = true
+    let root = path.join(fs.temp_dir(), "mkod_zip_folder_104")
+    fs.remove_tree(root)
+    ok = ok && fs.mkdir(root)
+    ok = ok && fs.mkdir(path.join(root, "sub"))
+    let sub = path.join(root, "sub")
+    ok = ok && fs.mkdir(path.join(sub, "deep"))
+    ok = ok && fs.mkdir(path.join(root, "empty"))
+
+    let big = "mkod zip_folder payload line. ".repeat(400)
+    ok = ok && fs.write_text(path.join(root, "top.txt"), "top level")
+    ok = ok && fs.write_text(path.join(sub, "nested.txt"), big)
+    ok = ok && fs.write_text(path.join(path.join(sub, "deep"), "leaf.txt"), "leaf")
+    ok = ok && fs.write_text(path.join(sub, "файл.txt"), "кириллица")
+    ok = ok && fs.write_bytes(path.join(sub, "raw.dat"),
+                              encoding.bytes_of_hex("0001020304ff"))
+
+    // --- zip_folder: default level 6 ---------------------------------------
+    let archive = path.join(root, "pack.zip")
+    ok = ok && zip.zip_folder(root, archive)
+    ok = ok && zip.contains(archive, "top.txt")
+    ok = ok && zip.contains(archive, "sub/nested.txt")
+    ok = ok && zip.contains(archive, "sub/deep/leaf.txt")
+    ok = ok && zip.contains(archive, "sub/файл.txt")
+    ok = ok && zip.contains(archive, "sub/raw.dat")
+    // No backslash names, the archive does not contain itself, and an empty
+    // directory adds no entry.
+    ok = ok && !zip.contains(archive, "sub\\nested.txt")
+    ok = ok && !zip.contains(archive, "pack.zip")
+    ok = ok && zip.entry_count(archive) == 5
+    ok = ok && zip.read_text(archive, "top.txt") == "top level"
+    ok = ok && zip.read_text(archive, "sub/nested.txt") == big
+    ok = ok && zip.read_text(archive, "sub/deep/leaf.txt") == "leaf"
+    ok = ok && zip.read_text(archive, "sub/файл.txt") == "кириллица"
+    ok = ok && zip.entry_method(archive, "sub/nested.txt") == 8
+    ok = ok && encoding.hex_of_bytes(zip.read_bytes(archive, "sub/raw.dat")) == "0001020304ff"
+
+    // A trailing separator on the folder path is accepted.
+    let archive2 = path.join(fs.temp_dir(), "mkod_zip_folder_104_b.zip")
+    ok = ok && zip.zip_folder(root + "\\", archive2)
+    ok = ok && zip.entry_count(archive2) == 6  // the first archive is inside now
+    ok = ok && zip.contains(archive2, "pack.zip")
+    fs.remove(archive2)
+
+    // --- zip_folder_ex: level 0 stores the payload --------------------------
+    let stored = path.join(fs.temp_dir(), "mkod_zip_folder_104_c.zip")
+    ok = ok && zip.zip_folder_ex(root, stored, 0)
+    ok = ok && zip.entry_method(stored, "sub/nested.txt") == 0
+    ok = ok && zip.entry_size(stored, "sub/nested.txt") == big.len() as i64
+    fs.remove(stored)
+
+    // --- rejections ---------------------------------------------------------
+    ok = ok && !zip.zip_folder("", archive)
+    ok = ok && !zip.zip_folder(root, "")
+    ok = ok && !zip.zip_folder(path.join(root, "missing"), archive)
+    ok = ok && !zip.zip_folder(path.join(root, "top.txt"), archive)
+
+    fs.remove_tree(root)
+
+    if ok:
+        io.print_line("zip_folder_ok=true")
+    else:
+        io.print_line("zip_folder_ok=false")
+    return 0

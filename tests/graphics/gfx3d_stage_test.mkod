@@ -1,0 +1,360 @@
+// gfx3d_stage_test.mkod - the graphics stage of MKOD 1.0.7 on every backend.
+//
+// The same checks run on Direct3D 11, Direct3D 12, Vulkan and OpenGL, so a
+// feature that works on one backend and not on another fails the test:
+//
+//   * shadows   - a box over a floor casts a shadow: pixels get darker where the
+//                 box blocks the light and the lit floor stays as it was;
+//   * skybox    - a cubemap made of six solid colours fills what the scene left
+//                 empty and never paints over a mesh in front of it;
+//   * skinning  - a quad whose vertices follow one bone moves when the bone
+//                 matrix moves, so the vertex shader blends the bones;
+//   * post      - the HDR chain changes the image: tonemapping pulls a saturated
+//                 pixel down, bloom spreads light outside the mesh, FXAA changes
+//                 the pixels along an edge.
+//
+// Expected output: stage_ok=true
+
+import std.io
+import std.args
+import std.gfx3d as g3d
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_flag(what: str, ok: bool) -> i32:
+    if !ok:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn red_of(color: i64) -> i64:
+    return (color >> 16) & 255
+
+fn green_of(color: i64) -> i64:
+    return (color >> 8) & 255
+
+fn blue_of(color: i64) -> i64:
+    return color & 255
+
+fn brightness(color: i64) -> i64:
+    return red_of(color) + green_of(color) + blue_of(color)
+
+// A square in the XY plane facing +Z, two units across, centred on the origin.
+fn quad_mesh(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    mesh.vertex(-1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    mesh.vertex(1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    mesh.vertex(1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    mesh.vertex(-1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+// The same square, but every vertex follows bone 0 with a weight of one.
+fn skinned_quad(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    mesh.skin_vertex(-1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0, 0, 0, 0, 1.0, 0.0, 0.0,
+                      0.0)
+    mesh.skin_vertex(1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(-1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+// A 16x16 sample of the target as one flat array of colours.
+fn sample(device: g3d.Device) -> [i64]:
+    var out: [i64]
+    var y = 2
+    while y < 64:
+        var x = 2
+        while x < 64:
+            out.push(device.read_pixel(x, y))
+            x += 4
+        y += 4
+    return out
+
+// --- shadows ----------------------------------------------------------------
+fn test_shadows(device: g3d.Device, floor: g3d.Mesh, cube: g3d.Mesh) -> i32:
+    var failures = 0
+    device.shadows(false)
+    device.post(false)
+    device.camera(0.0, 2.0, 6.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    // The light travels down (it sits above the floor): `lightDir` is the
+    // direction of the light, so (0.4, -1.0, 0.3) comes from above-right.
+    device.light(0.4, -1.0, 0.3, 0.25, 1.0, 1.0, 1.0, 0.75)
+    device.shadow_box(0.0, 0.5, 0.0, 6.0, 0.004, 1.0)
+    // The floor, then the box hanging over it - first without a shadow map.
+    device.begin(g3d.rgb(8, 8, 16))
+    device.identity()
+    device.tint(0.8, 0.8, 0.8)
+    device.draw_solid(floor)
+    device.identity()
+    device.translate(-1.2, 1.2, 0.0)
+    device.tint(0.8, 0.2, 0.2)
+    device.draw_solid(cube)
+    device.end()
+    let lit = sample(device)
+
+    failures += check_flag("the shadow map turns on", device.shadows(true))
+    // Frame one records the casters, frame two draws with the shadow map they
+    // filled at the start of the frame.
+    var frame = 0
+    while frame < 2:
+        device.begin(g3d.rgb(8, 8, 16))
+        device.identity()
+        device.tint(0.8, 0.8, 0.8)
+        device.draw_solid(floor)
+        device.identity()
+        device.translate(-1.2, 1.2, 0.0)
+        device.tint(0.8, 0.2, 0.2)
+        device.draw_solid(cube)
+        device.end()
+        frame += 1
+    let shaded = sample(device)
+
+    var darker = 0
+    var brighter = 0
+    var i = 0
+    while i < lit.len():
+        let before = brightness(lit[i])
+        let after = brightness(shaded[i])
+        if after + 30 < before:
+            darker += 1
+        if after > before + 30:
+            brighter += 1
+        i += 1
+    failures += check_flag("the box casts a shadow (some pixels got darker)", darker >= 2)
+    failures += check_flag("the shadow does not darken the whole image", darker < 120)
+    failures += check_flag("the lit floor keeps its brightness", brighter == 0)
+    device.shadows(false)
+    return failures
+
+// --- skybox -----------------------------------------------------------------
+fn test_skybox(device: g3d.Device, quad: g3d.Mesh) -> i32:
+    var failures = 0
+    // Six faces in six colours; the camera looks down -Z, so the -Z face (the
+    // sixth) is what the middle of the target must show.
+    var faces: [g3d.Texture]
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(255, 0, 0)))      // +X
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(255, 128, 0)))    // -X
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(255, 255, 0)))    // +Y
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(0, 0, 255)))      // -Y
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(255, 0, 255)))    // +Z
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(0, 200, 0)))      // -Z
+    let cubemap = g3d.Texture.cubemap(device, faces, 32)
+    failures += check_flag("the cubemap is created", cubemap.valid())
+
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+    device.begin(g3d.rgb(8, 8, 16))
+    failures += check_flag("the skybox draws", device.skybox(cubemap))
+    device.end()
+    let centre = device.read_pixel(32, 32)
+    failures += check("the skybox shows the -Z face in the middle", green_of(centre), 200)
+    failures += check("the skybox face is green, not the clear colour", red_of(centre), 0)
+    // Looking at +Y (straight up) shows the +Y face, which is yellow.
+    device.camera(0.0, -4.0, 0.2, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    device.begin(g3d.rgb(8, 8, 16))
+    device.skybox(cubemap)
+    device.end()
+    let top = device.read_pixel(32, 32)
+    failures += check("looking up shows the +Y face", red_of(top), 255)
+    failures += check("the +Y face is yellow", green_of(top), 255)
+
+    // A quad in front of the camera stays in front of the sky.
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+    device.begin(g3d.rgb(8, 8, 16))
+    device.skybox(cubemap)
+    device.identity()
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(quad)
+    device.end()
+    failures += check("the mesh covers the skybox", red_of(device.read_pixel(32, 32)), 255)
+    failures += check("the mesh is red, not the sky", green_of(device.read_pixel(32, 32)), 0)
+    failures += check("the corner still shows the sky", green_of(device.read_pixel(2, 2)), 200)
+
+    cubemap.close()
+    var i = 0
+    while i < faces.len():
+        faces[i].close()
+        i += 1
+    return failures
+
+// --- skinning ---------------------------------------------------------------
+fn test_skinning(device: g3d.Device) -> i32:
+    var failures = 0
+    let mesh = skinned_quad(device)
+    failures += check_flag("the mesh is skinned", mesh.skinned())
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+
+    // The identity bone: the quad is where its vertices are.
+    var identity: [f32] = [1.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+                           0.0 as f32, 1.0 as f32, 0.0 as f32, 0.0 as f32,
+                           0.0 as f32, 0.0 as f32, 1.0 as f32, 0.0 as f32,
+                           0.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32]
+    failures += check("one bone is set", device.bones(identity, 1) as i64, 1)
+    device.begin(g3d.rgb(8, 8, 16))
+    device.identity()
+    device.tint(0.0, 1.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("the skinned quad is at the origin", green_of(device.read_pixel(32, 32)),
+                      255)
+
+    // The same bone moved two units right: the quad follows it.
+    var moved: [f32] = [1.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+                        0.0 as f32, 1.0 as f32, 0.0 as f32, 0.0 as f32,
+                        0.0 as f32, 0.0 as f32, 1.0 as f32, 0.0 as f32,
+                        2.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32]
+    device.bones(moved, 1)
+    device.begin(g3d.rgb(8, 8, 16))
+    device.identity()
+    device.tint(0.0, 1.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("the bone moved the vertices away from the centre",
+                      green_of(device.read_pixel(32, 32)), 8)
+    failures += check("the quad is now on the right", green_of(device.read_pixel(56, 32)), 255)
+
+    // Two bones: the weights of the vertex decide, so bone 0 still holds it.
+    var blend: [f32] = [1.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+                        0.0 as f32, 1.0 as f32, 0.0 as f32, 0.0 as f32,
+                        0.0 as f32, 0.0 as f32, 1.0 as f32, 0.0 as f32,
+                        0.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32,
+                        1.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+                        0.0 as f32, 1.0 as f32, 0.0 as f32, 0.0 as f32,
+                        0.0 as f32, 0.0 as f32, 1.0 as f32, 0.0 as f32,
+                        2.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32]
+    failures += check("two bones are set", device.bones(blend, 2) as i64, 2)
+    device.begin(g3d.rgb(8, 8, 16))
+    device.identity()
+    device.tint(0.0, 1.0, 0.0)
+    device.draw_solid(mesh)
+    device.end()
+    failures += check("the weights choose the bone", green_of(device.read_pixel(32, 32)), 255)
+    failures += check("the second bone did not move it", green_of(device.read_pixel(56, 32)), 8)
+
+// --- post-processing ---------------------------------------------------------
+fn test_post(device: g3d.Device, quad: g3d.Mesh) -> i32:
+    var failures = 0
+    device.shadows(false)
+    device.camera(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0, 0.0, 0.1, 100.0)
+    // A saturated red quad: the classic path gives exactly (255, 0, 0).
+    device.light(0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+    device.post(false)
+    device.begin(g3d.rgb(0, 0, 0))
+    device.identity()
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(quad)
+    device.end()
+    let plain = device.read_pixel(32, 32)
+    failures += check("without post the quad is saturated", red_of(plain), 255)
+    failures += check("without post the neighbour is black", brightness(device.read_pixel(8, 32)),
+                      0)
+
+    // Tonemapping alone: the same red comes out lower (the ACES curve maps 1.0
+    // to about 0.8) and the black background stays black.
+    failures += check_flag("post turns on", device.post(true))
+    device.post_setup(1.0, 0.5, 0.0, true, false)
+    device.begin(g3d.rgb(0, 0, 0))
+    device.identity()
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(quad)
+    device.end()
+    let tonemapped = device.read_pixel(32, 32)
+    failures += check_flag("the tonemap darkens the saturated red",
+                           red_of(tonemapped) > 120 && red_of(tonemapped) < 230)
+    failures += check("the tonemap keeps the background black",
+                      brightness(device.read_pixel(8, 32)), 0)
+
+    // Bloom: the bright quad bleeds into the black background around it.
+    device.post_setup(1.0, 0.5, 1.0, true, false)
+    device.begin(g3d.rgb(0, 0, 0))
+    device.identity()
+    device.tint(1.0, 0.0, 0.0)
+    device.draw_solid(quad)
+    device.end()
+    let glow = device.read_pixel(30, 32)
+    let far = device.read_pixel(2, 2)
+    failures += check_flag("the bloom brightens the background next to the quad",
+                           red_of(glow) > 4)
+    failures += check_flag("the bloom fades away from the quad", red_of(far) < red_of(glow))
+
+    // FXAA: the edge between the white quad and the black background changes
+    // the pixels along it. The column through the middle crosses the top and
+    // the bottom edge of the quad.
+    device.post_setup(1.0, 2.0, 0.0, false, false)
+    device.begin(g3d.rgb(0, 0, 0))
+    device.identity()
+    device.tint(1.0, 1.0, 1.0)
+    device.draw_solid(quad)
+    device.end()
+    var column: [i64]
+    var row = 0
+    while row < 64:
+        column.push(device.read_pixel(32, row))
+        row += 1
+    device.post_setup(1.0, 2.0, 0.0, false, true)
+    device.begin(g3d.rgb(0, 0, 0))
+    device.identity()
+    device.tint(1.0, 1.0, 1.0)
+    device.draw_solid(quad)
+    device.end()
+    var changed = 0
+    row = 0
+    while row < 64:
+        if device.read_pixel(32, row) != column[row]:
+            changed += 1
+        row += 1
+    failures += check_flag("fxaa changes the pixels at the edge", changed > 0)
+    device.post(false)
+    return failures
+
+fn test_backend(name: str) -> i32:
+    if !g3d.available(name):
+        print_line("backend {name}: unavailable, skipped")
+        return 0
+    let device = g3d.Device.open_as(name, 64, 64)
+    if !device.valid():
+        print_line("backend {name}: could not be created")
+        return 1
+    if device.fallback():
+        print_line("backend {name}: fell back to {device.backend_name()}")
+        return 1
+    print_line("backend {name}: active={device.backend_name()} info={device.info()}")
+    let quad = quad_mesh(device)
+    let floor = g3d.Mesh.plane(device, 8.0)
+    let cube = g3d.Mesh.cube(device, 1.0)
+
+    var failures = 0
+    failures += test_shadows(device, floor, cube)
+    failures += test_skybox(device, quad)
+    failures += test_skinning(device)
+    failures += test_post(device, quad)
+    print_line("backend {name}: failures={failures}")
+    quad.close()
+    floor.close()
+    cube.close()
+    device.close()
+    return failures
+
+fn main() -> i32:
+    var failures = 0
+    failures += test_backend("dx11")
+    failures += test_backend("dx12")
+    failures += test_backend("vulkan")
+    failures += test_backend("opengl")
+    if failures > 0:
+        print_line("stage_ok=false ({failures} failures)")
+        return 1
+    print_line("stage_ok=true")
+    return 0

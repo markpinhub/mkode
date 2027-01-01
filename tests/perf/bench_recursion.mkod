@@ -1,0 +1,15 @@
+// bench_recursion.mkod - recursive Fibonacci (MKOD 1.0.2 speed comparison).
+import std.io
+import std.time
+
+fn fib(n: i32) -> i32:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn main() -> i32:
+    let start = time.ticks_us()
+    let value = fib(30)
+    let elapsed = time.ticks_us() - start
+    print_line("recursion_us={elapsed} fib30={value}")
+    return 0

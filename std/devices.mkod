@@ -1,0 +1,175 @@
+// std/devices.mkod - MKOD standard library: input devices (XInput gamepads).
+//
+// XInput is loaded at run time (xinput1_4.dll, then xinput1_3.dll and
+// xinput9_1_0.dll), so a program that never touches a gamepad does not depend
+// on the DLL and a machine without XInput still runs it - `xinput_available()`
+// is then false and every read reports "not connected".
+//
+// Four controllers (index 0-3) are supported. Raw ranges: triggers 0-255,
+// sticks -32768..32767 (Y grows downwards, as the hardware reports it), rumble
+// motors 0-65535.
+//
+//   import std.devices as devices
+//   let pad = devices.gamepad_state(0)
+//   if pad.connected && pad.pressed(devices.BUTTON_A):
+//       devices.gamepad_vibrate(0, 40000, 20000)
+
+extern "C":
+    fn mk_dev_xinput_available() -> i32
+    fn mk_dev_gamepad_connected(index: i32) -> i32
+    fn mk_dev_gamepad_read(index: i32, out_values: ptr) -> i32
+    fn mk_dev_gamepad_vibrate(index: i32, left: i32, right: i32) -> i32
+    fn mk_dev_gamepad_battery(index: i32, out_level: ptr i32) -> i32
+    fn mk_dev_gamepad_info(index: i32, out_text: ptr) -> i32
+
+pub const MAX_GAMEPADS: i32 = 4
+pub const TRIGGER_MAX: i32 = 255
+pub const STICK_MAX: i32 = 32767
+pub const MOTOR_MAX: i32 = 65535
+pub const STICK_DEADZONE: i32 = 7849
+pub const TRIGGER_DEADZONE: i32 = 30
+
+// Button masks as reported in GamepadState.buttons.
+pub const BUTTON_DPAD_UP: i32 = 0x0001
+pub const BUTTON_DPAD_DOWN: i32 = 0x0002
+pub const BUTTON_DPAD_LEFT: i32 = 0x0004
+pub const BUTTON_DPAD_RIGHT: i32 = 0x0008
+pub const BUTTON_START: i32 = 0x0010
+pub const BUTTON_BACK: i32 = 0x0020
+pub const BUTTON_LEFT_THUMB: i32 = 0x0040
+pub const BUTTON_RIGHT_THUMB: i32 = 0x0080
+pub const BUTTON_LEFT_SHOULDER: i32 = 0x0100
+pub const BUTTON_RIGHT_SHOULDER: i32 = 0x0200
+pub const BUTTON_A: i32 = 0x1000
+pub const BUTTON_B: i32 = 0x2000
+pub const BUTTON_X: i32 = 0x4000
+pub const BUTTON_Y: i32 = 0x8000
+
+// Battery levels returned by `battery()`.
+pub const BATTERY_EMPTY: i32 = 0
+pub const BATTERY_LOW: i32 = 1
+pub const BATTERY_MEDIUM: i32 = 2
+pub const BATTERY_FULL: i32 = 3
+
+// One snapshot of a controller. `connected` is false (and every value 0) when
+// the device is not present, `index` is out of range or XInput is missing.
+pub struct GamepadState:
+    connected: bool
+    buttons: i32
+    left_trigger: i32
+    right_trigger: i32
+    left_x: i32
+    left_y: i32
+    right_x: i32
+    right_y: i32
+    packet: i32
+
+    // True when every button in `mask` is held (BUTTON_A, BUTTON_DPAD_UP, ...).
+    pub fn pressed(self, mask: i32) -> bool:
+        if !self.connected || mask == 0:
+            return false
+        return (self.buttons & mask) == mask
+
+    // True when any of the two sticks is pushed past `deadzone` (7849 = default).
+    pub fn stick_moved(self, deadzone: i32) -> bool:
+        if !self.connected:
+            return false
+        if abs_i32(self.left_x) > deadzone || abs_i32(self.left_y) > deadzone:
+            return true
+        return abs_i32(self.right_x) > deadzone || abs_i32(self.right_y) > deadzone
+
+    // True when either trigger is pressed past `deadzone` (30 = default).
+    pub fn trigger_pressed(self, deadzone: i32) -> bool:
+        if !self.connected:
+            return false
+        return self.left_trigger > deadzone || self.right_trigger > deadzone
+
+fn abs_i32(value: i32) -> i32:
+    if value < 0:
+        return -value
+    return value
+
+// True when an XInput DLL is available on this machine.
+pub fn xinput_available() -> bool:
+    return mk_dev_xinput_available() == 1
+
+// True when controller `index` (0-3) is connected.
+pub fn gamepad_connected(index: i32) -> bool:
+    return mk_dev_gamepad_connected(index) == 1
+
+// How many controllers (0-4) are connected right now.
+pub fn gamepad_count() -> i32:
+    var total = 0
+    var index = 0
+    while index < MAX_GAMEPADS:
+        if gamepad_connected(index):
+            total += 1
+        index += 1
+    return total
+
+// Reads the current state of controller `index`.
+pub fn gamepad_state(index: i32) -> GamepadState:
+    var result: GamepadState
+    var values: [i32]
+    if mk_dev_gamepad_read(index, &values) != 1 || values.len() < 8:
+        return result
+    result.connected = true
+    result.buttons = values[0]
+    result.left_trigger = values[1]
+    result.right_trigger = values[2]
+    result.left_x = values[3]
+    result.left_y = values[4]
+    result.right_x = values[5]
+    result.right_y = values[6]
+    result.packet = values[7]
+    return result
+
+// Drives the two rumble motors of controller `index` (0-65535 each; values
+// outside the range are clamped). Returns false when the device is not
+// connected.
+pub fn gamepad_vibrate(index: i32, left: i32, right: i32) -> bool:
+    return mk_dev_gamepad_vibrate(index, left, right) == 1
+
+// Battery level of controller `index`: 0 empty, 1 low, 2 medium, 3 full, or -1
+// when it cannot be read (not connected, or an XInput version without battery
+// information such as xinput9_1_0.dll).
+pub fn gamepad_battery(index: i32) -> i32:
+    var level: i32 = -1
+    if mk_dev_gamepad_battery(index, &level) != 1:
+        return -1
+    return level
+
+// One diagnostics line for controller `index`, or "" when it is not connected.
+pub fn gamepad_info(index: i32) -> str:
+    var text: str = ""
+    if mk_dev_gamepad_info(index, &text) != 1:
+        return ""
+    return text
+
+// Removes stick noise: values inside +-deadzone become 0, everything else is
+// returned unchanged.
+pub fn apply_deadzone(value: i32, deadzone: i32) -> i32:
+    if deadzone < 0:
+        return value
+    if abs_i32(value) <= deadzone:
+        return 0
+    return value
+
+// Diagnostics block for logs and about-boxes.
+pub fn devices_report() -> str:
+    var text = "devices:"
+    if xinput_available():
+        text += " xinput=yes"
+    else:
+        text += " xinput=no"
+    let pads = gamepad_count()
+    text += " gamepads={pads}\n"
+    var index = 0
+    while index < MAX_GAMEPADS:
+        let line = gamepad_info(index)
+        if line.len() > 0:
+            text += "  "
+            text += line
+            text += "\n"
+        index += 1
+    return text

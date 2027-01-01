@@ -1,0 +1,516 @@
+// multiplayer_test.mkod - std.multiplayer (MKOD 1.0.7).
+//
+// The program has roles, so one file tests both the protocol in a single
+// process and a real network session with separate processes:
+//
+//   --role loopback            the wire format and its validation, then a server
+//                              and a client in one process: connect, welcome,
+//                              input, snapshots, prediction, interpolation, RPCs
+//                              and a forged state packet that must be refused.
+//                              Prints multiplayer_ok=true
+//   --role server  --port P    a headless dedicated server for two players; it
+//                              also beacons on the LAN lobby
+//   --role client  --port P --name A
+//                              a client: looks the game up in the lobby, connects,
+//                              walks, sends RPCs; prints client_ok=true
+//   --role relay --listen L --target P --loss N --delay MS --seconds S
+//                              a UDP relay that drops `loss` percent of the
+//                              datagrams and delays the rest by `delay` ms
+//   --role garbage --port P    random datagrams at the server and the relay
+import std.io
+import std.args
+import std.net as net
+import std.time as time
+import std.multiplayer as mp
+
+fn check(what: str, got: i64, want: i64) -> i32:
+    if got != want:
+        print_line("    {what}: got {got} want {want}")
+        return 1
+    return 0
+
+fn check_near(what: str, got: f64, want: f64, tolerance: f64) -> i32:
+    if got - want > tolerance || want - got > tolerance:
+        print_line("    {what}: got {got} want {want} +-{tolerance}")
+        return 1
+    return 0
+
+fn check_flag(what: str, got: bool) -> i32:
+    if !got:
+        print_line("    {what}: expected true")
+        return 1
+    return 0
+
+fn check_text(what: str, got: str, want: str) -> i32:
+    if got != want:
+        print_line("    {what}: got '{got}' want '{want}'")
+        return 1
+    return 0
+
+// --- loopback: the protocol and a session in one process --------------------
+fn run_loopback() -> i32:
+    var failures = 0
+
+    // --- the wire format ------------------------------------------------------
+    let input_text = mp.encode_input(7, 0.5, 0.0, -0.25, 90.0)
+    failures += check_flag("an input from a client is allowed", mp.allowed(input_text, false))
+    failures += check_flag("an input from the server is refused", !mp.allowed(input_text, true))
+    let input = mp.decode_input(input_text)
+    failures += check_flag("the input decodes", input.valid)
+    failures += check("input seq", input.seq as i64, 7)
+    failures += check_near("input x", input.x, 0.5, 0.001)
+    failures += check_near("input z", input.z, -0.25, 0.001)
+    failures += check_near("input yaw", input.yaw, 90.0, 0.001)
+    failures += check_flag("a broken input is refused", !mp.decode_input("I|7|oops|0|0|0").valid)
+    failures += check_flag("a short input is refused", !mp.decode_input("I|7|0|0").valid)
+    failures += check_flag("an empty packet is refused", !mp.allowed("", false))
+    var big = "I|"
+    while big.len() < 600:
+        big += "0123456789"
+    failures += check_flag("an oversized packet is refused", !mp.allowed(big, false))
+    failures += check_flag("a state from a client is refused", !mp.allowed("S|1,0,0,0,0", false))
+    failures += check_flag("a state from the server is allowed", mp.allowed("S|1,0,0,0,0", true))
+    failures += check_flag("an unknown type is refused", !mp.allowed("X|1", false))
+    let welcome = mp.decode_welcome(mp.encode_welcome(3, 8))
+    failures += check_flag("the welcome decodes", welcome.valid)
+    failures += check("welcome player", welcome.player as i64, 3)
+    failures += check("welcome max players", welcome.max_players as i64, 8)
+    let rpc = mp.decode_rpc(mp.encode_rpc("ping", "hello"))
+    failures += check_flag("the rpc decodes", rpc.valid)
+    failures += check_text("rpc name", rpc.name, "ping")
+    failures += check_text("rpc args", rpc.args, "hello")
+    failures += check_flag("an rpc without a name is refused", !mp.decode_rpc("R||x").valid)
+
+    var objects: [mp.NetObject]
+    objects.push(mp.NetObject{id = 1, x = 1.0, y = 2.0, z = 3.0, ry = 45.0, owner = 1, used = true})
+    objects.push(mp.NetObject{id = 2, x = -1.0, y = 0.0, z = 0.5, ry = 0.0, owner = 0, used = true})
+    let state_text = mp.encode_state(objects)
+    let decoded = mp.decode_state(state_text)
+    failures += check("state entries", decoded.len() as i64, 2)
+    failures += check("state id", decoded[0].id as i64, 1)
+    failures += check_near("state x", decoded[0].x, 1.0, 0.001)
+    failures += check_near("state ry", decoded[0].ry, 45.0, 0.001)
+    let mixed = mp.decode_state("S|1,1,2,3,45|2,broken,0,0,0|3,4,5,6,7")
+    failures += check("a damaged entry is dropped, the rest survives", mixed.len() as i64, 2)
+
+    // --- interpolation between two snapshots ----------------------------------
+    var smooth = mp.NetWorld.create_client()
+    smooth.add(1, 0.0, 0.0, 0.0, 0.0, 1)
+    smooth.previous[0].x = 0.0
+    smooth.current[0].x = 10.0
+    smooth.interpolate(0.5)
+    failures += check_near("interpolated half way", smooth.objects[0].x, 5.0, 0.001)
+    smooth.interpolate(1.0)
+    failures += check_near("interpolated to the snapshot", smooth.objects[0].x, 10.0, 0.001)
+
+    // --- a server and a client in one process ---------------------------------
+    var server = mp.Host.create_server(0, 2)
+    failures += check_flag("the server host starts", server.valid())
+    let port = server.port()
+    failures += check_flag("the server got a port", port > 0)
+    var client = mp.Host.create_client()
+    failures += check_flag("the client host starts", client.valid())
+    let peer = client.connect("127.0.0.1", port)
+    failures += check_flag("the client has a peer id", peer >= 0)
+
+    var server_world = mp.NetWorld.create_server(2)
+    var client_world = mp.NetWorld.create_client()
+    server_world.add(1, 0.0, 0.0, 0.0, 0.0, 1)   // player 1's crate
+    server_world.add(2, 5.0, 1.0, 0.0, 0.0, 0)   // the server's ball
+    client_world.add(1, 0.0, 0.0, 0.0, 0.0, 1)
+    client_world.add(2, 5.0, 1.0, 0.0, 0.0, 0)
+
+    var connected = false
+    var guard = 0
+    while !connected && guard < 400:
+        var se = server.service(5)
+        while se.kind != mp.EVENT_NONE:
+            server_world.handle(server, se)
+            if se.kind == mp.EVENT_CONNECT:
+                connected = true
+            se = server.service(0)
+        var ce = client.service(0)
+        while ce.kind != mp.EVENT_NONE:
+            client_world.handle(client, ce)
+            ce = client.service(0)
+        guard += 1
+    failures += check_flag("the client connected", connected)
+    failures += check("the server sees one peer", server.peer_count() as i64, 1)
+
+    // 60 ticks: the client walks its crate 0.1 to the right every tick, the
+    // server moves the ball and stamps a snapshot every tick.
+    var seq = 0
+    var tick = 0
+    while tick < 60:
+        if client_world.local_player > 0 && client_world.local_object < 0:
+            client_world.bind_local()
+        client_world.send_input(client, peer, seq, 0.1, 0.0, 0.0, 30.0)
+        seq += 1
+        if tick == 5:
+            client_world.send_rpc(client, peer, "hello", "from the client")
+        var ce = client.service(0)
+        while ce.kind != mp.EVENT_NONE:
+            client_world.handle(client, ce)
+            ce = client.service(0)
+        var se = server.service(0)
+        while se.kind != mp.EVENT_NONE:
+            server_world.handle(server, se)
+            se = server.service(0)
+        server_world.set(2, 5.0 + (tick % 10) as f64 * 0.1, 1.0, 0.0, 0.0)
+        server_world.send_snapshot(server)
+        if tick == 30:
+            server_world.broadcast_rpc(server, "start", "now")
+        tick += 1
+        time.sleep_ms(1)
+
+    // Let the last packets through.
+    var drain = 0
+    while drain < 20:
+        var ce2 = client.service(2)
+        while ce2.kind != mp.EVENT_NONE:
+            client_world.handle(client, ce2)
+            ce2 = client.service(0)
+        var se2 = server.service(0)
+        while se2.kind != mp.EVENT_NONE:
+            server_world.handle(server, se2)
+            se2 = server.service(0)
+        drain += 1
+
+    failures += check_flag("the client was welcomed as player 1", client_world.local_player == 1)
+    failures += check_flag("the client knows its object", client_world.local_object == 0)
+    failures += check_flag("snapshots arrived", client_world.snapshots_received > 0)
+    failures += check_flag("the server got inputs", server_world.inputs_received > 0)
+    let server_crate = server_world.index_of(1)
+    let client_crate = client_world.index_of(1)
+    failures += check_flag("the server moved the crate", server_world.objects[server_crate].x > 4.0)
+    failures += check_near("the prediction matches the server",
+                           client_world.objects[client_crate].x,
+                           server_world.objects[server_crate].x, 0.5)
+    failures += check_flag("no hard correction was needed", client_world.corrections <= 1)
+    let server_rpcs = server_world.take_rpcs()
+    failures += check("the server got one rpc", server_rpcs.len() as i64, 1)
+    if server_rpcs.len() > 0:
+        failures += check_text("rpc name", server_rpcs[0].name, "hello")
+        failures += check_text("rpc args", server_rpcs[0].args, "from the client")
+        failures += check("rpc sender", server_rpcs[0].sender as i64, 1)
+    let client_rpcs = client_world.take_rpcs()
+    failures += check("the client got the broadcast rpc", client_rpcs.len() as i64, 1)
+    if client_rpcs.len() > 0:
+        failures += check_text("broadcast rpc name", client_rpcs[0].name, "start")
+
+    // A client that tries to be the server: the state packet is refused.
+    let before = server_world.packets_rejected
+    client.send(peer, mp.CHANNEL_RELIABLE, true, "S|1,99,99,99,0")
+    var waited = 0
+    while waited < 40:
+        var se3 = server.service(2)
+        while se3.kind != mp.EVENT_NONE:
+            server_world.handle(server, se3)
+            se3 = server.service(0)
+        waited += 1
+    failures += check("the forged state was refused",
+                      (server_world.packets_rejected - before) as i64, 1)
+    failures += check_flag("the forged position was not applied",
+                           server_world.objects[server_crate].x < 12.0)
+
+    // --- a player who leaves takes their objects with them ---------------------
+    // remove() on its own: the view, the previous snapshot and the current one
+    // stay the same length and the local object index follows the shift.
+    var scratch = mp.NetWorld.create_server(2)
+    scratch.add(10, 0.0, 0.0, 0.0, 0.0, 1)
+    scratch.add(11, 1.0, 0.0, 0.0, 0.0, 1)
+    scratch.add(12, 2.0, 0.0, 0.0, 0.0, 0)
+    failures += check_flag("remove drops the object", scratch.remove(10))
+    failures += check("remove keeps the other two", scratch.count() as i64, 2)
+    failures += check("the removed id is gone", scratch.index_of(10) as i64, -1)
+    failures += check_flag("removing an unknown id fails", !scratch.remove(99))
+    failures += check("remove_owned drops one player's objects",
+                      scratch.remove_owned(1) as i64, 1)
+    failures += check_flag("the server's own object stays", scratch.index_of(12) >= 0)
+
+    // The leave packet reaches the client: its copy of the leaver's crate goes.
+    server.send(peer, mp.CHANNEL_RELIABLE, true, "L|1")
+    var leave_wait = 0
+    while leave_wait < 40:
+        var ce3 = client.service(2)
+        while ce3.kind != mp.EVENT_NONE:
+            client_world.handle(client, ce3)
+            ce3 = client.service(0)
+        leave_wait += 1
+    failures += check("the client dropped the leaver's crate",
+                      client_world.index_of(1) as i64, -1)
+    failures += check("the client kept the server's ball",
+                      client_world.count() as i64, 1)
+    failures += check_flag("the client no longer drives an object",
+                           client_world.local_object < 0)
+
+    // The peer disconnects: the server drops its objects and keeps its own.
+    client.disconnect(peer)
+    var gone_wait = 0
+    while gone_wait < 60:
+        var se4 = server.service(2)
+        while se4.kind != mp.EVENT_NONE:
+            server_world.handle(server, se4)
+            se4 = server.service(0)
+        gone_wait += 1
+    failures += check("the server dropped the leaver's crate",
+                      server_world.index_of(1) as i64, -1)
+    failures += check("the server kept its own ball",
+                      server_world.count() as i64, 1)
+    failures += check("the server has no peers left", server.peer_count() as i64, 0)
+
+    client.close()
+    server.close()
+    if failures > 0:
+        print_line("multiplayer_ok=false ({failures} failures)")
+        return 1
+    print_line("multiplayer_ok=true")
+    return 0
+
+// --- a headless dedicated server for two players ----------------------------
+fn run_server(port: i32, seconds: i32) -> i32:
+    var host = mp.Host.create_server(port, 2)
+    if !host.valid():
+        print_line("server_ok=false error={mp.last_error()}")
+        return 1
+    var world = mp.NetWorld.create_server(2)
+    world.add(1, 0.0, 0.0, 0.0, 0.0, 1)     // player 1's crate
+    world.add(2, 0.0, 0.0, 4.0, 0.0, 2)     // player 2's crate
+    world.add(3, 0.0, 2.0, 2.0, 0.0, 0)     // the server's own ball
+    var lobby = mp.Lobby.create("MKOD Test Server", host.port(), 2)
+    var clients = 0
+    var tick = 0
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < seconds as i64 * 1000:
+        var event = host.service(5)
+        while event.kind != mp.EVENT_NONE:
+            if event.kind == mp.EVENT_CONNECT:
+                clients += 1
+            world.handle(host, event)
+            event = host.service(0)
+        // The server's ball slides back and forth: the clients see something
+        // move that no player drives.
+        let phase = (tick % 60) as f64 / 60.0
+        world.set(3, phase * 4.0, 2.0, 2.0, 0.0)
+        tick += 1
+        if tick % 3 == 0:
+            world.send_snapshot(host)
+        lobby.beacon(time.now_ms())
+    let rpcs = world.take_rpcs()
+    var rpc_names = ""
+    var i = 0
+    while i < rpcs.len():
+        rpc_names += rpcs[i].name + " "
+        i += 1
+    var ok = true
+    if clients < 2:
+        ok = false
+    if world.inputs_received <= 0:
+        ok = false
+    print_line("server: clients={clients} peers={host.peer_count()} snapshots={world.snapshots_sent} inputs={world.inputs_received} rpcs={rpcs.len()} rejected={world.packets_rejected} names={rpc_names}")
+    if ok:
+        print_line("server_ok=true")
+    else:
+        print_line("server_ok=false")
+    lobby.close()
+    host.close()
+    return 0
+
+// --- a client: lobby, connect, walk, RPCs -----------------------------------
+fn run_client(port: i32, name: str, seconds: i32) -> i32:
+    let found = mp.discover(1500)
+    var lobby_name = ""
+    var lobby_port = 0
+    if found.len() > 0:
+        lobby_name = found[0].name
+        lobby_port = found[0].port
+    var host = mp.Host.create_client()
+    if !host.valid():
+        print_line("client_ok=false error={mp.last_error()}")
+        return 1
+    var world = mp.NetWorld.create_client()
+    world.add(1, 0.0, 0.0, 0.0, 0.0, 1)
+    world.add(2, 0.0, 0.0, 4.0, 0.0, 2)
+    world.add(3, 0.0, 2.0, 2.0, 0.0, 0)
+    let peer = host.connect("127.0.0.1", port)
+    if peer < 0:
+        print_line("client_ok=false error={mp.last_error()}")
+        return 1
+    var tick = 0
+    var rpcs_sent = 0
+    var connected = false
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < seconds as i64 * 1000:
+        var event = host.service(5)
+        while event.kind != mp.EVENT_NONE:
+            if event.kind == mp.EVENT_CONNECT:
+                connected = true
+            world.handle(host, event)
+            event = host.service(0)
+        if world.local_player > 0 && world.local_object < 0:
+            world.bind_local()
+        if world.local_object >= 0:
+            world.send_input(host, peer, tick, 0.05, 0.0, 0.0, 45.0)
+        tick += 1
+        if tick % 60 == 30 && world.local_player > 0:
+            if world.send_rpc(host, peer, "ping", name):
+                rpcs_sent += 1
+        time.sleep_ms(10)
+    let rpcs = world.take_rpcs()
+    var local_x = 0.0
+    if world.local_object >= 0:
+        local_x = world.objects[world.local_object].x
+    var ok = true
+    if !connected:
+        ok = false
+    if world.local_player <= 0:
+        ok = false
+    if world.snapshots_received <= 0:
+        ok = false
+    print_line("client {name}: player={world.local_player} snapshots={world.snapshots_received} rpcs_sent={rpcs_sent} rpcs_in={rpcs.len()} corrections={world.corrections} rejected={world.packets_rejected} x={local_x} lobby='{lobby_name}' lobby_port={lobby_port} entries={found.len()}")
+    if ok:
+        print_line("client_ok=true")
+    else:
+        print_line("client_ok=false")
+    host.close()
+    return 0
+
+// --- the UDP relay with loss and delay --------------------------------------
+struct RelayLink:
+    socket: net.UdpSocket
+    host: str
+    port: i32
+
+struct Pending:
+    due_ms: i64
+    link: i32        // -1: the front socket sends it back to a client
+    host: str
+    port: i32
+    data: str
+
+fn run_relay(listen_port: i32, target_port: i32, loss: i32, delay_ms: i32, seconds: i32) -> i32:
+    var front = net.UdpSocket.bind("0.0.0.0", listen_port)
+    if front.port() == 0:
+        print_line("relay_ok=false error=cannot bind {listen_port}")
+        return 1
+    var links: [RelayLink]
+    var pending: [Pending]
+    var rng: i64 = 12345
+    var forwarded = 0
+    var dropped = 0
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < seconds as i64 * 1000:
+        let now = time.ticks_ms()
+        // A client says something: find its link (or make one) and forward it
+        // to the server from that link's own socket.
+        var from_host: str = ""
+        var from_port: i32 = 0
+        let text = front.recv_from(&from_host, &from_port, 1)
+        if text.len() > 0:
+            var slot = -1
+            var i = 0
+            while i < links.len():
+                if links[i].port == from_port && links[i].host == from_host:
+                    slot = i
+                i += 1
+            if slot < 0:
+                links.push(RelayLink{socket = net.UdpSocket.bind("0.0.0.0", 0), host = from_host,
+                                     port = from_port})
+                slot = links.len() - 1
+            rng = (rng * 1103515245 + 12345) % 2147483647
+            let roll = (rng / 65536) % 100
+            if roll < loss as i64:
+                dropped += 1
+            else:
+                pending.push(Pending{due_ms = now + delay_ms as i64, link = slot,
+                                     host = "127.0.0.1", port = target_port, data = text})
+        // The server answers on a link socket: send it back to that client.
+        var l = 0
+        while l < links.len():
+            var srv_host: str = ""
+            var srv_port: i32 = 0
+            let reply = links[l].socket.recv_from(&srv_host, &srv_port, 0)
+            if reply.len() > 0:
+                rng = (rng * 1103515245 + 12345) % 2147483647
+                let roll = (rng / 65536) % 100
+                if roll < loss as i64:
+                    dropped += 1
+                else:
+                    pending.push(Pending{due_ms = now + delay_ms as i64, link = -1,
+                                         host = links[l].host, port = links[l].port, data = reply})
+            l += 1
+        // Whatever is due goes out now.
+        var d = 0
+        while d < pending.len():
+            if pending[d].due_ms <= now:
+                if pending[d].link < 0:
+                    front.send_raw_to(pending[d].host, pending[d].port, pending[d].data)
+                else:
+                    links[pending[d].link].socket.send_raw_to(pending[d].host, pending[d].port,
+                                                              pending[d].data)
+                forwarded += 1
+                pending.remove_at(d)
+            else:
+                d += 1
+    print_line("relay: forwarded={forwarded} dropped={dropped} links={links.len()} loss={loss}% delay={delay_ms}ms")
+    print_line("relay_ok=true")
+    front.close()
+    return 0
+
+// --- garbage at the ports ---------------------------------------------------
+fn run_garbage(port: i32, seconds: i32) -> i32:
+    var socket = net.UdpSocket.bind("0.0.0.0", 0)
+    if socket.port() == 0:
+        print_line("garbage_ok=false error=cannot bind")
+        return 1
+    var long = ""
+    var i = 0
+    while i < 1200:
+        long += "x"
+        i += 1
+    var sent = 0
+    let start = time.ticks_ms()
+    while time.ticks_ms() - start < seconds as i64 * 1000:
+        socket.send_to("127.0.0.1", port, "garbage")
+        socket.send_to("127.0.0.1", port, "S|1,1,1,1,1")
+        socket.send_to("127.0.0.1", port, "I|not-a-number|0|0|0|0")
+        socket.send_to("127.0.0.1", port, long)
+        // A datagram that looks like an ENet header: flags 0x82, a session id
+        // and nonsense after it. The protocol has to drop it without a crash.
+        socket.send_to("127.0.0.1", port, "\x82\x00\x00\x80\x7f\x7f\x7f\x7f\x7f\x7f")
+        socket.send_to("127.0.0.1", port, "\x00")
+        sent += 6
+        time.sleep_ms(5)
+    socket.close()
+    print_line("garbage: sent={sent} datagrams to port {port}")
+    print_line("garbage_ok=true")
+    return 0
+
+fn int_option(name: str, fallback: i32) -> i32:
+    let text = args.option(name)
+    if text.len() == 0 || !text.is_int():
+        return fallback
+    return text.to_i32()
+
+fn main() -> i32:
+    var role = args.option("--role")
+    if role.len() == 0:
+        role = "loopback"
+    let port = int_option("--port", 7777)
+    let listen = int_option("--listen", 7778)
+    let target = int_option("--target", 7777)
+    let loss = int_option("--loss", 0)
+    let delay = int_option("--delay", 0)
+    let seconds = int_option("--seconds", 5)
+    var name = args.option("--name")
+    if name.len() == 0:
+        name = "player"
+    if role == "server":
+        return run_server(port, seconds)
+    if role == "client":
+        return run_client(port, name, seconds)
+    if role == "relay":
+        return run_relay(listen, target, loss, delay, seconds)
+    if role == "garbage":
+        return run_garbage(port, seconds)
+    return run_loopback()

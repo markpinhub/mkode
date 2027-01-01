@@ -1,0 +1,536 @@
+// editor.mkod - MKOD 1.0.7: a 3D scene editor written in MKOD on std.imgui.
+//
+//   markk run examples\editor.mkod [--backend=dx11] [--frames 0]
+//
+// The window is a viewport with three panels on top of it, all of them drawn
+// with Dear ImGui through `std.imgui`:
+//
+//   * Hierarchy - the objects of the scene, the children indented under their
+//     parent, click to select; Add box, Add empty, Delete;
+//   * Inspector - the name and the tag of the selected object, the transform
+//     gizmo (X / Y / Z drags for position and rotation, a scale factor, plus
+//     W / A / S / D to slide it on the floor) and its components;
+//   * Scene - the path of a glTF model and Import, the path of the scene file
+//     and Save / Load, Export prefab, Play / Stop, and the counters;
+//   * the viewport - the scene drawn with `scene.draw(device)`, the selected
+//     object tinted and three coloured bars (red X, green Y, blue Z) marking the
+//     gizmo at its origin.
+//
+// The viewport runs the graphics stage of MKOD 1.0.7: a cubemap skybox behind
+// the scene, a shadow map for the directional light (the boxes cast shadows on
+// the floor), HDR post-processing (bloom, ACES tonemapping, FXAA) and a small
+// skinned ribbon above the selection whose far end follows a second bone, so
+// `skybox`, `shadows`, `bones`/`skin_vertex` and `post` are all exercised in
+// the editor's own window. The View menu switches each effect on and off.
+//
+// The document itself (selection, transforms, components, import, play, save,
+// prefab) lives in `std.editor`, which `tests\std\editor_test.mkod` tests
+// without a window. `--frames N` closes the editor after N frames (the smoke
+// test of the integration suite uses it).
+import std.io
+import std.args
+import std.time as time
+import std.math as math
+import std.gfx3d as g3d
+import std.imgui as ui
+import std.engine as engine
+import std.editor as editor
+
+fn int_option(name: str, fallback: i32) -> i32:
+    let text = args.option(name)
+    if text.len() == 0 || !text.is_int():
+        return fallback
+    return text.to_i32()
+
+// The three bars of the gizmo at the origin of the selected object.
+fn draw_gizmo(device: g3d.Device, cube: g3d.Mesh, x: f64, y: f64, z: f64) -> void:
+    device.tint(0.9, 0.2, 0.2)
+    device.model_row(0, 0.6, 0.0, 0.0, 0.0)
+    device.model_row(1, 0.0, 0.05, 0.0, 0.0)
+    device.model_row(2, 0.0, 0.0, 0.05, 0.0)
+    device.model_row(3, (x + 0.3) as f32, y as f32, z as f32, 1.0)
+    device.draw_solid(cube)
+    device.tint(0.2, 0.9, 0.2)
+    device.model_row(0, 0.05, 0.0, 0.0, 0.0)
+    device.model_row(1, 0.0, 0.6, 0.0, 0.0)
+    device.model_row(2, 0.0, 0.0, 0.05, 0.0)
+    device.model_row(3, x as f32, (y + 0.3) as f32, z as f32, 1.0)
+    device.draw_solid(cube)
+    device.tint(0.2, 0.35, 0.95)
+    device.model_row(0, 0.05, 0.0, 0.0, 0.0)
+    device.model_row(1, 0.0, 0.05, 0.0, 0.0)
+    device.model_row(2, 0.0, 0.0, 0.6, 0.0)
+    device.model_row(3, x as f32, y as f32, (z + 0.3) as f32, 1.0)
+    device.draw_solid(cube)
+
+// --- the graphics stage: skybox, skinned marker, shadows and post ------------
+
+// A sky as a cubemap of six solid faces: brighter at the top, dark under the
+// floor, so the horizon is easy to read. `Texture.cubemap` copies the faces
+// into its own atlas, so they are closed again right away.
+fn make_sky(device: g3d.Device) -> g3d.Texture:
+    var faces: [g3d.Texture]
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(96, 132, 190)))     // +X
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(84, 118, 172)))     // -X
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(158, 194, 236)))    // +Y
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(34, 40, 54)))       // -Y
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(104, 140, 198)))    // +Z
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(76, 108, 160)))     // -Z
+    let sky = g3d.Texture.cubemap(device, faces, 32)
+    var i = 0
+    while i < faces.len():
+        faces[i].close()
+        i += 1
+    return sky
+
+// The selection marker: a ribbon in the XY plane. Its two left vertices follow
+// bone 0 and its two right vertices follow bone 1, so the far end waves when
+// the second bone rotates.
+fn marker_mesh(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    let w = 0.45
+    let h = 0.3
+    mesh.skin_vertex(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(w, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(w, -h, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(0.0, -h, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+// The two bone matrices of the marker: the first holds the ribbon at (x, y, z),
+// the second turns the far end by `wave` degrees around Z. Both are row-major
+// with the translation in row 3, the layout `Device.bones` takes.
+fn marker_bones(x: f64, y: f64, z: f64, wave: f64) -> [f32]:
+    var root = engine.Transform.create()
+    root.x = x
+    root.y = y
+    root.z = z
+    var tip = engine.Transform.create()
+    tip.x = x
+    tip.y = y
+    tip.z = z
+    tip.rz = wave
+    let a = root.matrix()
+    let b = tip.matrix()
+    var out: [f32]
+    var i = 0
+    while i < 16:
+        out.push(a[i] as f32)
+        i += 1
+    i = 0
+    while i < 16:
+        out.push(b[i] as f32)
+        i += 1
+    return out
+
+// Draws the marker above the selection and hands the bones back, so the draws
+// after it are the plain meshes of the scene again.
+fn draw_marker(device: g3d.Device, marker: g3d.Mesh, x: f64, y: f64, z: f64,
+               seconds: f64) -> void:
+    let bones = marker_bones(x, y + 0.9, z, math.sin(seconds * 3.0) * 28.0)
+    device.bones(bones, 2)
+    device.identity()
+    device.tint(0.95, 0.78, 0.25)
+    device.draw_solid(marker)
+    device.bones(null, 0)
+
+fn main() -> i32:
+    var wanted = args.option("--backend")
+    let frames = int_option("--frames", 0)
+    var device = g3d.Device.open_window(1280, 760, "MKOD 1.0.7 - editor")
+    if wanted.len() > 0:
+        device.close()
+        device = g3d.Device.open_window_as(wanted, 1280, 760, "MKOD 1.0.7 - editor")
+    if !device.valid():
+        print_line("no 3D backend is available on this machine")
+        return 1
+    var imgui = ui.Context.create(device)
+    if !imgui.valid():
+        print_line("Dear ImGui could not start: {imgui.last_error()}")
+        device.close()
+        return 1
+    imgui.style_dark()
+    imgui.default_font()
+
+    var doc = editor.Document.create(device)
+    print_line("backend {device.backend_name()} on {device.info()}")
+    print_line("editor: {doc.count()} objects")
+
+    // The graphics stage of the viewport: a sky, the shadow map of the light,
+    // the HDR chain and the skinned marker of the selection.
+    let sky = make_sky(device)
+    let marker = marker_mesh(device)
+    var use_shadows = true
+    var use_sky = true
+    var use_post = true
+    device.shadow_size(1024)
+    device.shadow_box(0.0, 1.5, 0.0, 12.0, 0.004, 0.7)
+    device.shadows(use_shadows)
+    device.post_setup(1.0, 0.9, 0.35, true, true)
+    device.post(use_post)
+
+    var camera = engine.Camera.create()
+    var import_path: str = "tests\\std\\data\\quad.gltf"
+    var scene_path: str = "editor_scene.json"
+    var prefab_path: str = "editor_prefab.json"
+    var yaw = 35.0
+    var status: str = "ready"
+    var frame = 0
+    var last_ticks = time.ticks_ms()
+    var dpi: f32 = 1.0
+    var select_request = -1
+    var add_box = false
+    var add_empty = false
+    var delete_request = false
+    var play_request = false
+    var stop_request = false
+    var save_request = false
+    var load_request = false
+    var import_request = false
+    var export_request = false
+    var theme_request = false
+    var shadows_request = false
+    var sky_request = false
+    var post_request = false
+    var new_request = false
+    var component_request = false
+    // The gizmo drags read and write the selected transform through these.
+    var drag_x: f32 = 0.0
+    var drag_y: f32 = 0.0
+    var drag_z: f32 = 0.0
+    var drag_rx: f32 = 0.0
+    var drag_ry: f32 = 0.0
+    var drag_rz: f32 = 0.0
+    var drag_scale: f32 = 1.0
+    var parent_choice: i32 = 0
+    var parent_items: [str]
+    parent_items.push("(no parent)")
+    var component_items: [str]
+    component_items.push("spin")
+    component_items.push("health")
+    component_items.push("light")
+    var component_choice: i32 = 0
+    var seconds = 0.0
+
+    while !device.closed():
+        let now = time.ticks_ms()
+        let delta = (now - last_ticks) as f64 / 1000.0
+        last_ticks = now
+        seconds += delta
+        device.pump()
+
+        // --- the 3D viewport ---------------------------------------------------
+        yaw += 12.0 * delta
+        camera.orbit(0.0, 1.0, 0.0, 11.0, yaw, -22.0)
+        camera.apply(device)
+        device.pbr(true)
+        device.light(0.4, -1.0, -0.3, 0.1, 1.0, 0.97, 0.92, 2.6)
+        device.begin(g3d.rgb(14, 17, 24))
+        if use_sky:
+            device.skybox(sky)
+        device.material(0.0, 0.75)
+        device.tint(0.55, 0.58, 0.62)
+        let drawn = doc.scene.draw(device)
+        if doc.selected() >= 0 && doc.has_cube:
+            let t = doc.scene.objects[doc.selected()].transform
+            draw_gizmo(device, doc.cube, t.x, t.y, t.z)
+            draw_marker(device, marker, t.x, t.y, t.z, seconds)
+        device.identity()
+
+        // --- the panels --------------------------------------------------------
+        imgui.new_frame()
+        dpi = imgui.dpi_scale()
+        if imgui.begin_menu_bar():
+            if imgui.begin_menu("File"):
+                if imgui.menu_item("New scene"):
+                    new_request = true
+                if imgui.menu_item("Save"):
+                    save_request = true
+                if imgui.menu_item("Load"):
+                    load_request = true
+                if imgui.menu_item("Import model"):
+                    import_request = true
+                if imgui.menu_item("Export prefab"):
+                    export_request = true
+                imgui.separator()
+                if imgui.menu_item("Quit"):
+                    device.close()
+                imgui.end_menu()
+            if imgui.begin_menu("Play"):
+                if imgui.menu_item("Play"):
+                    play_request = true
+                if imgui.menu_item("Stop"):
+                    stop_request = true
+                imgui.end_menu()
+            if imgui.begin_menu("View"):
+                if imgui.menu_item("Light theme"):
+                    theme_request = true
+                if imgui.menu_item("Shadows"):
+                    shadows_request = true
+                if imgui.menu_item("Skybox"):
+                    sky_request = true
+                if imgui.menu_item("Post FX"):
+                    post_request = true
+                imgui.end_menu()
+            imgui.end_menu_bar()
+
+        // Hierarchy: every object, children indented under their parent.
+        if imgui.begin_at("Hierarchy", 10.0, 28.0, 250.0, 320.0):
+            imgui.text("objects: {doc.count()}")
+            imgui.separator()
+            var i = 0
+            while i < doc.count():
+                let object = doc.scene.objects[i]
+                var label = object.name
+                if object.parent >= 0:
+                    label = "    " + label
+                if imgui.selectable_selected(label + "##{i}", i == doc.selected()):
+                    select_request = i
+                i += 1
+            imgui.separator()
+            if imgui.button("Add box"):
+                add_box = true
+            imgui.same_line()
+            if imgui.button("Add empty"):
+                add_empty = true
+            if imgui.button("Delete"):
+                delete_request = true
+            imgui.end()
+
+        // Inspector: the transform gizmo and the components of the selection.
+        if imgui.begin_at("Inspector", 10.0, 356.0, 250.0, 394.0):
+            if doc.selected() >= 0:
+                let object = doc.scene.objects[doc.selected()]
+                imgui.text("name: {object.name}")
+                imgui.text("tag: {object.tag}")
+                imgui.separator_text("transform")
+                drag_x = object.transform.x as f32
+                drag_y = object.transform.y as f32
+                drag_z = object.transform.z as f32
+                drag_rx = object.transform.rx as f32
+                drag_ry = object.transform.ry as f32
+                drag_rz = object.transform.rz as f32
+                drag_scale = 1.0
+                if imgui.drag_f32("position x", drag_x, 0.05):
+                    doc.move_selected((drag_x as f64) - object.transform.x, 0.0, 0.0)
+                if imgui.drag_f32("position y", drag_y, 0.05):
+                    doc.move_selected(0.0, (drag_y as f64) - object.transform.y, 0.0)
+                if imgui.drag_f32("position z", drag_z, 0.05):
+                    doc.move_selected(0.0, 0.0, (drag_z as f64) - object.transform.z)
+                if imgui.drag_f32("rotation x", drag_rx, 0.5):
+                    doc.scene.set_rotation(doc.selected(), drag_rx as f64, object.transform.ry,
+                                           object.transform.rz)
+                if imgui.drag_f32("rotation y", drag_ry, 0.5):
+                    doc.scene.set_rotation(doc.selected(), object.transform.rx, drag_ry as f64,
+                                           object.transform.rz)
+                if imgui.drag_f32("rotation z", drag_rz, 0.5):
+                    doc.scene.set_rotation(doc.selected(), object.transform.rx,
+                                           object.transform.ry, drag_rz as f64)
+                if imgui.drag_f32("scale factor", drag_scale, 0.01):
+                    doc.scale_selected(drag_scale as f64)
+                imgui.separator_text("parent")
+                parent_items.clear()
+                parent_items.push("(no parent)")
+                var p = 0
+                while p < doc.count():
+                    if p != doc.selected():
+                        parent_items.push(doc.scene.objects[p].name)
+                    p += 1
+                if imgui.combo("parent", parent_choice, parent_items):
+                    if parent_choice == 0:
+                        doc.parent_selected(-1)
+                    else:
+                        // The list leaves the selected object out, so the index
+                        // maps back into the scene with that hole closed.
+                        var target = parent_choice - 1
+                        if target >= doc.selected():
+                            target += 1
+                        doc.parent_selected(target)
+                imgui.separator_text("components")
+                let count = doc.scene.component_count()
+                var c = 0
+                while c < count:
+                    let component = doc.scene.components[c]
+                    if component.owner == doc.selected():
+                        imgui.text("- {component.kind}")
+                    c += 1
+                if imgui.combo("new", component_choice, component_items):
+                    component_request = true
+                if imgui.button("Attach component"):
+                    component_request = true
+            else:
+                imgui.text("nothing selected")
+            imgui.end()
+
+        // Scene: the files, the play mode and the counters.
+        if imgui.begin_at("Scene", 1000.0, 28.0, 270.0, 430.0):
+            imgui.text("backend {device.backend_name()}")
+            imgui.text("drawn {drawn} objects, {imgui.framerate()} fps")
+            imgui.text("dpi {dpi}")
+            var fx = ""
+            if use_shadows:
+                fx = fx + "shadows "
+            if use_sky:
+                fx = fx + "skybox "
+            if use_post:
+                fx = fx + "post"
+            if fx.len() == 0:
+                fx = "none"
+            imgui.separator_text("model")
+            imgui.input_text("gltf", import_path)
+            if imgui.button("Import"):
+                import_request = true
+            imgui.separator_text("files")
+            imgui.input_text("scene", scene_path)
+            if imgui.button("Save"):
+                save_request = true
+            imgui.same_line()
+            if imgui.button("Load"):
+                load_request = true
+            imgui.input_text("prefab", prefab_path)
+            if imgui.button("Export prefab"):
+                export_request = true
+            imgui.separator_text("play")
+            if imgui.button("Play"):
+                play_request = true
+            imgui.same_line()
+            if imgui.button("Stop"):
+                stop_request = true
+            if doc.playing:
+                imgui.text_colored(0.4, 0.9, 0.4, 1.0, "playing: {doc.steps} steps")
+            else:
+                imgui.text("editing")
+            imgui.separator()
+            imgui.text("fx: {fx}")
+            imgui.text_wrapped("status: {status}")
+            imgui.end()
+
+        // --- the commands the panels asked for ---------------------------------
+        if new_request:
+            new_request = false
+            doc.close()
+            doc = editor.Document.create(device)
+            status = "new scene"
+        if select_request >= 0:
+            doc.select(select_request)
+            select_request = -1
+            status = "selected {doc.selected_name()}"
+        if add_box:
+            add_box = false
+            let index = doc.add_box("box_{doc.count()}", 0.0, 3.0, 0.0)
+            doc.select(index)
+            status = "added {doc.selected_name()}"
+        if add_empty:
+            add_empty = false
+            let index = doc.add_empty("empty_{doc.count()}")
+            doc.select(index)
+            status = "added {doc.selected_name()}"
+        if delete_request:
+            delete_request = false
+            if doc.delete_selected():
+                status = "deleted"
+            else:
+                status = "the floor and objects with children stay"
+        if component_request:
+            component_request = false
+            let component = doc.attach_component(component_items[component_choice])
+            if component >= 0:
+                status = "attached {component_items[component_choice]}"
+        if import_request:
+            import_request = false
+            let added = doc.import_model(import_path)
+            if added > 0:
+                status = "imported {added} meshes from {import_path}"
+            else:
+                status = "could not import {import_path}"
+        if save_request:
+            save_request = false
+            if doc.save(scene_path):
+                status = "saved {scene_path}"
+            else:
+                status = "could not save {scene_path}"
+        if load_request:
+            load_request = false
+            if doc.load(scene_path):
+                status = "loaded {scene_path}"
+            else:
+                status = "could not load {scene_path}"
+        if export_request:
+            export_request = false
+            var index = doc.selected()
+            if index < 0:
+                index = 0
+            if doc.export_prefab(index, prefab_path):
+                status = "exported the prefab of {doc.scene.objects[index].name}"
+            else:
+                status = "could not export {prefab_path}"
+        if play_request:
+            play_request = false
+            if doc.play():
+                status = "playing"
+        if stop_request:
+            stop_request = false
+            doc.stop()
+            status = "stopped"
+        if theme_request:
+            theme_request = false
+            imgui.style_light()
+            status = "light theme"
+        if shadows_request:
+            shadows_request = false
+            use_shadows = !use_shadows
+            device.shadows(use_shadows)
+            if use_shadows:
+                status = "shadows on"
+            else:
+                status = "shadows off"
+        if sky_request:
+            sky_request = false
+            use_sky = !use_sky
+            if use_sky:
+                status = "skybox on"
+            else:
+                status = "skybox off"
+        if post_request:
+            post_request = false
+            use_post = !use_post
+            device.post(use_post)
+            if use_post:
+                status = "post fx on"
+            else:
+                status = "post fx off"
+
+        // The play mode steps at 60 Hz; W / A / S / D slide the selection.
+        if doc.playing:
+            doc.step(1.0 / 60.0)
+        if doc.selected() >= 0 && !imgui.want_capture_keyboard():
+            var dx = 0.0
+            var dz = 0.0
+            if device.key_down(65):
+                dx -= 1.0
+            if device.key_down(68):
+                dx += 1.0
+            if device.key_down(87):
+                dz -= 1.0
+            if device.key_down(83):
+                dz += 1.0
+            if dx != 0.0 || dz != 0.0:
+                doc.move_selected(dx * 2.0 * delta, 0.0, dz * 2.0 * delta)
+
+        imgui.render()
+        device.end()
+        frame += 1
+        if frames > 0 && frame >= frames:
+            break
+        if device.pump():
+            break
+
+    print_line("editor: {frame} frames, {doc.count()} objects, status '{status}'")
+    doc.close()
+    marker.close()
+    sky.close()
+    imgui.close()
+    device.close()
+    return 0

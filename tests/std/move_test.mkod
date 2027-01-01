@@ -1,0 +1,69 @@
+// move_test.mkod - `move(x)` hands a value over (MKOD 1.0.6 stage 2).
+//
+// `move(x)` takes the value out of the binding (or struct field) `x` and
+// leaves the source empty, so the destination becomes the only owner and the
+// release at the end of the scope never releases the object twice. Both
+// backends must produce the same output; expected last line move_ok=true.
+import std.io
+
+struct Point:
+    x: i32
+    y: i32
+
+struct Item:
+    name: str
+    qty: i32
+
+fn label() -> str:
+    let text = "hello " + "world"
+    return move(text)
+
+fn make_item(tag: str) -> Item:
+    let item = Item{name = "item-" + tag, qty = 3}
+    return move(item)
+
+fn main() -> i32:
+    var ok = true
+
+    // A string binding moves into another binding: the destination owns it.
+    let first = "abc" + "def"
+    let second = move(first)
+    ok = ok && second == "abcdef"
+
+    // A struct value moves as a whole.
+    let p = Point{x = 2, y = 5}
+    let q = move(p)
+    ok = ok && q.x + q.y == 7
+
+    // A field can be moved out of a struct; the other fields stay put.
+    let item = Item{name = "box" + "es", qty = 4}
+    let name = move(item.name)
+    ok = ok && name == "boxes"
+    ok = ok && item.qty == 4
+
+    // An array binding moves as a whole.
+    var list: [str]
+    list.push("a" + "b")
+    list.push("c" + "d")
+    let moved = move(list)
+    ok = ok && moved.len() == 2
+
+    // A local moved into the return value, and a struct returned that way.
+    let l = label()
+    ok = ok && l == "hello world"
+    let made = make_item("x")
+    ok = ok && made.name == "item-x"
+
+    // Moving inside a loop: every iteration hands the new value over.
+    var total = 0
+    for i in 0..4:
+        let s = "n" + i as str
+        let t = move(s)
+        total = total + t.len()
+    ok = ok && total == 10
+
+    if ok:
+        io.print_line("move_ok=true")
+        return 0
+    io.print_line("move_ok=false")
+    return 1

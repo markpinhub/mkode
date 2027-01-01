@@ -1,0 +1,13 @@
+42
+-7
+1234567890123
+3.5
+Alice
+привет
+да
+y
+no
+not a number
+secret
+last line
+prompted

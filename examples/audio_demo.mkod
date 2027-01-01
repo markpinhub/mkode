@@ -1,0 +1,131 @@
+// audio_demo.mkod - MKOD 1.0.7: std.audio in action.
+//
+//   markk run examples\audio_demo.mkod
+//
+// Writes a short WAV file into the temp folder (a 440 Hz tone and a chord, no
+// fixture needed), probes it, plays it with two overlapping voices, pans one
+// left and one right, moves a spatial voice around the listener, loops a clip
+// for a moment and prints what the engine reports. When the machine has no
+// output device the demo says so and exits 0.
+import std.io
+import std.fs
+import std.time
+import std.math as math
+import std.audio as audio
+
+// Writes a mono 16-bit WAV of `frames` samples at `rate` Hz: the sum of the
+// given frequencies with the given amplitudes.
+fn write_wav(path: str, rate: i32, frames: i32, frequencies: [f64], amplitudes: [f64]) -> bool:
+    var bytes: [u8]
+    // RIFF header
+    let data_size = frames * 2
+    bytes.push(82)    // R
+    bytes.push(73)    // I
+    bytes.push(70)    // F
+    bytes.push(70)    // F
+    bytes.push(((36 + data_size) & 255) as u8)
+    bytes.push((((36 + data_size) >> 8) & 255) as u8)
+    bytes.push((((36 + data_size) >> 16) & 255) as u8)
+    bytes.push((((36 + data_size) >> 24) & 255) as u8)
+    bytes.push(87)    // W
+    bytes.push(65)    // A
+    bytes.push(86)    // V
+    bytes.push(69)    // E
+    bytes.push(102)   // f
+    bytes.push(109)   // m
+    bytes.push(116)   // t
+    bytes.push(32)    // space
+    bytes.push(16)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(1)     // PCM
+    bytes.push(0)
+    bytes.push(1)     // mono
+    bytes.push(0)
+    bytes.push((rate & 255) as u8)
+    bytes.push(((rate >> 8) & 255) as u8)
+    bytes.push(0)
+    bytes.push(0)
+    let byte_rate = rate * 2
+    bytes.push((byte_rate & 255) as u8)
+    bytes.push(((byte_rate >> 8) & 255) as u8)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(2)     // block align
+    bytes.push(0)
+    bytes.push(16)    // bits
+    bytes.push(0)
+    bytes.push(100)   // d
+    bytes.push(97)    // a
+    bytes.push(116)   // t
+    bytes.push(97)    // a
+    bytes.push((data_size & 255) as u8)
+    bytes.push(((data_size >> 8) & 255) as u8)
+    bytes.push(((data_size >> 16) & 255) as u8)
+    bytes.push(((data_size >> 24) & 255) as u8)
+    for i in 0..frames - 1:
+        var value = 0.0
+        for k in 0..frequencies.len() - 1:
+            value += math.sin(2.0 * 3.141592653589793 * frequencies[k] * i / rate) * amplitudes[k]
+        var sample = (value * 12000.0) as i32
+        if sample > 32767:
+            sample = 32767
+        if sample < -32768:
+            sample = -32768
+        let raw = sample as i64
+        bytes.push((raw & 255) as u8)
+        bytes.push(((raw >> 8) & 255) as u8)
+    return fs.write_bytes(path, bytes)
+
+fn main() -> i32:
+    let folder = fs.temp_dir()
+    let tone = folder + "\\mkod_tone.wav"
+    let chord = folder + "\\mkod_chord.wav"
+    if !write_wav(tone, 22050, 22050, [440.0], [0.8]):
+        print_line("could not write {tone}")
+        return 1
+    if !write_wav(chord, 22050, 11025, [261.63, 329.63, 392.0], [0.3, 0.3, 0.3]):
+        print_line("could not write {chord}")
+        return 1
+
+    let info = audio.Info.probe(tone)
+    print_line("tone: {info.sample_rate} Hz, {info.channels} channel(s), {info.seconds} s")
+    let chord_info = audio.Info.probe(chord)
+    print_line("chord: {chord_info.sample_rate} Hz, {chord_info.seconds} s")
+
+    if !audio.available():
+        print_line("no audio output device on this machine; the files were written but not played")
+        return 0
+
+    audio.master_volume(0.6)
+    audio.listener(0.0, 1.7, 0.0)
+
+    // Two overlapping voices of the same clip, one left and one right.
+    var a = audio.Sound.load(tone)
+    var b = audio.Sound.load(tone)
+    a.set_pan(-0.8)
+    b.set_pan(0.8)
+    a.set_volume(0.4)
+    b.set_volume(0.4)
+    print_line("play left: {a.play()}, play right: {b.play()}, voices a={a.voices()} b={b.voices()}")
+
+    // A spatial voice that walks around the listener.
+    var steps = audio.Sound.load(chord)
+    steps.set_spatial(true)
+    steps.set_loop(true)
+    for i in 0..7:
+        let angle = i as f64 * 45.0
+        steps.set_position(math.cos(angle * 3.141592653589793 / 180.0) * 3.0, 1.7,
+                           math.sin(angle * 3.141592653589793 / 180.0) * 3.0)
+        steps.play()
+        time.sleep_ms(180)
+    print_line("spatial voices: {steps.voices()}")
+    steps.stop()
+    a.stop()
+    b.stop()
+    print_line("after stop: a={a.voices()} b={b.voices()} steps={steps.voices()}")
+    a.close()
+    b.close()
+    steps.close()
+    return 0

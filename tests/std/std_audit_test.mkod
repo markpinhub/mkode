@@ -1,0 +1,192 @@
+// std_audit_test.mkod - MKOD 1.0.3 std audit: fs, json, strings, collections,
+// http gaps that were filled in 1.0.3.
+//
+// Expected output ends with std_audit_ok=true.
+import std.io
+import std.fs as fs
+import std.path as path
+import std.json as json
+import std.strings
+import std.collections
+import std.http as http
+import std.thread as thread
+
+struct ServerJob:
+    server: http.HttpServer
+    limit: i32
+
+fn serve(job_ptr: ptr) -> i32:
+    let job = job_ptr as ptr ServerJob
+    var handled = 0
+    while handled < job.limit:
+        let req = job.server.accept(15000)
+        if req.handle == null:
+            break
+        if req.path() == "/big":
+            var body = ""
+            var i = 0
+            while i < 200:
+                body += "0123456789"
+                i += 1
+            req.respond_text(200, body)
+        else:
+            req.respond_text(200, "ok")
+        req.free()
+        handled += 1
+    return handled
+
+fn main() -> i32:
+    var ok = true
+
+    // --- std.fs: walk, copy_tree, temp names, limited reads -------------------
+    let root = fs.temp_folder("mkod_audit")
+    ok = ok && root.len() > 0 && fs.is_dir(root)
+    fs.mkdir(path.join(root, "sub"))
+    fs.write_text(path.join(root, "a.txt"), "alpha")
+    fs.write_text(path.join(path.join(root, "sub"), "b.txt"), "beta")
+
+    let all = fs.walk(root)
+    ok = ok && all.len() == 3
+    let files = fs.walk_files(root)
+    ok = ok && files.len() == 2
+    let dirs = fs.walk_dirs(root)
+    ok = ok && dirs.len() == 1 && dirs[0] == "sub"
+
+    let copy_root = fs.temp_folder("mkod_audit_copy")
+    ok = ok && fs.copy_tree(root, copy_root)
+    ok = ok && fs.read_text(path.join(path.join(copy_root, "sub"), "b.txt")) == "beta"
+    ok = ok && fs.walk_files(copy_root).len() == 2
+
+    let tmp = fs.temp_file("mkod_audit")
+    ok = ok && tmp.len() > 0 && fs.is_file(tmp)
+    ok = ok && fs.size(tmp) == 0
+
+    let big = path.join(root, "big.txt")
+    fs.write_text(big, "0123456789")
+    ok = ok && fs.read_text_limited(big, 100) == "0123456789"
+    ok = ok && fs.read_text_limited(big, 0) == "0123456789"
+    ok = ok && fs.read_text_limited(big, 4) == ""
+    var limited: str = ""
+    ok = ok && fs.try_read_text_limited(big, 10, &limited) && limited == "0123456789"
+    ok = ok && !fs.try_read_text_limited(big, 3, &limited)
+    ok = ok && fs.read_bytes_limited(big, 100).len() == 10
+    ok = ok && fs.read_bytes_limited(big, 3).len() == 0
+
+    fs.remove(tmp)
+    fs.remove_tree(root)
+    fs.remove_tree(copy_root)
+
+    // --- std.json: error position, keys, indent, ASCII escaping, edits --------
+    let good = json.Json.parse("{{ \"a\": 1, \"b\": [true, null] }}")
+    ok = ok && good.valid() && json.parse_error("{{ \"a\": 1 }}") == ""
+    let keys = good.keys()
+    ok = ok && keys.len() == 2 && keys[0] == "a" && keys[1] == "b"
+    ok = ok && good.remove("a") && !good.has("a") && good.count() == 1
+    good.free()
+
+    let arr = json.Json.array()
+    arr.push_str("x")
+    arr.push_str("y")
+    ok = ok && arr.set_str_at(1, "z") && arr.at(1).as_str() == "z"
+    ok = ok && arr.set_str_at(2, "w") && arr.count() == 3
+    ok = ok && arr.remove_at(0) && arr.count() == 2 && arr.at(0).as_str() == "z"
+    arr.free()
+
+    let bad = json.Json.parse("{{ \"a\": }}")
+    ok = ok && !bad.valid()
+    ok = ok && json.last_error().find("offset") >= 0
+    ok = ok && json.error_pos() >= 0
+    ok = ok && json.parse_error("{{ \"a\": }}").find("offset") >= 0
+    bad.free()
+
+    let uni = json.Json.object()
+    uni.set_str("city", "\xD0\x9C\xD0\xBE\xD1\x81\xD0\xBA\xD0\xB2\xD0\xB0")
+    let ascii = uni.to_ascii()
+    ok = ok && ascii.find("\\u041c") >= 0
+    ok = ok && uni.to_text().find("\xD0\x9C") >= 0
+    let wide = uni.to_pretty_width(4)
+    ok = ok && wide.find("\n    \"city\"") >= 0
+    ok = ok && uni.to_pretty_ascii(2).find("\\u041c") >= 0
+    uni.free()
+
+
+    // --- std.strings ----------------------------------------------------------
+    ok = ok && count_occurrences("abababa", "aba") == 2
+    ok = ok && count_occurrences("abc", "") == 0
+    ok = ok && last_index_of("abcabc", "bc") == 4
+    ok = ok && last_index_of("abc", "x") == -1
+    ok = ok && capitalize("hello") == "Hello" && capitalize("") == ""
+    let words = split_whitespace("  one\t two\nthree ")
+    ok = ok && words.len() == 3 && words[0] == "one" && words[2] == "three"
+    ok = ok && truncate("abcdef", 3) == "abc" && truncate("abc", 5) == "abc"
+    ok = ok && truncate("abc", 0) == ""
+    ok = ok && ellipsis("abcdef", 5) == "ab..." && ellipsis("abc", 5) == "abc"
+    ok = ok && strip_prefix("pre-body", "pre-") == "body"
+    ok = ok && strip_prefix("body", "pre-") == "body"
+    ok = ok && strip_suffix("body.txt", ".txt") == "body"
+    ok = ok && pad_left_with("7", 3, "0") == "007"
+    ok = ok && pad_right_with("7", 3, ".") == "7.."
+    ok = ok && pad_left_with("7", 3, "ab") == "ab7"
+    ok = ok && is_digits("12345") && !is_digits("12a") && !is_digits("")
+    ok = ok && is_blank(" \t ") && is_blank("") && !is_blank(" x ")
+
+    // --- std.collections ------------------------------------------------------
+    let m1 = collections.StrMap.create()
+    m1.put("a", "1")
+    let m2 = collections.StrMap.create()
+    m2.put("a", "3")
+    m2.put("b", "2")
+    let merged = collections.merge_str_map(m1, m2)
+    ok = ok && merged.count() == 2 && merged.get("a") == "3" && merged.get("b") == "2"
+    let filled = collections.fill_i32([1, 2, 3], 7)
+    ok = ok && filled.len() == 3 && filled[0] == 7 && filled[2] == 7
+    let nums = [3, 1, 2]
+    ok = ok && collections.index_of_i32(nums, 1) == 1
+    ok = ok && collections.index_of_i32(nums, 9) == -1
+    ok = ok && collections.contains_i32(nums, 3) && !collections.contains_i32(nums, 5)
+    let joined = collections.concat_i32([1, 2], [3])
+    ok = ok && joined.len() == 3 && joined[2] == 3
+    let part = collections.slice_str(["a", "b", "c"], 1, 3)
+    ok = ok && part.len() == 2 && part[0] == "b"
+    var set = collections.StrSet.create()
+    set.add("x")
+    set.add("y")
+    let items = set.to_array()
+    ok = ok && items.len() == 2 && items[1] == "y"
+
+
+    // --- std.http: raw headers, body limit, download ---------------------------
+    let server = http.HttpServer.create("127.0.0.1", 0)
+    ok = ok && server.valid()
+    if server.valid():
+        var job: ServerJob
+        job.server = server
+        job.limit = 5
+        let worker = thread.Thread.spawn(serve, &job)
+        let base = "http://127.0.0.1:{server.port()}"
+
+        let plain = http.get(base + "/")
+        ok = ok && plain.status == 200 && plain.body == "ok"
+        ok = ok && plain.header_count() > 0 && plain.header_line(0).find(":") > 0
+        ok = ok && plain.headers_text().len() > 0
+
+        let too_big = http.request_ex("GET", base + "/big", "", "", 10000, 100)
+        ok = ok && too_big.status == 200 && too_big.error.find("limit") >= 0
+        let within = http.request_ex("GET", base + "/big", "", "", 10000, 4000)
+        ok = ok && within.error == "" && within.body.len() == 2000
+        let no_redirect = http.request_full("GET", base + "/", "", "", 10000, 0, false)
+        ok = ok && no_redirect.status == 200 && no_redirect.error == ""
+
+        let target = fs.temp_file("mkod_download")
+        let saved = http.download(base + "/big", target, 10000)
+        ok = ok && saved.status == 200 && saved.error == ""
+        ok = ok && fs.size(target) == 2000
+        fs.remove(target)
+        worker.join()
+        server.close()
+
+    print_line("std_audit_ok={ok}")
+    if ok:
+        return 0
+    return 1
+

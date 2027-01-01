@@ -1,0 +1,460 @@
+// game_two_players.mkod - MKOD 1.0.7: a 3D game for two players.
+//
+//   markk run examples\game_two_players.mkod --role host
+//   markk run examples\game_two_players.mkod --role join
+//
+// The host is the server and player 1 at once: it owns the physics world (Jolt
+// through `std.physics`), steps it at 60 Hz, stamps a snapshot of every object
+// 30 times a second and draws its own view of the scene. The join is player 2:
+// it connects over ENet (`std.multiplayer`), predicts its own crate, interpolates
+// everybody else, and both windows show the same arena through `std.engine`
+// (`Scene`, `Camera`, `FixedStep`) with a HUD on `std.imgui`.
+//
+// What the game is: two crates on a floor, a ball the server bounces around and
+// a wall in the middle. W / A / S / D move your crate, E kicks the ball - an RPC
+// to the server, which applies an impulse to the ball's body, so the kick is the
+// same for both players. The HUD shows the player number, the round trip time,
+// the snapshots and who kicked last.
+//
+// The server is authoritative: a client only sends its input and its kicks. The
+// objects are the same ids on both sides (1 = player 1, 2 = player 2, 3 = the
+// ball, 4 and 5 = two crates that only physics moves).
+//
+// The arena runs the graphics stage of MKOD 1.0.7: a cubemap skybox behind the
+// scene, a shadow map for the directional light (the crates and the ball cast
+// shadows on the floor), a skinned flag that waves over the ball (`bones` /
+// `skin_vertex`) and HDR post-processing (bloom, ACES tonemapping, FXAA). The
+// HUD is drawn on top of the finished image.
+import std.io
+import std.args
+import std.math as math
+import std.time as time
+import std.gfx3d as g3d
+import std.imgui as ui
+import std.engine as engine
+import std.physics as physics
+import std.multiplayer as mp
+
+fn int_option(name: str, fallback: i32) -> i32:
+    let text = args.option(name)
+    if text.len() == 0 || !text.is_int():
+        return fallback
+    return text.to_i32()
+
+// The static part of the arena: the floor and the wall in the middle. Both
+// sides build it the same way; the objects that move come from the network.
+fn build_static(cube: g3d.Mesh) -> engine.Scene:
+    var scene = engine.Scene.create()
+    let floor = scene.add("floor")
+    scene.set_tag(floor, "floor")
+    scene.set_mesh(floor, cube)
+    scene.set_scale(floor, 12.0, 0.5, 12.0)
+    scene.set_position(floor, 0.0, -0.25, 0.0)
+    let wall = scene.add("wall")
+    scene.set_tag(wall, "wall")
+    scene.set_mesh(wall, cube)
+    scene.set_scale(wall, 0.4, 2.0, 6.0)
+    scene.set_position(wall, 0.0, 1.0, 0.0)
+    return scene
+
+// The five networked objects: 1 = player 1, 2 = player 2, 3 = the ball,
+// 4 and 5 = two crates that only the physics moves. The scene objects 2 .. 6
+// mirror the world objects 0 .. 4 (the scene is a value, so every role adds
+// them itself).
+
+// --- the graphics stage: skybox, skinned flag, shadows and post --------------
+
+// A sky as a cubemap of six solid faces: bright at the top, dark under the
+// floor. `Texture.cubemap` copies the faces into its own atlas, so they are
+// closed again right away.
+fn make_sky(device: g3d.Device) -> g3d.Texture:
+    var faces: [g3d.Texture]
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(74, 104, 158)))      // +X
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(62, 92, 142)))       // -X
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(142, 178, 226)))     // +Y
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(28, 34, 46)))        // -Y
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(84, 116, 170)))      // +Z
+    faces.push(g3d.Texture.solid(device, 32, 32, g3d.rgb(56, 84, 132)))       // -Z
+    let sky = g3d.Texture.cubemap(device, faces, 32)
+    var i = 0
+    while i < faces.len():
+        faces[i].close()
+        i += 1
+    return sky
+
+// The flag that waves over the ball: a ribbon in the XY plane. Its two left
+// vertices follow bone 0 and its two right vertices follow bone 1, so the far
+// end waves when the second bone rotates.
+fn flag_mesh(device: g3d.Device) -> g3d.Mesh:
+    var mesh = g3d.Mesh.create(device)
+    let w = 0.5
+    let h = 0.32
+    mesh.skin_vertex(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(w, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(w, -h, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.skin_vertex(0.0, -h, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    mesh.triangle(0, 1, 2)
+    mesh.triangle(0, 2, 3)
+    mesh.upload()
+    return mesh
+
+// The two bone matrices of the flag: the first holds the ribbon at (x, y, z),
+// the second turns the far end by `wave` degrees around Z. Both are row-major
+// with the translation in row 3, the layout `Device.bones` takes.
+fn flag_bones(x: f64, y: f64, z: f64, wave: f64) -> [f32]:
+    var root = engine.Transform.create()
+    root.x = x
+    root.y = y
+    root.z = z
+    var tip = engine.Transform.create()
+    tip.x = x
+    tip.y = y
+    tip.z = z
+    tip.rz = wave
+    let a = root.matrix()
+    let b = tip.matrix()
+    var out: [f32]
+    var i = 0
+    while i < 16:
+        out.push(a[i] as f32)
+        i += 1
+    i = 0
+    while i < 16:
+        out.push(b[i] as f32)
+        i += 1
+    return out
+
+// Draws the flag above (x, y, z) and hands the bones back, so the draws after
+// it are the plain meshes of the scene again.
+fn draw_flag(device: g3d.Device, flag: g3d.Mesh, x: f64, y: f64, z: f64, seconds: f64) -> void:
+    let bones = flag_bones(x, y + 0.6, z, math.sin(seconds * 3.0) * 28.0)
+    device.bones(bones, 2)
+    device.identity()
+    device.tint(0.95, 0.78, 0.25)
+    device.draw_solid(flag)
+    device.bones(null, 0)
+
+// Draws one frame: the sky, the scene, the flag over the ball, then the HUD.
+// The HUD is drawn into the finished image after the post chain, so it stays
+// crisp over the bloom.
+fn draw_frame(device: g3d.Device, imgui: ui.Context, scene: engine.Scene, camera: engine.Camera,
+              sky: g3d.Texture, flag: g3d.Mesh, seconds: f64, hud: str, sub: str) -> i32:
+    camera.apply(device)
+    device.pbr(true)
+    device.light(0.4, -1.0, -0.3, 0.1, 1.0, 0.97, 0.92, 2.6)
+    device.begin(g3d.rgb(12, 15, 22))
+    device.skybox(sky)
+    device.material(0.0, 0.75)
+    device.tint(0.6, 0.62, 0.66)
+    let drawn = scene.draw(device)
+    // Scene object 4 mirrors world object 2, the ball.
+    let ball = scene.objects[4].transform
+    draw_flag(device, flag, ball.x, ball.y, ball.z, seconds)
+    device.identity()
+    imgui.new_frame()
+    if imgui.begin_at("Two players", 10.0, 28.0, 300.0, 130.0):
+        imgui.text(hud)
+        imgui.text_wrapped(sub)
+        imgui.text("W A S D move, E kick")
+        imgui.end()
+    imgui.render()
+    device.end()
+    return drawn
+
+// --- the host: server and player 1 in one window -----------------------------
+fn run_host(port: i32, frame_limit: i32) -> i32:
+    var device = g3d.Device.open_window(1024, 640, "MKOD 1.0.7 - two players (host)")
+    if !device.valid():
+        print_line("no 3D backend is available")
+        return 1
+    let cube = g3d.Mesh.cube(device, 1.0)
+    var imgui = ui.Context.create(device)
+    if !imgui.valid():
+        print_line("Dear ImGui could not start: {imgui.last_error()}")
+        device.close()
+        return 1
+    imgui.style_dark()
+    imgui.default_font()
+    // The graphics stage: the sky, the shadow map of the light and the HDR
+    // chain. The box is the arena: 12 m of floor around the origin, 14 m to
+    // cover the diagonal.
+    let sky = make_sky(device)
+    let flag = flag_mesh(device)
+    device.shadow_size(1024)
+    device.shadow_box(0.0, 1.5, 0.0, 14.0, 0.004, 0.7)
+    device.shadows(true)
+    device.post_setup(1.0, 0.9, 0.35, true, true)
+    device.post(true)
+    var host = mp.Host.create_server(port, 2)
+    if !host.valid():
+        print_line("could not open the port {port}: {mp.last_error()}")
+        device.close()
+        return 1
+    var world = mp.NetWorld.create_server(2)
+    var scene = build_static(cube)
+    var i = 1
+    while i <= 5:
+        let object = scene.add("object_{i}")
+        scene.set_tag(object, "net")
+        scene.set_mesh(object, cube)
+        scene.set_scale(object, 0.6, 0.6, 0.6)
+        i += 1
+    world.add(1, -4.0, 0.6, 0.0, 0.0, 0)     // player 1, the host
+    world.add(2, 4.0, 0.6, 0.0, 0.0, 1)      // player 2, the join
+    world.add(3, 0.0, 1.0, 3.0, 0.0, 0)      // the ball
+    world.add(4, -2.0, 2.0, -3.0, 0.0, 0)    // crate
+    world.add(5, 2.0, 3.0, -3.0, 0.0, 0)     // crate
+
+    // The authoritative physics world of the server.
+    var phys = physics.World.create()
+    phys.add_solid(0.0, -0.25, 0.0, 6.0, 0.25, 6.0, 0.0)      // the floor
+    phys.add_solid(0.0, 1.0, 0.0, 0.2, 1.0, 3.0, 0.0)          // the wall
+    let ball = phys.add_sphere(0.0, 1.0, 3.0, 0.3, 1.0, 0.6, 0.4, false)
+    let crate4 = phys.add_box(-2.0, 2.0, -3.0, 0.3, 0.3, 0.3, 1.0, 0.1, 0.6, false)
+    let crate5 = phys.add_box(2.0, 3.0, -3.0, 0.3, 0.3, 0.3, 1.0, 0.1, 0.6, false)
+    let player1 = phys.add_capsule(-4.0, 0.6, 0.0, 0.3, 0.3, 0.0, 0.0, 0.5, false)
+    let player2 = phys.add_capsule(4.0, 0.6, 0.0, 0.3, 0.3, 0.0, 0.0, 0.5, false)
+
+    var camera = engine.Camera.create()
+    var clock = engine.FixedStep.create(60)
+    var last_ticks = time.ticks_ms()
+    var frame = 0
+    var snapshot_tick = 0
+    var last_kick = "nobody"
+    var last_x1 = -4.0
+    var last_z1 = 0.0
+    var last_x2 = 4.0
+    var last_z2 = 0.0
+    var drawn = 0
+    var seconds = 0.0
+    print_line("host: server on port {host.port()}, player 1 in this window")
+
+    while !device.closed():
+        let now = time.ticks_ms()
+        let delta = (now - last_ticks) as f64 / 1000.0
+        last_ticks = now
+        seconds += delta
+        device.pump()
+
+        // 1. the events of the clients: welcome, input, RPC, join and leave.
+        var event = host.service(0)
+        while event.kind != mp.EVENT_NONE:
+            world.handle(host, event)
+            event = host.service(0)
+        let rpcs = world.take_rpcs()
+        var r = 0
+        while r < rpcs.len():
+            if rpcs[r].name == "kick":
+                // A kick from a client: the same impulse for everybody, and the
+                // server tells both players who kicked.
+                phys.apply_impulse(ball, 0.0, 2.5, 7.0)
+                last_kick = "player {rpcs[r].sender}"
+                world.broadcast_rpc(host, "kicked", last_kick)
+            r += 1
+
+        // 2. the host's own crate: W A S D moves it 0.1 m a frame, E kicks.
+        var kx = 0.0
+        var kz = 0.0
+        if device.key_down(65):
+            kx -= 1.0
+        if device.key_down(68):
+            kx += 1.0
+        if device.key_down(87):
+            kz -= 1.0
+        if device.key_down(83):
+            kz += 1.0
+        if kx != 0.0 || kz != 0.0:
+            world.set(1, world.objects[0].x + kx * 0.1, world.objects[0].y,
+                      world.objects[0].z + kz * 0.1, world.objects[0].ry)
+        if device.key_pressed(69):
+            phys.apply_impulse(ball, 0.0, 2.5, 7.0)
+            last_kick = "player 1"
+            world.broadcast_rpc(host, "kicked", last_kick)
+
+        // 3. the physics: the deltas the players asked for, then one step.
+        let steps = clock.advance(delta)
+        var s = 0
+        while s < steps:
+            let dx1 = world.objects[0].x - last_x1
+            let dz1 = world.objects[0].z - last_z1
+            let dx2 = world.objects[1].x - last_x2
+            let dz2 = world.objects[1].z - last_z2
+            if dx1 != 0.0 || dz1 != 0.0:
+                phys.move_character(player1, dx1, 0.0, dz1)
+            if dx2 != 0.0 || dz2 != 0.0:
+                phys.move_character(player2, dx2, 0.0, dz2)
+            phys.step(clock.step_seconds())
+            world.set(1, phys.x(player1), phys.y(player1), phys.z(player1), world.objects[0].ry)
+            world.set(2, phys.x(player2), phys.y(player2), phys.z(player2), world.objects[1].ry)
+            world.set(3, phys.x(ball), phys.y(ball), phys.z(ball), 0.0)
+            world.set(4, phys.x(crate4), phys.y(crate4), phys.z(crate4), 0.0)
+            world.set(5, phys.x(crate5), phys.y(crate5), phys.z(crate5), 0.0)
+            last_x1 = world.objects[0].x
+            last_z1 = world.objects[0].z
+            last_x2 = world.objects[1].x
+            last_z2 = world.objects[1].z
+            s += 1
+
+        // 4. a snapshot every other frame, then the scene follows the world.
+        snapshot_tick += 1
+        if snapshot_tick % 2 == 0:
+            world.send_snapshot(host)
+        var n = 0
+        while n < world.count():
+            scene.set_position(n + 2, world.objects[n].x, world.objects[n].y, world.objects[n].z)
+            scene.set_rotation(n + 2, 0.0, world.objects[n].ry, 0.0)
+            n += 1
+        camera.orbit(0.0, 1.0, 0.0, 13.0, 30.0 + frame as f64 * 0.15, -28.0)
+        let hud = "host - player 1   peers {host.peer_count()}   snapshots {world.snapshots_sent}"
+        let sub = "inputs {world.inputs_received}   rejected {world.packets_rejected}   last kick: {last_kick}"
+        drawn = draw_frame(device, imgui, scene, camera, sky, flag, seconds, hud, sub)
+        frame += 1
+        if frame_limit > 0 && frame >= frame_limit:
+            break
+        if device.pump():
+            break
+    print_line("host: {frame} frames, {drawn} drawn, {world.snapshots_sent} snapshots, {world.inputs_received} inputs, last kick {last_kick}")
+    phys.close()
+    flag.close()
+    sky.close()
+    imgui.close()
+    cube.close()
+    host.close()
+    device.close()
+    return 0
+
+// --- the join: player 2, a client of the host ---------------------------------
+fn run_join(port: i32, frame_limit: i32, auto: bool) -> i32:
+    var device = g3d.Device.open_window(1024, 640, "MKOD 1.0.7 - two players (join)")
+    if !device.valid():
+        print_line("no 3D backend is available")
+        return 1
+    let cube = g3d.Mesh.cube(device, 1.0)
+    var imgui = ui.Context.create(device)
+    if !imgui.valid():
+        print_line("Dear ImGui could not start: {imgui.last_error()}")
+        device.close()
+        return 1
+    imgui.style_dark()
+    imgui.default_font()
+    // The same stage as the host: the join draws the arena itself.
+    let sky = make_sky(device)
+    let flag = flag_mesh(device)
+    device.shadow_size(1024)
+    device.shadow_box(0.0, 1.5, 0.0, 14.0, 0.004, 0.7)
+    device.shadows(true)
+    device.post_setup(1.0, 0.9, 0.35, true, true)
+    device.post(true)
+    var host = mp.Host.create_client()
+    if !host.valid():
+        print_line("could not start the client: {mp.last_error()}")
+        device.close()
+        return 1
+    var world = mp.NetWorld.create_client()
+    var scene = build_static(cube)
+    var i = 1
+    while i <= 5:
+        let object = scene.add("object_{i}")
+        scene.set_tag(object, "net")
+        scene.set_mesh(object, cube)
+        scene.set_scale(object, 0.6, 0.6, 0.6)
+        i += 1
+    world.add(1, -4.0, 0.6, 0.0, 0.0, 0)
+    world.add(2, 4.0, 0.6, 0.0, 0.0, 1)
+    world.add(3, 0.0, 1.0, 3.0, 0.0, 0)
+    world.add(4, -2.0, 2.0, -3.0, 0.0, 0)
+    world.add(5, 2.0, 3.0, -3.0, 0.0, 0)
+    let peer = host.connect("127.0.0.1", port)
+    if peer < 0:
+        print_line("could not connect to 127.0.0.1:{port}: {mp.last_error()}")
+        device.close()
+        return 1
+    print_line("join: connecting to 127.0.0.1:{port} as player 2")
+    var camera = engine.Camera.create()
+    var last_ticks = time.ticks_ms()
+    var frame = 0
+    var seq = 0
+    var last_kick = "nobody"
+    var kicks_sent = 0
+    var drawn = 0
+    var kick_cooldown = 0.0
+    var seconds = 0.0
+    while !device.closed():
+        let now = time.ticks_ms()
+        let delta = (now - last_ticks) as f64 / 1000.0
+        last_ticks = now
+        seconds += delta
+        device.pump()
+
+        var event = host.service(0)
+        while event.kind != mp.EVENT_NONE:
+            if event.kind == mp.EVENT_DISCONNECT:
+                print_line("join: the host closed the connection")
+            world.handle(host, event)
+            event = host.service(0)
+        if world.local_player > 0 && world.local_object < 0:
+            world.bind_local()
+            print_line("join: welcomed as player {world.local_player}")
+        let rpcs = world.take_rpcs()
+        var r = 0
+        while r < rpcs.len():
+            if rpcs[r].name == "kicked":
+                last_kick = rpcs[r].args
+            r += 1
+
+        // W A S D: the input goes to the host, the crate moves at once.
+        var kx = 0.0
+        var kz = 0.0
+        if device.key_down(65):
+            kx -= 1.0
+        if device.key_down(68):
+            kx += 1.0
+        if device.key_down(87):
+            kz -= 1.0
+        if device.key_down(83):
+            kz += 1.0
+        if auto:
+            kx = 1.0
+        if world.local_object >= 0 and (kx != 0.0 || kz != 0.0):
+            world.send_input(host, peer, seq, kx * 0.1, 0.0, kz * 0.1, 0.0)
+        seq += 1
+        kick_cooldown -= delta
+        if device.key_pressed(69) && world.local_player > 0 && kick_cooldown <= 0.0:
+            if world.send_rpc(host, peer, "kick", "1"):
+                kicks_sent += 1
+            kick_cooldown = 0.4
+        world.interpolate(0.5)
+
+        var n = 0
+        while n < world.count():
+            scene.set_position(n + 2, world.objects[n].x, world.objects[n].y, world.objects[n].z)
+            scene.set_rotation(n + 2, 0.0, world.objects[n].ry, 0.0)
+            n += 1
+        camera.orbit(0.0, 1.0, 0.0, 13.0, 30.0 + frame as f64 * 0.15, -28.0)
+        let hud = "join - player {world.local_player + 1}   snapshots {world.snapshots_received}   corrections {world.corrections}"
+        let sub = "rtt {host.peer_rtt(peer)} ms   kicks sent {kicks_sent}   last kick: {last_kick}"
+        drawn = draw_frame(device, imgui, scene, camera, sky, flag, seconds, hud, sub)
+        frame += 1
+        if frame_limit > 0 && frame >= frame_limit:
+            break
+        if device.pump():
+            break
+    print_line("join: {frame} frames, {drawn} drawn, player {world.local_player}, {world.snapshots_received} snapshots, {world.corrections} corrections, {kicks_sent} kicks")
+    flag.close()
+    sky.close()
+    imgui.close()
+    cube.close()
+    host.close()
+    device.close()
+    return 0
+
+fn main() -> i32:
+    var role = args.option("--role")
+    if role.len() == 0:
+        role = "host"
+    let port = int_option("--port", 7790)
+    let frames = int_option("--frames", 0)
+    let auto = int_option("--auto", 0) != 0
+    if role == "join":
+        return run_join(port, frames, auto)
+    return run_host(port, frames)
